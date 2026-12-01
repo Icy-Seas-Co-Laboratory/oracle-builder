@@ -101,31 +101,150 @@ class IdentityEvidenceIndex:
         k: int = 5,
     ) -> dict[str, Any]:
         query = _normalize(np.asarray(embedding, dtype="float32")[None, :])[0]
-        prototype_similarities = self.prototypes @ query
+        if query.shape[0] != self.embeddings.shape[1]:
+            raise ValueError("Evidence embedding dimension does not match the index")
+        probability_values = np.asarray(probabilities)
+        if probability_values.ndim != 1 or len(probability_values) < 1:
+            raise ValueError("Evidence probabilities must be a non-empty vector")
+        prototype_similarities = np.asarray(self.prototypes) @ query
+        similarities = np.asarray(self.embeddings) @ query
+        if query_uuid is not None:
+            similarities[self.uuids == str(query_uuid)] = -np.inf
+        requested_k = int(k)
+        retained_k = min(max(requested_k, 1), len(self.embeddings))
+        neighbor_indices, neighbor_similarities = _exact_top_k_rows(
+            np.arange(len(self.embeddings), dtype="int64")[None, :],
+            similarities[None, :],
+            retained_k,
+        )
+        valid = neighbor_indices[0] >= 0
+        return self._packet_from_neighbors(
+            query,
+            probability_values,
+            prototype_similarities,
+            neighbor_indices[0, valid],
+            neighbor_similarities[0, valid],
+            requested_k=requested_k,
+        )
+
+    def packet_batch(
+        self,
+        embeddings: np.ndarray,
+        probabilities: np.ndarray,
+        *,
+        query_uuids: list[str | None] | np.ndarray | None = None,
+        k: int = 5,
+        query_block_size: int = 64,
+        reference_block_size: int = 16_384,
+    ) -> list[dict[str, Any]]:
+        """Build exact evidence packets with bounded similarity working memory.
+
+        Query and reference blocks are multiplied as matrices, while only each
+        query's exact top-k candidates survive between reference blocks.  This
+        avoids both one BLAS call per sample and a full
+        ``query_count * reference_count`` similarity matrix.
+        """
+        queries = np.asarray(embeddings, dtype="float32")
+        probability_rows = np.asarray(probabilities)
+        if queries.ndim != 2:
+            raise ValueError("Evidence embeddings must be a rank-2 batch")
+        if probability_rows.ndim != 2:
+            raise ValueError("Evidence probabilities must be a rank-2 batch")
+        if len(queries) != len(probability_rows):
+            raise ValueError("Evidence embeddings and probabilities must have equal batch sizes")
+        if queries.shape[1] != self.embeddings.shape[1]:
+            raise ValueError("Evidence embedding dimension does not match the index")
+        if probability_rows.shape[1] < 1:
+            raise ValueError("Evidence probabilities must include at least one class")
+        if query_block_size < 1 or reference_block_size < 1:
+            raise ValueError("Evidence block sizes must be positive")
+
+        if query_uuids is None:
+            resolved_query_uuids: list[str | None] = [None] * len(queries)
+        else:
+            if isinstance(query_uuids, (str, bytes)) or len(query_uuids) != len(queries):
+                raise ValueError("Evidence query UUIDs must match the query batch size")
+            resolved_query_uuids = [
+                None if value is None else str(value) for value in query_uuids
+            ]
+
+        normalized_queries = _normalize(queries)
+        requested_k = int(k)
+        retained_k = min(max(requested_k, 1), len(self.embeddings))
+        packets: list[dict[str, Any]] = []
+        for query_start in range(0, len(normalized_queries), query_block_size):
+            query_stop = min(query_start + query_block_size, len(normalized_queries))
+            query_block = normalized_queries[query_start:query_stop]
+            block_uuids = resolved_query_uuids[query_start:query_stop]
+            prototype_similarities = query_block @ np.asarray(self.prototypes).T
+
+            best_indices = np.full((len(query_block), retained_k), -1, dtype="int64")
+            best_similarities = np.full(
+                (len(query_block), retained_k), -np.inf, dtype="float32"
+            )
+            for reference_start in range(0, len(self.embeddings), reference_block_size):
+                reference_stop = min(
+                    reference_start + reference_block_size, len(self.embeddings)
+                )
+                reference_embeddings = np.asarray(
+                    self.embeddings[reference_start:reference_stop]
+                )
+                similarities = query_block @ reference_embeddings.T
+                reference_uuids = self.uuids[reference_start:reference_stop]
+                for row, query_uuid in enumerate(block_uuids):
+                    if query_uuid is not None:
+                        similarities[row, reference_uuids == query_uuid] = -np.inf
+
+                reference_indices = np.arange(
+                    reference_start, reference_stop, dtype="int64"
+                )
+                candidate_indices = np.concatenate(
+                    (
+                        best_indices,
+                        np.broadcast_to(
+                            reference_indices, (len(query_block), len(reference_indices))
+                        ),
+                    ),
+                    axis=1,
+                )
+                candidate_similarities = np.concatenate(
+                    (best_similarities, similarities), axis=1
+                )
+                best_indices, best_similarities = _exact_top_k_rows(
+                    candidate_indices, candidate_similarities, retained_k
+                )
+
+            for row, query in enumerate(query_block):
+                valid = best_indices[row] >= 0
+                packets.append(
+                    self._packet_from_neighbors(
+                        query,
+                        probability_rows[query_start + row],
+                        prototype_similarities[row],
+                        best_indices[row, valid],
+                        best_similarities[row, valid],
+                        requested_k=requested_k,
+                    )
+                )
+        return packets
+
+    def _packet_from_neighbors(
+        self,
+        query: np.ndarray,
+        probabilities: np.ndarray,
+        prototype_similarities: np.ndarray,
+        neighbor_indices: np.ndarray,
+        neighbor_similarities: np.ndarray,
+        *,
+        requested_k: int,
+    ) -> dict[str, Any]:
         prototype_order = np.argsort(-prototype_similarities)
         prototype_best = int(prototype_order[0])
         prototype_second = (
             float(prototype_similarities[prototype_order[1]]) if len(prototype_order) > 1 else 0.0
         )
-
-        similarities = self.embeddings @ query
-        eligible = np.ones(len(similarities), dtype=bool)
-        if query_uuid is not None:
-            eligible &= self.uuids != str(query_uuid)
-        eligible_indices = np.flatnonzero(eligible)
-        k_used = min(max(int(k), 1), len(eligible_indices))
-        if k_used:
-            candidate_similarities = similarities[eligible_indices]
-            if k_used < len(eligible_indices):
-                selected = np.argpartition(-candidate_similarities, k_used - 1)[:k_used]
-                neighbor_indices = eligible_indices[selected]
-            else:
-                neighbor_indices = eligible_indices
-            neighbor_indices = neighbor_indices[np.argsort(-similarities[neighbor_indices])]
-        else:
-            neighbor_indices = np.asarray([], dtype=int)
+        k_used = len(neighbor_indices)
         neighbor_labels = self.labels[neighbor_indices]
-        neighbor_similarities = similarities[neighbor_indices]
         label_counts: dict[int, int] = {}
         weighted_support_raw: dict[int, float] = {}
         for label, similarity in zip(neighbor_labels, neighbor_similarities, strict=True):
@@ -166,7 +285,7 @@ class IdentityEvidenceIndex:
                 ),
             },
             "knn": {
-                "k_requested": int(k),
+                "k_requested": requested_k,
                 "k_used": int(k_used),
                 "nearest_neighbor_similarity": (
                     float(neighbor_similarities[0]) if k_used else None
@@ -185,12 +304,48 @@ class IdentityEvidenceIndex:
                     {
                         "uuid": str(self.uuids[index]),
                         "label": int(self.labels[index]),
-                        "similarity": float(similarities[index]),
+                        "similarity": float(similarity),
                     }
-                    for index in neighbor_indices
+                    for index, similarity in zip(
+                        neighbor_indices, neighbor_similarities, strict=True
+                    )
                 ],
             },
         }
+
+
+def _exact_top_k_rows(
+    indices: np.ndarray, similarities: np.ndarray, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select exact row-wise top-k values with reference-index tie breaking."""
+    output_indices = np.full((len(indices), k), -1, dtype="int64")
+    output_similarities = np.full((len(indices), k), -np.inf, dtype="float32")
+    for row in range(len(indices)):
+        valid_positions = np.flatnonzero(
+            (indices[row] >= 0)
+            & ~np.isnan(similarities[row])
+            & (similarities[row] > -np.inf)
+        )
+        take = min(k, len(valid_positions))
+        if not take:
+            continue
+        valid_similarities = similarities[row, valid_positions]
+        if take < len(valid_positions):
+            partition = np.argpartition(-valid_similarities, take - 1)[:take]
+            cutoff = np.min(valid_similarities[partition])
+            above = valid_positions[valid_similarities > cutoff]
+            tied = valid_positions[valid_similarities == cutoff]
+            tied = tied[np.argsort(indices[row, tied], kind="stable")]
+            selected = np.concatenate((above, tied[: take - len(above)]))
+        else:
+            selected = valid_positions
+        order = np.lexsort(
+            (indices[row, selected], -similarities[row, selected])
+        )
+        selected = selected[order]
+        output_indices[row, :take] = indices[row, selected]
+        output_similarities[row, :take] = similarities[row, selected]
+    return output_indices, output_similarities
 
 
 def build_evidence_index(

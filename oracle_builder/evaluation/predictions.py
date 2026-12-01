@@ -5,7 +5,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -260,6 +260,8 @@ def write_predictions_db(
     target_mode = segmentation_target_mode(config)
     segmentation_threshold = float(config.get("evaluation", {}).get("segmentation_threshold", 0.5))
     image_inputs = x["image"] if isinstance(x, dict) else x
+    evidence_batch_size = max(1, int(inference_batch_size or 64))
+    evidence_packets = []
     for record_index, (row, true_value, prediction, logit_values) in enumerate(
         zip(records, y, predictions, logits, strict=False)
     ):
@@ -339,14 +341,15 @@ def write_predictions_db(
             )
         prediction_packet_json = None
         if task == "classification" and evidence_index is not None and feature is not None:
-            prediction_packet_json = json.dumps(
-                evidence_index.packet(
-                    feature,
-                    np.asarray(prediction),
-                    query_uuid=row["uuid"],
+            if record_index % evidence_batch_size == 0:
+                stop = record_index + evidence_batch_size
+                evidence_packets = evidence_index.packet_batch(
+                    features[record_index:stop],
+                    predictions[record_index:stop],
+                    query_uuids=[record["uuid"] for record in records[record_index:stop]],
                     k=int(config.get("evidence", {}).get("knn_k", 5)),
                 )
-            )
+            prediction_packet_json = json.dumps(evidence_packets[record_index % evidence_batch_size])
         connection.execute(
             """
             INSERT OR REPLACE INTO predictions (
@@ -470,7 +473,10 @@ def write_classification_predictions_streaming(
     evidence_index: IdentityEvidenceIndex | None = None,
     progress: bool = True,
     posthoc_head: Any | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> int:
+    if progress_callback is not None:
+        progress_callback(0, len(sample_index))
     connection = init_predictions_db(sqlite_path, source_sqlite=source_sqlite)
     _prediction_set_id, result_set_id = _upsert_prediction_set(
         connection, prediction_set, config
@@ -494,9 +500,20 @@ def write_classification_predictions_streaming(
         fused_embeddings = outputs.get("fused_embedding")
         if posthoc_head is not None and fused_embeddings is None:
             raise ValueError("Post-hoc head requires the fused embedding output")
+        position_values = np.asarray(positions, dtype="int64")
+        packets = (
+            evidence_index.packet_batch(
+                features,
+                probabilities,
+                query_uuids=[sample_index.refs[int(position)].uuid for position in position_values],
+                k=int(config.get("evidence", {}).get("knn_k", 5)),
+            )
+            if evidence_index is not None
+            else [None] * len(position_values)
+        )
         for batch_position, (position, probability, logit_values, feature) in enumerate(
             zip(
-                np.asarray(positions, dtype="int64"),
+                position_values,
                 probabilities,
                 logits,
                 features,
@@ -505,16 +522,7 @@ def write_classification_predictions_streaming(
         ):
             ref = sample_index.refs[int(position)]
             pred_class = int(np.argmax(probability))
-            packet = (
-                evidence_index.packet(
-                    feature,
-                    probability,
-                    query_uuid=ref.uuid,
-                    k=int(config.get("evidence", {}).get("knn_k", 5)),
-                )
-                if evidence_index is not None
-                else None
-            )
+            packet = packets[batch_position]
             metadata = json.loads(ref.metadata_json) if ref.metadata_json else {}
             metadata["prediction"] = {
                 "features_dim": int(feature.shape[-1]),
@@ -603,6 +611,8 @@ def write_classification_predictions_streaming(
         display.update(len(np.asarray(positions)))
         if batch_number % commit_batches == 0:
             connection.commit()
+        if progress_callback is not None:
+            progress_callback(written, len(sample_index))
     display.close()
     connection.commit()
     connection.close()

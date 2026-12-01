@@ -244,6 +244,158 @@ def export_embedding_cache_stream(
     return open_embedding_cache(target)
 
 
+def export_embedding_caches_stream(
+    destinations: Mapping[str, str | Path],
+    batches: Iterable[
+        tuple[
+            Mapping[str, np.ndarray],
+            Sequence[int],
+            Sequence[Mapping[str, Any]],
+        ]
+    ],
+    *,
+    count: int,
+    provenance: Mapping[str, Any] | None = None,
+    overwrite: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+) -> dict[str, EmbeddingCache]:
+    """Write several representation caches from one ordered input stream.
+
+    Each batch supplies every requested representation for the same positions
+    and provenance rows.  Values are copied directly into independent NPY
+    memmaps, so the peak working set remains one model-output batch while
+    avoiding repeated dataset reads and model calls for each representation.
+    """
+    if count < 1:
+        raise ValueError("count must be positive")
+    if not destinations:
+        return {}
+    names = tuple(destinations)
+    if len(set(names)) != len(names):  # defensive for mapping-like callers
+        raise ValueError("representation names must be unique")
+    targets = {name: Path(destination) for name, destination in destinations.items()}
+    if len({path.resolve() for path in targets.values()}) != len(targets):
+        raise ValueError("representation cache destinations must be distinct")
+
+    iterator = iter(batches)
+    try:
+        first_values, first_positions, first_records = next(iterator)
+    except StopIteration as exc:
+        raise ValueError("embedding stream produced no batches") from exc
+
+    def arrays_for(
+        values_by_name: Mapping[str, np.ndarray],
+    ) -> dict[str, np.ndarray]:
+        missing = set(names) - set(values_by_name)
+        if missing:
+            raise ValueError(
+                "stream batch is missing representations: " + ", ".join(sorted(missing))
+            )
+        arrays = {name: np.asarray(values_by_name[name]) for name in names}
+        for name, values in arrays.items():
+            if values.ndim != 2 or values.shape[1] < 1:
+                raise ValueError(
+                    f"streamed representation {name!r} must be rank-2 with a positive dimension"
+                )
+            if values.dtype.kind not in "fiu":
+                raise TypeError(f"streamed representation {name!r} must have a numeric dtype")
+        return arrays
+
+    first_arrays = arrays_for(first_values)
+    first_count = len(first_positions)
+    if any(len(values) != first_count for values in first_arrays.values()) or first_count != len(first_records):
+        raise ValueError("stream batch representations, positions, and records must have equal length")
+
+    existing = [path for path in targets.values() if path.exists()]
+    if existing and not overwrite:
+        raise FileExistsError(f"embedding cache already exists: {existing[0]}")
+    if overwrite:
+        for path in existing:
+            shutil.rmtree(path)
+    for path in targets.values():
+        path.mkdir(parents=True)
+
+    memmaps = {
+        name: np.lib.format.open_memmap(
+            targets[name] / "embeddings.npy",
+            mode="w+",
+            dtype=values.dtype,
+            shape=(int(count), int(values.shape[1])),
+        )
+        for name, values in first_arrays.items()
+    }
+    handles = {
+        name: (targets[name] / "records.jsonl").open("w", encoding="utf-8")
+        for name in names
+    }
+    expected_position = 0
+
+    def write(
+        values_by_name: Mapping[str, np.ndarray],
+        positions: Sequence[int],
+        records: Sequence[Mapping[str, Any]],
+    ) -> None:
+        nonlocal expected_position
+        arrays = arrays_for(values_by_name)
+        item_count = len(positions)
+        if any(len(values) != item_count for values in arrays.values()) or item_count != len(records):
+            raise ValueError("stream batch representations, positions, and records must have equal length")
+        for name, values in arrays.items():
+            if values.shape[1] != memmaps[name].shape[1]:
+                raise ValueError(f"streamed representation {name!r} dimensions are inconsistent")
+            if values.dtype != memmaps[name].dtype:
+                raise ValueError(f"streamed representation {name!r} dtype is inconsistent")
+        serialized_records = [
+            json.dumps(dict(record), default=_json_default, sort_keys=True) + "\n"
+            for record in records
+        ]
+        for row_index, position in enumerate(positions):
+            position = int(position)
+            if position != expected_position:
+                raise ValueError("stream positions must be ordered and contiguous")
+            for name, values in arrays.items():
+                memmaps[name][position] = values[row_index]
+                handles[name].write(serialized_records[row_index])
+            expected_position += 1
+
+    try:
+        write(first_arrays, first_positions, first_records)
+        if progress is not None:
+            progress(expected_position, count)
+        for values_by_name, positions, records in iterator:
+            write(values_by_name, positions, records)
+            if progress is not None:
+                progress(expected_position, count)
+    finally:
+        for handle in handles.values():
+            handle.close()
+    for mmap in memmaps.values():
+        mmap.flush()
+    if expected_position != count:
+        raise ValueError("stream did not produce every declared cache position")
+
+    result = {}
+    for name in names:
+        mmap = memmaps[name]
+        manifest = {
+            "format": CACHE_FORMAT,
+            "version": CACHE_VERSION,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "representation": name,
+            "shape": [int(count), int(mmap.shape[1])],
+            "dtype": str(mmap.dtype),
+            "embeddings_file": "embeddings.npy",
+            "records_file": "records.jsonl",
+            "records_format": "jsonl",
+            "provenance": dict(provenance or {}),
+        }
+        with (targets[name] / "manifest.json").open("w", encoding="utf-8") as handle:
+            json.dump(manifest, handle, indent=2, sort_keys=True, default=_json_default)
+            handle.write("\n")
+        result[name] = open_embedding_cache(targets[name])
+    return result
+
+
 def open_embedding_cache(path: str | Path) -> EmbeddingCache:
     """Open and validate a cache's stable on-disk contract."""
     root = Path(path)

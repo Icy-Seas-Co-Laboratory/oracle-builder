@@ -454,18 +454,12 @@ def seal_run_artifact(run_dir: str | Path) -> dict[str, Any]:
                 "Cannot seal an incomplete completed-run artifact; missing: "
                 + ", ".join(missing)
             )
-    inventory = _inventory(layout.root)
-    layout.checksums.write_text(
-        "".join(f"{row['sha256']}  {row['path']}\n" for row in inventory),
-        encoding="utf-8",
-    )
-    manifest["inventory"] = inventory
-    manifest["fingerprint_sha256"] = _fingerprint(manifest, inventory)
+    # ``artifact.json`` and ``checksums.sha256`` are deliberately excluded
+    # from the inventory.  Finalize the only covered generated file first so
+    # one inventory pass observes the exact bytes that will be published.
     manifest["lifecycle"] = "sealed"
     manifest["updated_at"] = _utc_now()
-    _write_json(layout.manifest, manifest)
     layout.readme.write_text(_readme(manifest), encoding="utf-8")
-    # README changed after initial inventory; recalculate once to seal exact bytes.
     inventory = _inventory(layout.root)
     layout.checksums.write_text(
         "".join(f"{row['sha256']}  {row['path']}\n" for row in inventory),

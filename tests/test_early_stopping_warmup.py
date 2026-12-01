@@ -90,3 +90,30 @@ def test_post_training_stage_preserves_metrics_and_reports_item_progress(tmp_pat
     assert projection["post_training"]["status"] == "completed"
     assert projection["post_training"]["completed_epochs"] == 21
     assert projection["history"] == [{"epoch": 21, "val_loss": 2.1}]
+
+
+def test_post_training_item_progress_reports_rate_and_preserves_completion(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("oracle_builder.progress.time.perf_counter", lambda: clock[0])
+    path = tmp_path / "training-status.json"
+    status = PostTrainingProgress(2, status_path=path)
+    status._writer.min_interval_seconds = 0
+    with status.stage("Generating predictions"):
+        clock[0] = 110.0
+        status.update_items(40, 100)
+        progress = training_progress_payload(path)["post_training"]
+        assert progress["stage_elapsed_seconds"] == 10
+        assert progress["items_per_second"] == 4
+        assert progress["stage_eta_seconds"] == 15
+        assert progress["stage_fraction"] == 0.4
+        clock[0] = 125.0
+        status.update_items(100, 100)
+    progress = training_progress_payload(path)["post_training"]
+    assert progress["status"] == "completed"
+    assert progress["completed_items"] == progress["total_items"] == 100
+    assert progress["stage_fraction"] == 1
+    assert progress["stage_eta_seconds"] == 0
+    with status.stage("Sealing"):
+        progress = training_progress_payload(path)["post_training"]
+        assert "completed_items" not in progress
+        assert "items_per_second" not in progress

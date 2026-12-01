@@ -968,6 +968,7 @@ def _run_training(request: TrainingRequest) -> int:
                         cache_index,
                         config,
                         run_dir,
+                        progress=post_progress.update_items,
                     )
                     log_event(
                         training_log,
@@ -1047,6 +1048,7 @@ def _run_training(request: TrainingRequest) -> int:
                         prediction_set=args.output,
                         evidence_index=evidence_index,
                         posthoc_head=posthoc_head,
+                        progress_callback=post_progress.update_items,
                         progress=bool(
                             config.get("inference", {}).get("progress", True)
                         ),

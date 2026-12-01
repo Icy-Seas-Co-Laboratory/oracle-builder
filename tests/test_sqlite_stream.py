@@ -241,7 +241,7 @@ def test_pretraining_shuffle_changes_order_without_affecting_indexed_order(tmp_p
     assert not np.array_equal(first, second)
 
 
-def test_streaming_evidence_and_predictions_are_disk_backed(tmp_path):
+def test_streaming_evidence_and_predictions_are_disk_backed(tmp_path, monkeypatch):
     database = tmp_path / "classification.sqlite"
     output = tmp_path / "predictions.sqlite"
     create_synthetic_classification(database, n=8, shape=(12, 12, 1), classes=3)
@@ -264,22 +264,47 @@ def test_streaming_evidence_and_predictions_are_disk_backed(tmp_path):
     all_index = build_all_classification_index(
         database, config, labeled_only=False
     )
+    batch_sizes = []
+    packet_batch = evidence.packet_batch
+
+    def record_batch(embeddings, probabilities, **kwargs):
+        batch_sizes.append(len(embeddings))
+        return packet_batch(embeddings, probabilities, **kwargs)
+
+    def reject_scalar(*args, **kwargs):
+        raise AssertionError("Prediction export must search evidence in batches")
+
+    monkeypatch.setattr(evidence, "packet_batch", record_batch)
+    monkeypatch.setattr(evidence, "packet", reject_scalar)
+    progress_updates = []
     written = write_classification_predictions_streaming(
         model,
-        bundle.source.indexed_image_dataset(all_index),
+        bundle.source.indexed_image_dataset(all_index, batch_size=3, shuffle=True),
         all_index,
         config,
         output,
         source_sqlite=database,
         prediction_set="stream",
         evidence_index=evidence,
+        progress=False,
+        progress_callback=lambda completed, total: progress_updates.append((completed, total)),
     )
     assert written == 8
+    assert batch_sizes == [3, 3, 2]
+    assert progress_updates == [(0, 8), (3, 8), (6, 8), (8, 8)]
     with sqlite3.connect(output) as connection:
         assert connection.execute("SELECT count(*) FROM predictions").fetchone()[0] == 8
         assert connection.execute(
             "SELECT count(*) FROM predictions WHERE prediction_packet_json IS NOT NULL"
         ).fetchone()[0] == 8
+        import json
+
+        for item_id, probability_json, packet_json in connection.execute(
+            "SELECT uuid, y_prob_json, prediction_packet_json FROM predictions"
+        ):
+            packet = json.loads(packet_json)
+            assert packet["softmax"]["probabilities"] == json.loads(probability_json)
+            assert all(neighbor["uuid"] != item_id for neighbor in packet["knn"]["neighbors"])
 
 
 def test_streaming_predictions_include_posthoc_head_and_neural_prediction(tmp_path):

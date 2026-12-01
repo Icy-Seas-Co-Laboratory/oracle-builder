@@ -102,6 +102,36 @@ epoch, split, metric family, averaging method, and, where applicable, class
 label and support. The test split is deliberately excluded from this loop and
 is evaluated only once during finalization.
 
+## Finalization work
+
+Classification finalization builds training-reference evidence, exports selected
+representations, checks saved model formats, evaluates held-out data, and, when
+`output.save_predictions` is enabled, generates predictions for every dataset
+split. Prediction export can dominate finalization on large datasets because
+exact nearest-neighbor evidence compares each prediction with all training
+references. `evidence.knn_k` controls the returned neighbors, not how many
+references are searched.
+
+Evidence searches batch queries and scan reference blocks to bound temporary
+memory. They remain exhaustive and exclude references sharing the query's UUID.
+Equal similarities are ordered by reference index for reproducible ties.
+Representation export writes all selected vector caches from one dataset/model
+pass while preserving their separate NPY/JSONL provenance formats. Artifact
+sealing hashes each covered file once per seal.
+
+Streaming prediction and representation exports publish completed/total item
+counts into `training-status.json`. Post-training status also includes
+`stage_elapsed_seconds`, `items_per_second`, `stage_eta_seconds`, and
+`stage_fraction` when counts are available. The rate is the stage-wide average;
+its ETA is an estimate and includes setup time. These fields are forwarded in
+worker progress events independently of console progress output.
+
+CPU-based evidence search is sensitive to BLAS thread settings and container
+CPU quotas. See [Training resource diagnostics](oracle-worker.md#training-resource-diagnostics)
+before tuning worker thread pools. Disabling `evidence.enabled` omits prototype
+and nearest-neighbor evidence; disabling `output.save_predictions` omits the
+prediction database. Both change the produced artifacts.
+
 ## Streaming and multiple GPUs
 
 Classification SQLite loading is streaming by default: images are decoded and

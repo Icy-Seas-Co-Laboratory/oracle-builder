@@ -531,7 +531,7 @@ def training_progress_payload(status_path: Path) -> dict[str, Any] | None:
         for key in ("stage", "status", "activity"):
             if isinstance(post.get(key), str):
                 post_training[key] = post[key][:160]
-        for key in ("stage_index", "total_stages", "completed_epochs", "planned_epochs", "completed_items", "total_items", "elapsed_seconds", "stage_fraction"):
+        for key in ("stage_index", "total_stages", "completed_epochs", "planned_epochs", "completed_items", "total_items", "elapsed_seconds", "stage_fraction", "stage_elapsed_seconds", "items_per_second", "stage_eta_seconds"):
             value = _finite_number(post.get(key))
             if value is not None:
                 post_training[key] = value

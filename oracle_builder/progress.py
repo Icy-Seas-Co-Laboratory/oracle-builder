@@ -20,6 +20,7 @@ class PostTrainingProgress:
 
     def __post_init__(self) -> None:
         self._started = time.perf_counter()
+        self._stage_started = self._started
         self._snapshot = {}
         self._writer = None
         if self.status_path is not None:
@@ -43,6 +44,10 @@ class PostTrainingProgress:
                  stage_fraction: float | None = None, force: bool = True) -> None:
         if self._writer is None:
             return
+        stage_elapsed = max(0.0, time.perf_counter() - self._stage_started)
+        rate = completed_items / stage_elapsed if completed_items and stage_elapsed > 0 else None
+        if stage_fraction is None and completed_items is not None and total_items:
+            stage_fraction = min(1.0, max(0.0, completed_items / total_items))
         detail = {
             "stage": label, "stage_index": self.current, "total_stages": self.total,
             "status": status, "completed_epochs": self.completed_epochs,
@@ -50,6 +55,10 @@ class PostTrainingProgress:
             "elapsed_seconds": round(time.perf_counter() - self._started, 1),
             "completed_items": completed_items, "total_items": total_items,
             "activity": activity, "stage_fraction": stage_fraction,
+            "stage_elapsed_seconds": round(stage_elapsed, 1),
+            "items_per_second": rate,
+            "stage_eta_seconds": max(0, total_items - completed_items) / rate
+            if rate and total_items is not None else None,
         }
         self._snapshot.update(state="running", phase="Post-training", message=label,
                               post_training=detail)
@@ -60,7 +69,8 @@ class PostTrainingProgress:
         if self.current:
             self._publish(self._snapshot.get("post_training", {}).get("stage", "Generating artifacts"),
                           "running", completed_items=completed, total_items=total,
-                          activity=activity, stage_fraction=stage_fraction, force=False)
+                          activity=activity, stage_fraction=stage_fraction,
+                          force=completed >= total)
 
     def update_activity(self, activity: str, *, completed_items: int | None = None,
                         total_items: int | None = None, stage_fraction: float | None = None,
@@ -72,12 +82,18 @@ class PostTrainingProgress:
 
     def complete_current(self) -> None:
         if self.current:
-            self._publish(self._snapshot.get("post_training", {}).get("stage", "Finalizing artifacts"), "completed")
+            detail = self._snapshot.get("post_training", {})
+            self._publish(detail.get("stage", "Finalizing artifacts"), "completed",
+                          completed_items=detail.get("completed_items"),
+                          total_items=detail.get("total_items"),
+                          activity=detail.get("activity"),
+                          stage_fraction=detail.get("stage_fraction"))
 
     @contextmanager
     def stage(self, label: str, *, publish_completion: bool = True) -> Iterator[None]:
         self.current += 1
         started = time.perf_counter()
+        self._stage_started = started
         self._publish(label, "running")
         print(
             f"[post-training {self.current}/{self.total}] {label}...",
@@ -93,7 +109,7 @@ class PostTrainingProgress:
         elapsed = time.perf_counter() - started
         print(f"  completed in {elapsed:.1f}s", flush=True)
         if publish_completion:
-            self._publish(label, "completed")
+            self.complete_current()
 
 
 class BatchProgress:

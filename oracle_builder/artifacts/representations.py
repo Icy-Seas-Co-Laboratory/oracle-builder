@@ -9,7 +9,7 @@ from typing import Any, Callable
 import numpy as np
 
 from oracle_builder.classification.features import build_feature_model
-from oracle_builder.posthoc import export_embedding_cache_stream
+from oracle_builder.posthoc.cache import export_embedding_caches_stream
 
 
 def _record(ref) -> dict[str, Any]:
@@ -36,9 +36,10 @@ def write_representation_artifacts(
 ) -> dict[str, Any]:
     """Export named representations from an indexed streaming dataset.
 
-    One representation is written at a time into an NPY memmap + JSONL
-    provenance cache. The working set is one inference batch, making this safe
-    for large datasets even when downstream analysis runs elsewhere.
+    Requested representations are written into separate NPY memmap + JSONL
+    provenance caches from one model pass per input batch. The working set is
+    one inference batch, making this safe for large datasets even when
+    downstream analysis runs elsewhere.
     """
     settings = config.get("output", {}).get("intermediate_artifacts", {})
     if not settings.get("enabled", True):
@@ -77,32 +78,26 @@ def write_representation_artifacts(
             "classifier": config.get("classifier"),
         },
     }
+    def batches():
+        for inputs, positions in dataset:
+            outputs = feature_model(inputs, training=False)
+            positions_array = np.asarray(positions, dtype="int64")
+            yield (
+                {name: np.asarray(outputs[name]) for name in selected},
+                positions_array,
+                [_record(index.refs[int(position)]) for position in positions_array],
+            )
+
+    caches = export_embedding_caches_stream(
+        {name: output / name for name in selected},
+        batches(),
+        count=len(index.refs),
+        provenance=provenance,
+        progress=progress,
+    )
     reports = []
     for representation in selected:
-        # A fresh dataset iterator and model pass per representation trades a
-        # modest amount of post-run compute for bounded memory and independent,
-        # immediately-valid cache directories.
-        def batches():
-            for inputs, positions in dataset:
-                outputs = feature_model(inputs, training=False)
-                values = np.asarray(outputs[representation])
-                if values.ndim != 2:
-                    # Feature maps are intentionally excluded by default: a
-                    # spatial map belongs in a separate analysis workflow.
-                    raise ValueError(
-                        f"Representation {representation!r} is rank {values.ndim}; only vector caches are supported"
-                    )
-                positions_array = np.asarray(positions, dtype="int64")
-                yield values, positions_array, [_record(index.refs[int(position)]) for position in positions_array]
-
-        cache = export_embedding_cache_stream(
-            output / representation,
-            batches(),
-            count=len(index.refs),
-            representation=representation,
-            provenance=provenance,
-            progress=progress,
-        )
+        cache = caches[representation]
         reports.append({
             "representation": representation,
             "path": str(cache.path.relative_to(Path(run_dir))),

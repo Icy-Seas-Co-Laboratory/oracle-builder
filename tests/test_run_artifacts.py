@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import model_training
+import oracle_data_contracts.artifacts.run as run_artifacts
 from oracle_builder.artifacts import (
     RunLayout,
     create_run_artifact,
@@ -174,6 +175,26 @@ def test_seal_detects_changes_and_explicit_reopen_allows_reseal(tmp_path):
 
     assert sealed["lifecycle"] == "sealed"
     assert len(sealed["fingerprint_sha256"]) == 64
+    assert validate_run_artifact(run)["valid"]
+
+
+def test_seal_inventories_finalized_covered_files_once(monkeypatch, tmp_path):
+    run, _ = create_example_run(tmp_path)
+    add_completed_run_files(run)
+    update_run_artifact(run, status="complete")
+    original_inventory = run_artifacts._inventory
+    calls = 0
+
+    def counted_inventory(root):
+        nonlocal calls
+        calls += 1
+        return original_inventory(root)
+
+    monkeypatch.setattr(run_artifacts, "_inventory", counted_inventory)
+
+    seal_run_artifact(run)
+
+    assert calls == 1
     assert validate_run_artifact(run)["valid"]
 
 

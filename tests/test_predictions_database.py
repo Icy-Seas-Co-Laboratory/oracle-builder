@@ -174,7 +174,7 @@ def test_all_roi_predictions_include_rows_without_validated_masks(tmp_path):
         ).fetchone()[0] in {"train", "validation", "test"}
 
 
-def test_classification_predictions_store_fixed_size_features(tmp_path):
+def test_classification_predictions_store_fixed_size_features(tmp_path, monkeypatch):
     source = tmp_path / "training.sqlite"
     output = tmp_path / "predictions.sqlite"
     create_synthetic_classification(source, n=3, shape=(8, 8, 1), classes=2)
@@ -202,6 +202,14 @@ def test_classification_predictions_store_fixed_size_features(tmp_path):
         records,
         tmp_path / "classification_evidence.npz",
     )
+    batch_sizes = []
+    packet_batch = evidence_index.packet_batch
+
+    def record_batch(embeddings, probabilities, **kwargs):
+        batch_sizes.append(len(embeddings))
+        return packet_batch(embeddings, probabilities, **kwargs)
+
+    monkeypatch.setattr(evidence_index, "packet_batch", record_batch)
 
     write_predictions_db(
         model,
@@ -213,7 +221,9 @@ def test_classification_predictions_store_fixed_size_features(tmp_path):
         source_sqlite=source,
         prediction_set="features",
         evidence_index=evidence_index,
+        inference_batch_size=2,
     )
+    assert batch_sizes == [2, 1]
 
     with sqlite3.connect(output) as connection:
         rows = connection.execute(

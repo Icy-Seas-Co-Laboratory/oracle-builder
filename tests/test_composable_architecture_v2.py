@@ -86,3 +86,73 @@ def test_representation_artifacts_stream_to_mmap_cache(tmp_path):
     cache = open_embedding_cache(tmp_path / "intermediates" / "representations" / "test" / "image_embedding")
     assert cache.shape == (3, 8)
     assert cache.records()[0]["sample_id"] == "sample-0"
+
+
+def test_representation_artifacts_share_one_dataset_pass_and_model_call_per_batch(
+    tmp_path, monkeypatch
+):
+    class CountingDataset:
+        def __init__(self):
+            self.traversals = 0
+            self.batches = [
+                (np.asarray([[1.0], [2.0]], dtype="float32"), np.asarray([0, 1])),
+                (np.asarray([[3.0]], dtype="float32"), np.asarray([2])),
+            ]
+
+        def __iter__(self):
+            self.traversals += 1
+            yield from self.batches
+
+    class FeatureModel:
+        def __init__(self):
+            self.calls = 0
+            self.output = {
+                "image_embedding": None,
+                "fused_embedding": None,
+            }
+
+        def __call__(self, inputs, training=False):
+            self.calls += 1
+            values = np.asarray(inputs, dtype="float32")
+            return {
+                "image_embedding": np.concatenate((values, values + 10), axis=1),
+                "fused_embedding": np.concatenate((values + 20, values + 30), axis=1),
+            }
+
+    dataset = CountingDataset()
+    feature_model = FeatureModel()
+    monkeypatch.setattr(
+        "oracle_builder.artifacts.representations.build_feature_model",
+        lambda _model: feature_model,
+    )
+    progress = []
+    config = _config()
+    report = write_representation_artifacts(
+        object(),
+        dataset,
+        _Index(),
+        config,
+        tmp_path,
+        progress=lambda completed, total: progress.append((completed, total)),
+    )
+
+    assert dataset.traversals == 1
+    assert feature_model.calls == 2
+    assert progress == [(2, 3), (3, 3)]
+    assert {item["representation"] for item in report["caches"]} == {
+        "image_embedding",
+        "fused_embedding",
+    }
+    image_cache = open_embedding_cache(
+        tmp_path / "intermediates" / "representations" / "test" / "image_embedding"
+    )
+    fused_cache = open_embedding_cache(
+        tmp_path / "intermediates" / "representations" / "test" / "fused_embedding"
+    )
+    np.testing.assert_array_equal(
+        image_cache.embeddings, np.asarray([[1, 11], [2, 12], [3, 13]], dtype="float32")
+    )
+    np.testing.assert_array_equal(
+        fused_cache.embeddings, np.asarray([[21, 31], [22, 32], [23, 33]], dtype="float32")
+    )
+    assert fused_cache.records()[2]["sample_id"] == "sample-2"
