@@ -27,7 +27,7 @@ from oracle_builder.posthoc.training import train_posthoc_classifier
 from oracle_builder.posthoc.shared_cache import reusable_representation_cache
 from oracle_builder.posthoc.cache import open_embedding_cache
 from oracle_builder.data.sqlite_stream import SQLiteClassificationSource, build_classification_index
-from oracle_builder.classification.features import predict_classification_outputs
+from oracle_builder.inference.batching import AdaptiveInference, posthoc_batch_size
 from oracle_builder.evaluation.classification import ClassificationMetricAccumulator, classification_epoch_metric_records, write_classification_evaluation
 from oracle_builder.saving.load_test import load_model_for_run, run_load_tests
 from oracle_builder.saving.save_model import write_load_test_report
@@ -38,7 +38,8 @@ def _label_signature(labels: list[Mapping[str, Any]]) -> list[tuple[int, str]]:
 
 
 def _neural_baseline(model: Any, dataset: Path, config: dict[str, Any], source_config: Mapping[str, Any],
-                     posthoc_root: Path, labels: list[Mapping[str, Any]], fingerprint: str) -> dict[str, Any]:
+                     posthoc_root: Path, labels: list[Mapping[str, Any]], fingerprint: str,
+                     *, inference: AdaptiveInference | None = None) -> dict[str, Any]:
     """Evaluate the original neural output on exactly the post-hoc test items."""
     neural_labels = source_config.get("neural_labels", source_config.get("dataset", {}).get("labels", []))
     if _label_signature(list(neural_labels)) != _label_signature(labels):
@@ -49,8 +50,17 @@ def _neural_baseline(model: Any, dataset: Path, config: dict[str, Any], source_c
     targets = np.asarray([row["label"] for row in records], dtype="int64")
     source = SQLiteClassificationSource(dataset, config)
     probabilities = []
-    for images in source.image_dataset(index, batch_size=int(config.get("data", {}).get("batch_size", 16))).as_numpy_iterator():
-        probabilities.append(np.asarray(predict_classification_outputs(model, images)["probabilities"], dtype="float64"))
+    inference = inference or AdaptiveInference(posthoc_batch_size(config))
+
+    def predict(images):
+        outputs = model(images, training=False)
+        if isinstance(outputs, dict):
+            outputs = outputs["probabilities"]
+        return np.asarray(outputs, dtype="float64")
+
+    for images in source.image_dataset(index, batch_size=inference.batch_size):
+        for _, values in inference.batches(images, predict):
+            probabilities.append(values)
     values = np.concatenate(probabilities)
     if values.shape != (len(targets), len(labels)):
         return {"status": "incompatible", "reason": "source neural output dimension differs from target vocabulary"}
@@ -251,10 +261,17 @@ def fit_existing_model_posthoc(
             "representation": selected_posthoc["representation"],
         }
         with reusable_representation_cache(output, embedding_cache_root, cache_identity):
-            result = train_posthoc_classifier(model, dataset, fit_config, output, progress=report)
+            inference = AdaptiveInference(posthoc_batch_size(fit_config))
+            result = train_posthoc_classifier(model, dataset, fit_config, output, progress=report, inference=inference)
+        inference.on_retry = lambda data: report(
+            "posthoc_baseline_retry", "Neural baseline exhausted memory; retrying the same examples "
+            f"with batch size {data['batch_size']} on {data['device']}", data,
+        )
         result["neural_baseline"] = _neural_baseline(
             model, dataset, fit_config, source_config, output / "model" / "posthoc", labels, fingerprint,
+            inference=inference,
         )
+        result["inference"] = inference.summary()
         result["training_dataset"] = {"dataset_id": info["dataset_id"], "fingerprint_sha256": fingerprint, "labels": labels}
         result["source_model_artifact_id"] = source_manifest["artifact_id"]
         (output / "model" / "posthoc" / "report.json").write_text(
@@ -267,7 +284,11 @@ def fit_existing_model_posthoc(
             if generated.is_dir():
                 shutil.copytree(generated, output / dirname, dirs_exist_ok=True)
         report("posthoc_validating", "Checking the derived model bundle", {})
-        write_load_test_report(output, run_load_tests(output, product_config, {}))
+        # Reload checks create additional model copies. Keep these on CPU so
+        # validating a completed head cannot exhaust the inference GPU again.
+        import tensorflow as tf
+        with tf.device("/CPU:0"):
+            write_load_test_report(output, run_load_tests(output, product_config, {}))
         posthoc_evaluation = json.loads((output / "evaluation" / "evaluation_summary.json").read_text(encoding="utf-8"))
         update_run_artifact(output, status="complete", summary={
             "evaluation": posthoc_evaluation,

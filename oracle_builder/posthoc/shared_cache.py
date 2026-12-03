@@ -7,27 +7,37 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import warnings
 from typing import Any, Iterator, Mapping
 
 from .cache import open_embedding_cache
 
 
-def _complete(root: Path) -> bool:
+SPLITS = ('train', 'validation', 'test')
+
+
+def _complete_split(root: Path, split: str) -> bool:
     try:
-        for split in ('train', 'validation', 'test'):
-            cache = open_embedding_cache(root / split / 'fused_embedding')
-            if cache.shape[0] < 1 or len(list(cache.iter_records())) != cache.shape[0]:
+        cache = open_embedding_cache(root / split / 'fused_embedding')
+        count = 0
+        for row in cache.iter_records():
+            if row.get('label') is None or not row.get('sample_id'):
                 return False
-        return True
-    except (OSError, ValueError, KeyError, RuntimeError):
+            count += 1
+        return count == cache.shape[0] and cache.manifest['representation'] == 'fused_embedding'
+    except (OSError, ValueError, KeyError, RuntimeError, EOFError):
         return False
+
+
+def _complete(root: Path) -> bool:
+    return all(_complete_split(root, split) for split in SPLITS)
 
 
 @contextmanager
 def reusable_representation_cache(
     run_dir: str | Path, cache_root: str | Path | None, identity: Mapping[str, Any],
 ) -> Iterator[None]:
-    """Copy complete caches under a lock; publish only after a successful fit.
+    """Reuse and retain independently completed splits, including after a failed fit.
 
     Identity must contain the sealed source model, dataset fingerprint and exact
     split assignments. Only raw embeddings are shared; fitted preprocessing and
@@ -45,32 +55,52 @@ def reusable_representation_cache(
     local = Path(run_dir) / 'intermediates' / 'representations'
     with (root / f'{key}.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if _complete(cached):
-            shutil.copytree(cached, local, dirs_exist_ok=True)
-            consumer_path = Path(run_dir) / 'artifact.json'
-            consumer = json.loads(consumer_path.read_text()) if consumer_path.is_file() else {}
-            for manifest_path in local.glob('*/fused_embedding/manifest.json'):
-                manifest = json.loads(manifest_path.read_text())
-                manifest.setdefault('provenance', {})['cache_reuse'] = {
-                    'cache_key': key,
-                    'consumer_artifact_id': consumer.get('artifact_id'),
-                    'consumer_run_id': consumer.get('run_id'),
-                    'identity': dict(identity),
-                }
-                manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
-            # Warm-cache fits no longer need the extraction lock and can run
-            # in parallel with other classifiers using these immutable rows.
+        warm = _complete(cached)
+        consumer_path = Path(run_dir) / 'artifact.json'
+        consumer = json.loads(consumer_path.read_text()) if consumer_path.is_file() else {}
+        for split in SPLITS:
+            if not _complete_split(cached, split):
+                continue
+            destination = local / split
+            if destination.exists():
+                shutil.rmtree(destination)
+            shutil.copytree(cached / split, destination)
+            manifest_path = destination / 'fused_embedding' / 'manifest.json'
+            manifest = json.loads(manifest_path.read_text())
+            manifest.setdefault('provenance', {})['cache_reuse'] = {
+                'cache_key': key,
+                'consumer_artifact_id': consumer.get('artifact_id'),
+                'consumer_run_id': consumer.get('run_id'),
+                'identity': dict(identity),
+            }
+            manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+        if warm:
+            # Complete immutable caches allow parallel downstream fits.
             fcntl.flock(lock, fcntl.LOCK_UN)
             yield
             return
-        yield
-        if not _complete(cached) and _complete(local):
-            temporary = Path(tempfile.mkdtemp(prefix=f'.{key}-', dir=root))
-            try:
-                shutil.copytree(local, temporary, dirs_exist_ok=True)
-                if cached.exists():
-                    shutil.rmtree(cached)
-                temporary.replace(cached)
-            finally:
-                if temporary.exists():
-                    shutil.rmtree(temporary)
+        try:
+            yield
+        finally:
+            # A classifier failure or a later split failure must not discard
+            # successfully exported raw embeddings. Incomplete splits have no
+            # manifest and are never published or offered for reuse.
+            for split in SPLITS:
+                if _complete_split(cached, split) or not _complete_split(local, split):
+                    continue
+                temporary = None
+                try:
+                    temporary = Path(tempfile.mkdtemp(prefix=f'.{key}-', dir=root))
+                    shutil.copytree(local / split, temporary, dirs_exist_ok=True)
+                    cached.mkdir(exist_ok=True)
+                    target = cached / split
+                    if target.exists():
+                        shutil.rmtree(target)
+                    temporary.replace(target)
+                except OSError as exc:
+                    # An optional cache must neither fail a completed fit nor
+                    # replace the original training failure with a cache error.
+                    warnings.warn(f'Could not retain {split} post-hoc embeddings: {exc}', RuntimeWarning)
+                finally:
+                    if temporary is not None and temporary.exists():
+                        shutil.rmtree(temporary, ignore_errors=True)

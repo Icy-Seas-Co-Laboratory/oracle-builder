@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from itertools import zip_longest
 from pathlib import Path
 import shutil
 import threading
@@ -14,6 +15,7 @@ from typing import Any, Callable, Mapping
 import numpy as np
 
 from oracle_builder.artifacts.representations import write_representation_artifacts
+from oracle_builder.inference.batching import AdaptiveInference, posthoc_batch_size
 from oracle_builder.data.sqlite_stream import SQLiteClassificationSource, build_classification_index
 from oracle_builder.evaluation.classification import (
     ClassificationMetricAccumulator,
@@ -293,7 +295,8 @@ def fit_posthoc_from_caches(
 
 
 def train_posthoc_classifier(model: Any, sqlite_path: str | Path, config: dict[str, Any], run_dir: str | Path,
-                             *, progress: PosthocProgress | None = None) -> dict[str, Any]:
+                             *, progress: PosthocProgress | None = None,
+                             inference: AdaptiveInference | None = None) -> dict[str, Any]:
     """Export only the configured representation for each labeled split."""
     settings = normalize_posthoc_settings(config.get("posthoc", {}))
     representation = settings["representation"]
@@ -305,12 +308,25 @@ def train_posthoc_classifier(model: Any, sqlite_path: str | Path, config: dict[s
         for row in config.get("dataset", {}).get("labels", [])
     }
     cache_paths = {}
+    inference = inference or AdaptiveInference(posthoc_batch_size(config))
     splits = ("train", "validation", "test")
     for split_index, split in enumerate(splits):
         index = build_classification_index(sqlite_path, config, split, labeled_only=True)
         if not index.refs:
             raise ValueError(f"Enabled post-hoc classifier requires a labeled {split} split")
         cache_path = root / "intermediates" / "representations" / split / representation
+        completed_examples = 0
+
+        def report_retry(data: dict[str, Any]) -> None:
+            _emit(progress, "posthoc_embedding_retry",
+                  f"{split} embedding inference exhausted memory; retrying the same examples "
+                  f"with batch size {data['batch_size']} on {data['device']}", {
+                      "split": split, "completed": completed_examples, "total": len(index.refs),
+                      "stage_fraction": 0.75 * (split_index + completed_examples / len(index.refs)) / len(splits),
+                      **data,
+                  })
+
+        inference.on_retry = report_retry
         _emit(progress, "posthoc_embedding_started", f"Extracting {split} embeddings from {len(index.refs):,} examples", {
             "split": split, "split_index": split_index + 1, "total_splits": len(splits),
             "completed": 0, "total": len(index.refs), "stage_fraction": 0.75 * split_index / len(splits),
@@ -318,9 +334,17 @@ def train_posthoc_classifier(model: Any, sqlite_path: str | Path, config: dict[s
         if cache_path.exists():
             try:
                 cached = open_embedding_cache(cache_path)
-                labels = [row.get("label") for row in cached.iter_records()]
-                valid_cache = len(labels) == len(index.refs) and all(label is not None for label in labels)
-            except (OSError, ValueError, KeyError, RuntimeError):
+                valid_cache = (
+                    cached.shape[0] == len(index.refs)
+                    and cached.manifest["representation"] == representation
+                    and all(
+                        row is not None and ref is not None
+                        and row.get("label") == ref.target
+                        and row.get("sample_id") == ref.record().get("uuid")
+                        for row, ref in zip_longest(cached.iter_records(), index.refs)
+                    )
+                )
+            except (OSError, ValueError, KeyError, RuntimeError, EOFError):
                 valid_cache = False
             if not valid_cache:
                 shutil.rmtree(cache_path)
@@ -332,14 +356,15 @@ def train_posthoc_classifier(model: Any, sqlite_path: str | Path, config: dict[s
                     "intermediate_artifacts": {
                         "enabled": True,
                         "representations": [representation],
-                        "batch_size": int(config.get("output", {}).get("intermediate_artifacts", {}).get("batch_size", 256)),
+                        "batch_size": inference.batch_size,
                     },
                 },
             }
             last_reported_at = 0.0
 
             def report_embedding(completed: int, total: int) -> None:
-                nonlocal last_reported_at
+                nonlocal last_reported_at, completed_examples
+                completed_examples = completed
                 now = time.monotonic()
                 if completed != total and now - last_reported_at < 2.0:
                     return
@@ -353,7 +378,7 @@ def train_posthoc_classifier(model: Any, sqlite_path: str | Path, config: dict[s
             write_representation_artifacts(
                 model,
                 source.indexed_image_dataset(index, batch_size=export_config["output"]["intermediate_artifacts"]["batch_size"]),
-                index, export_config, root, progress=report_embedding,
+                index, export_config, root, progress=report_embedding, inference=inference,
             )
         else:
             _emit(progress, "posthoc_embedding_progress", f"Reusing {len(index.refs):,} cached {split} embeddings", {
@@ -372,6 +397,7 @@ def train_posthoc_classifier(model: Any, sqlite_path: str | Path, config: dict[s
         "fingerprint_sha256": config.get("dataset", {}).get("fingerprint_sha256"),
         "labels": config.get("dataset", {}).get("labels", []),
     }
+    report["embedding_export"] = inference.summary()
     (root / "model" / "posthoc" / "report.json").write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

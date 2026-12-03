@@ -333,7 +333,7 @@ def _optional_layer_output(model: keras.Model, *names: str):
     return None
 
 
-def build_feature_model(model: keras.Model) -> keras.Model:
+def build_feature_model(model: keras.Model, *, output_names: list[str] | None = None) -> keras.Model:
     """Return the versioned representation contract plus the legacy alias.
 
     V1 classifiers did not name intermediate representations.  Their adapter
@@ -375,6 +375,10 @@ def build_feature_model(model: keras.Model) -> keras.Model:
         metadata_embedding = _optional_layer_output(model, "metadata")
     if metadata_embedding is not None:
         outputs["metadata_embedding"] = metadata_embedding
+    if output_names is not None:
+        # Avoid retaining feature maps and executing classifier branches when
+        # exporting just an embedding. Preserve the legacy exporter fallback.
+        outputs = {name: outputs[name] for name in output_names if name in outputs} or {"features": features}
     return keras.Model(
         model.input,
         outputs,

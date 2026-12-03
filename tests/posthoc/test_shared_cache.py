@@ -26,10 +26,44 @@ def test_shared_embeddings_reused_only_with_matching_identity(tmp_path):
         assert not (tmp_path / 'three/intermediates').exists()
 
 
-def test_failed_fit_does_not_publish_cache(tmp_path):
+def test_failed_fit_retains_complete_embeddings_for_recovery(tmp_path):
     import pytest
     shared = tmp_path / 'shared'
     with pytest.raises(RuntimeError), reusable_representation_cache(tmp_path / 'one', shared, {'model': 'm'}):
         _write(tmp_path / 'one')
         raise RuntimeError('fit failed')
-    assert not list(shared.glob('*/train'))
+    assert len(list(shared.glob('*/train'))) == 1
+    with reusable_representation_cache(tmp_path / 'retry', shared, {'model': 'm'}):
+        assert (tmp_path / 'retry/intermediates/representations/test/fused_embedding/manifest.json').is_file()
+
+
+def test_partial_export_reuses_complete_splits_only(tmp_path):
+    import pytest
+    shared = tmp_path / 'shared'
+    with pytest.raises(RuntimeError), reusable_representation_cache(tmp_path / 'one', shared, {'model': 'm'}):
+        root = tmp_path / 'one/intermediates/representations'
+        export_embedding_cache(root / 'train/fused_embedding', np.array([[1., 2.]]),
+                               records=[{'label': 0, 'sample_id': 'a'}], prefer_parquet=False)
+        incomplete = root / 'validation/fused_embedding'
+        incomplete.mkdir(parents=True)
+        np.save(incomplete / 'embeddings.npy', np.array([[0., 0.]]))
+        raise RuntimeError('validation failed')
+    with reusable_representation_cache(tmp_path / 'retry', shared, {'model': 'm'}):
+        root = tmp_path / 'retry/intermediates/representations'
+        assert (root / 'train/fused_embedding/manifest.json').is_file()
+        assert not (root / 'validation').exists()
+        assert not (root / 'test').exists()
+
+
+def test_cache_publication_error_preserves_original_failure(tmp_path, monkeypatch):
+    import pytest
+    shared = tmp_path / 'shared'
+
+    def fail_copy(*args, **kwargs):
+        raise OSError('cache disk full')
+
+    with pytest.warns(RuntimeWarning, match='Could not retain'), pytest.raises(RuntimeError, match='fit failed'):
+        with reusable_representation_cache(tmp_path / 'one', shared, {'model': 'm'}):
+            _write(tmp_path / 'one')
+            monkeypatch.setattr('oracle_builder.posthoc.shared_cache.shutil.copytree', fail_copy)
+            raise RuntimeError('fit failed')

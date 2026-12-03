@@ -9,6 +9,7 @@ from typing import Any, Callable
 import numpy as np
 
 from oracle_builder.classification.features import build_feature_model
+from oracle_builder.inference.batching import AdaptiveInference, posthoc_batch_size
 from oracle_builder.posthoc.cache import export_embedding_caches_stream
 
 
@@ -33,6 +34,7 @@ def write_representation_artifacts(
     run_dir: str | Path,
     *,
     progress: Callable[[int, int], None] | None = None,
+    inference: AdaptiveInference | None = None,
 ) -> dict[str, Any]:
     """Export named representations from an indexed streaming dataset.
 
@@ -46,14 +48,17 @@ def write_representation_artifacts(
         return {"enabled": False, "caches": []}
     if not hasattr(index, "refs"):
         raise TypeError("representation artifacts require an indexed classification dataset")
-    feature_model = build_feature_model(model)
-    available = set(feature_model.output.keys())
     requested = settings.get(
         "representations",
         ["image_embedding", "fused_embedding", "projection_embedding"],
     )
     if not isinstance(requested, list) or not all(isinstance(item, str) for item in requested):
         raise ValueError("output.intermediate_artifacts.representations must be a list of names")
+    requested = list(requested)
+    if bool(settings.get("include_feature_map", False)):
+        requested.append("feature_map")
+    feature_model = build_feature_model(model, output_names=requested)
+    available = set(feature_model.output.keys())
     selected = [name for name in requested if name in available]
     if not selected and "features" in available:
         selected = ["features"]
@@ -78,15 +83,21 @@ def write_representation_artifacts(
             "classifier": config.get("classifier"),
         },
     }
+    inference = inference or AdaptiveInference(posthoc_batch_size(config))
+
+    def predict(inputs):
+        outputs = feature_model(inputs, training=False)
+        return {name: np.asarray(outputs[name]) for name in selected}
+
     def batches():
         for inputs, positions in dataset:
-            outputs = feature_model(inputs, training=False)
             positions_array = np.asarray(positions, dtype="int64")
-            yield (
-                {name: np.asarray(outputs[name]) for name in selected},
-                positions_array,
-                [_record(index.refs[int(position)]) for position in positions_array],
-            )
+            for selection, outputs in inference.batches(inputs, predict):
+                batch_positions = positions_array[selection]
+                yield (
+                    outputs, batch_positions,
+                    [_record(index.refs[int(position)]) for position in batch_positions],
+                )
 
     caches = export_embedding_caches_stream(
         {name: output / name for name in selected},
@@ -105,7 +116,7 @@ def write_representation_artifacts(
             "format": cache.manifest["format"],
             "version": cache.manifest["version"],
         })
-    report = {"enabled": True, "split": index.split, "caches": reports}
+    report = {"enabled": True, "split": index.split, "caches": reports, "inference": inference.summary()}
     report_path = Path(run_dir) / "intermediates" / "representation_artifacts.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

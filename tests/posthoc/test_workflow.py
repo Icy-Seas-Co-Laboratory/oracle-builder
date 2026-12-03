@@ -4,6 +4,9 @@ import json
 import sqlite3
 import uuid
 
+import pytest
+import tensorflow as tf
+
 from oracle_builder.artifacts import create_run_artifact, read_run_manifest, seal_run_artifact, update_run_artifact, validate_run_artifact
 from oracle_builder.data.sqlite_dataset import create_synthetic_classification
 from oracle_builder.datasets.schema import read_dataset_info, set_dataset_lifecycle
@@ -14,6 +17,90 @@ from oracle_builder.posthoc.workflow import fit_existing_model_posthoc
 from oracle_builder.saving.load_test import run_load_tests
 from oracle_builder.saving.save_model import save_model_artifacts, write_load_test_report
 from oracle_builder.training.train import build_and_compile_model
+
+
+@pytest.mark.parametrize("recovery", ["smaller_batches", "cpu"])
+def test_posthoc_oom_recovery_completes_a_valid_sealed_product(tmp_path, monkeypatch, recovery):
+    from oracle_builder.classification.features import build_feature_model
+    from oracle_builder.saving.load_test import load_model_for_run
+
+    source = tmp_path / "source"
+    config_file = tmp_path / "source.toml"
+    config_file.write_text("[run]\ntask = 'classification'\nmodel = 'simple_cnn'\n")
+    config = {
+        "run": {"task": "classification", "model": "simple_cnn", "seed": 123, "run_id": str(uuid.uuid4())},
+        "data": {"input_shape": [12, 12, 1], "num_classes": 2, "batch_size": 8},
+        "model": {"base_filters": 4, "dropout": 0.0},
+        "training": {"optimizer": "adam", "learning_rate": 0.001,
+                     "loss": "sparse_categorical_crossentropy", "metrics": ["accuracy"]},
+        "output": {"export_savedmodel": False, "intermediate_artifacts": {"batch_size": 256}},
+        "dataset": {"labels": [{"class_index": 0, "name": "0"}, {"class_index": 1, "name": "1"}]},
+    }
+    create_run_artifact(source, run_id=config["run"]["run_id"], name="source",
+                        config=config, source_config=config_file, artifact_type="model_product")
+    model = build_and_compile_model(config)
+    saved = save_model_artifacts(model, source, config)
+    write_load_test_report(source, run_load_tests(source, config, saved))
+    write_environment(source)
+    update_run_artifact(source, status="complete")
+    fingerprint = seal_run_artifact(source)["fingerprint_sha256"]
+    dataset = tmp_path / "frozen.sqlite"
+    create_synthetic_classification(dataset, n=40, shape=(12, 12, 1), classes=2)
+    with sqlite3.connect(dataset) as connection:
+        set_dataset_lifecycle(connection, "frozen")
+
+    events = []
+
+    def cpu_selected():
+        return any(data.get("device") == "/CPU:0" for _, _, data in events if data)
+
+    class RecoveringModel:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __call__(self, images, training=False):
+            # The baseline needs a smaller batch than embedding export.
+            if recovery == "smaller_batches" and len(images) > 1:
+                raise tf.errors.ResourceExhaustedError(None, None, "baseline GPU OOM")
+            return self.inner(images, training=training)
+
+    def feature_builder(wrapped, **kwargs):
+        feature_model = build_feature_model(wrapped.inner, **kwargs)
+
+        class LimitedFeatures:
+            output = feature_model.output
+
+            def __call__(self, images, training=False):
+                if (recovery == "cpu" and not cpu_selected()) or len(images) > 2:
+                    raise tf.errors.ResourceExhaustedError(None, None, "embedding GPU OOM")
+                return feature_model(images, training=training)
+
+        return LimitedFeatures()
+
+    monkeypatch.setattr("oracle_builder.posthoc.workflow.load_model_for_run",
+                        lambda *args, **kwargs: RecoveringModel(load_model_for_run(*args, **kwargs)))
+    monkeypatch.setattr("oracle_builder.artifacts.representations.build_feature_model", feature_builder)
+    product = tmp_path / "product"
+    result = fit_existing_model_posthoc(source, dataset, product, split_strategy="class_stratified",
+                                        posthoc_settings={"tune": False},
+                                        progress=lambda event, message, data: events.append((event, message, data)))
+
+    assert result["status"] == "complete" and result["lifecycle"] == "sealed"
+    validation = validate_run_artifact(product)
+    assert validation["valid"], validation
+    assert read_run_manifest(source)["fingerprint_sha256"] == fingerprint
+    report = json.loads((product / "model/posthoc/report.json").read_text())
+    assert report["neural_baseline"]["status"] == "complete"
+    assert report["neural_baseline"]["evaluation_signature"] == report["evaluation_signature"]
+    assert report["inference"]["batch_size"] == 1
+    retries = [data for event, _, data in events if event == "posthoc_embedding_retry"]
+    assert [row["batch_size"] for row in retries][:2] == [4, 2]
+    if recovery == "cpu":
+        assert report["inference"]["device"] == "/CPU:0"
+        assert retries[-1]["device"] == "/CPU:0"
+    else:
+        assert any(event == "posthoc_baseline_retry" for event, _, _ in events)
+        assert report["embedding_export"]["batch_size"] == 2
 
 
 def test_existing_model_can_fit_separate_posthoc_head_on_new_classes(tmp_path, monkeypatch):

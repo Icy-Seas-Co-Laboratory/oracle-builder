@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import tensorflow as tf
 
 from oracle_builder.artifacts.representations import write_representation_artifacts
@@ -42,6 +43,19 @@ def test_v2_classifier_exposes_distinct_embedding_stages():
     assert outputs["image_embedding"].shape[-1] == 8
     assert outputs["metadata_embedding"].shape[-1] == 3
     assert outputs["fused_embedding"].shape[-1] == 6
+
+
+@pytest.mark.parametrize("representation", ["image_embedding", "fused_embedding", "metadata_embedding"])
+def test_embedding_only_model_prunes_unrequested_outputs_and_classifier(representation):
+    model = build_model(_config())
+    feature_model = build_feature_model(model, output_names=[representation])
+    inputs = {"image": np.ones((2, 16, 16, 1), dtype="float32"), "metadata": np.ones((2, 1), dtype="float32")}
+    expected = build_feature_model(model)(inputs, training=False)[representation]
+    actual = feature_model(inputs, training=False)[representation]
+    np.testing.assert_allclose(actual, expected)
+    assert set(feature_model.output) == {representation}
+    with pytest.raises(ValueError):
+        feature_model.get_layer("logits")
 
 
 def test_v2_prototype_head_and_efficientnet_v2_encoder_build():
@@ -88,6 +102,50 @@ def test_representation_artifacts_stream_to_mmap_cache(tmp_path):
     assert cache.records()[0]["sample_id"] == "sample-0"
 
 
+def test_representation_export_survives_first_and_late_oom_without_rewriting_rows(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from oracle_builder.inference.batching import AdaptiveInference
+
+    config = _config()
+    config["model"].pop("auxiliary_features")
+    config["output"]["intermediate_artifacts"]["batch_size"] = 4
+    model = build_model(config)
+    feature_model = build_feature_model(model, output_names=["image_embedding", "fused_embedding"])
+    weights = [value.copy() for value in model.get_weights()]
+    images = np.ones((6, 16, 16, 1), dtype="float32")
+    images[:, 0, 0, 0] = np.arange(6)
+    expected = {name: np.asarray(value) for name, value in feature_model(images, training=False).items()}
+    calls = []
+
+    class LimitedModel:
+        output = feature_model.output
+
+        def __call__(self, inputs, training=False):
+            first = int(inputs[0, 0, 0, 0])
+            calls.append((first, len(inputs)))
+            maximum = 2 if first < 4 else 1
+            if len(inputs) > maximum:
+                raise tf.errors.ResourceExhaustedError(None, None, "synthetic GPU OOM")
+            return feature_model(inputs, training=training)
+
+    monkeypatch.setattr("oracle_builder.artifacts.representations.build_feature_model", lambda *args, **kwargs: LimitedModel())
+    inference = AdaptiveInference(4)
+    progress = []
+    dataset = tf.data.Dataset.from_tensor_slices((images, np.arange(6))).batch(4)
+    index = SimpleNamespace(split="test", refs=[_Ref(value) for value in range(6)])
+    report = write_representation_artifacts(model, dataset, index, config, tmp_path,
+                                           inference=inference, progress=lambda done, total: progress.append(done))
+    assert progress == [2, 4, 5, 6]
+    assert calls == [(0, 4), (0, 2), (2, 2), (4, 2), (4, 1), (5, 1)]
+    assert report["inference"]["oom_retries"] == 2
+    for name, values in expected.items():
+        cache = open_embedding_cache(tmp_path / "intermediates/representations/test" / name)
+        np.testing.assert_allclose(cache.embeddings, values, atol=1e-5)
+        assert [row["sample_id"] for row in cache.iter_records()] == [f"sample-{value}" for value in range(6)]
+    for before, after in zip(weights, model.get_weights(), strict=True):
+        np.testing.assert_array_equal(before, after)
+
+
 def test_representation_artifacts_share_one_dataset_pass_and_model_call_per_batch(
     tmp_path, monkeypatch
 ):
@@ -123,7 +181,7 @@ def test_representation_artifacts_share_one_dataset_pass_and_model_call_per_batc
     feature_model = FeatureModel()
     monkeypatch.setattr(
         "oracle_builder.artifacts.representations.build_feature_model",
-        lambda _model: feature_model,
+        lambda _model, **_kwargs: feature_model,
     )
     progress = []
     config = _config()

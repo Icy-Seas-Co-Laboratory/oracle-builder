@@ -381,6 +381,30 @@ sealed model, dataset fingerprint, and exact split assignments; each fitted
 classifier and its preprocessing are saved independently. A cold cache is
 populated under a lock, and later fits can reuse it concurrently.
 
+Embedding export starts at the smallest of 32, the source training batch size,
+and `output.intermediate_artifacts.batch_size`. The export setting is an upper
+bound, rather than a requirement to allocate that many examples on the GPU.
+Only requested representation outputs are computed. If an allocation runs out
+of memory, export halves the inference batch and retries the same uncommitted
+examples. Already written rows remain intact, and the smaller batch is retained
+for subsequent batches, splits, and the neural baseline. If one example still
+exhausts device memory, inference switches to CPU at batch size one for the
+remaining work. Bundle reload checks also run on CPU to avoid allocating
+additional model copies on the GPU.
+
+Worker events `posthoc_embedding_retry` and `posthoc_baseline_retry` record the
+failed size, replacement size, device, and retry count. The post-hoc report saves
+`embedding_export` and `inference` summaries. Retries are bounded: an allocation
+failure at batch one on CPU terminates with a resource error; data errors and
+disk/quota failures are reported immediately.
+
+Completed split caches are retained even if a later split or classifier fit
+raises an error. Submit a new post-hoc run with the same source model, frozen
+dataset, split settings, and seed on the same worker to reuse those splits.
+Incomplete split caches are rebuilt. Cache recovery is local to that worker's
+scratch storage; abrupt process termination or loss of that storage can require
+re-extraction. The source model and dataset remain unchanged.
+
 Scalar sources are selected from ROI measurements and discovered finite numeric
 metadata fields. Transform choices include domain restrictions in their labels;
 saved fields unavailable in the connected datasets remain visible for review.
