@@ -160,6 +160,17 @@ def train_embedding_run(
         pd.DataFrame(history.history).to_csv(layout.metrics_csv, index_label="epoch")
         write_history_jsonl(history.history, layout.metrics_jsonl, run_id=run_id, phase="self_supervised")
         save_report = save_model_artifacts(embedding_model, output, config)
+        from oracle_builder.embedding.pca import embedding_batches, write_embedding_pca
+
+        pca = write_embedding_pca(
+            embedding_batches(
+                embedding_model,
+                source.indexed_image_dataset(index, batch_size=int(config["data"].get("batch_size", 16)), shuffle=False),
+                classifier=False,
+                sample_count=len(index),
+            ),
+            output, config, [ref.uuid for ref in index.refs], fit_scope="all_training_inputs",
+        )
         load_report = run_load_tests(output, config, save_report)
         write_load_test_report(output, load_report)
         summary = {
@@ -170,6 +181,7 @@ def train_embedding_run(
             },
             "training": {key: values[-1] for key, values in history.history.items() if values},
             "self_supervised_health": health,
+            "embedding_pca": pca,
             "distribution": {
                 "requested_strategy": distribution_info.requested_strategy,
                 "resolved_strategy": distribution_info.resolved_strategy,

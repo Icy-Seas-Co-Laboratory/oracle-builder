@@ -570,6 +570,12 @@ def _run_training(request: TrainingRequest) -> int:
             shared_save_report = save_model_artifacts(
                 shared_model, run_dir, shared_model_config(config)
             )
+            from oracle_builder.embedding.pca import write_classification_pca
+
+            pca = write_classification_pca(
+                shared_model, args.input, config, run_dir,
+                batch_size=int(config["data"]["batch_size"]),
+            )
             for dimension in dimensions(config):
                 child = child_config(config, dimension)
                 child_dir = run_dir / "model" / "strata" / str(dimension)
@@ -658,7 +664,7 @@ def _run_training(request: TrainingRequest) -> int:
             from oracle_builder.classification.stratified_training import clear_recovery_state
             clear_recovery_state(run_dir)
             mark_run_complete(training_log, run_id, "complete")
-            update_run_artifact(run_dir, status="complete", summary={"stratification": child_reports})
+            update_run_artifact(run_dir, status="complete", summary={"stratification": child_reports, "embedding_pca": pca})
             seal_run_artifact(run_dir)
             print(f"Stratified training run complete: {run_dir}", flush=True)
             return 0
@@ -812,7 +818,7 @@ def _run_training(request: TrainingRequest) -> int:
 
         post_stage_count = 6
         if config["run"]["task"] == "classification":
-            post_stage_count += 1  # Representation artifacts.
+            post_stage_count += 2  # Representation artifacts and training PCA.
             if config.get("posthoc", {}).get("enabled", False):
                 post_stage_count += 1
         if config["run"]["task"] == "classification" and config.get(
@@ -929,8 +935,17 @@ def _run_training(request: TrainingRequest) -> int:
         with post_progress.stage("Saving portable model formats and manifests"):
             save_report = save_model_artifacts(model, run_dir, config)
         representation_artifacts = None
+        pca = None
         posthoc_report = None
         if config["run"]["task"] == "classification":
+            with post_progress.stage("Fitting centered PCA on all training embeddings"):
+                from oracle_builder.embedding.pca import write_classification_pca
+
+                pca = write_classification_pca(
+                    model, args.input, config, run_dir,
+                    batch_size=inference_batch_size, bundle=streaming_bundle,
+                )
+                log_event(training_log, run_id, "INFO", "Fitted training embedding PCA", pca)
             with post_progress.stage("Writing memory-bounded representation artifacts"):
                 from oracle_builder.artifacts.representations import (
                     write_representation_artifacts,
@@ -1076,6 +1091,8 @@ def _run_training(request: TrainingRequest) -> int:
         }
         if representation_artifacts is not None:
             summary["representation_artifacts"] = representation_artifacts
+        if pca is not None:
+            summary["embedding_pca"] = pca
         if posthoc_report is not None:
             summary["posthoc"] = posthoc_report
         if threshold_analysis is not None:

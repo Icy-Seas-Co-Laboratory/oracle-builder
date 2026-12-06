@@ -51,6 +51,8 @@ run-name/
 │   ├── model_manifest.json
 │   ├── final.keras
 │   ├── weights.weights.h5
+│   ├── embedding_pca.npz
+│   ├── embedding_pca.json
 │   ├── export_savedmodel/
 │   ├── pretraining/
 │   ├── checkpoints/
@@ -65,6 +67,68 @@ run-name/
 ```
 
 Empty optional directories may be absent from a packed artifact.
+
+## Upgrade completed artifacts
+
+In the Web GUI, open a model's **Details → Update to latest version**. The
+Orchestrator queues the upgrade on a training-capable worker running the pinned
+target release. The CLI and HTTP API expose the same operation:
+
+```bash
+oracle artifact upgrade-info ARTIFACT_ID
+oracle artifact upgrade ARTIFACT_ID --worker-pool POOL_ID --wait
+oracle artifact upgrade-status JOB_ID
+```
+
+Use `--dataset DATASET_ID` to select the original registered frozen dataset when
+PCA is missing. If omitted, the Orchestrator resolves the recorded dataset ID.
+The API endpoints are `GET /v1/artifacts/{id}/upgrade-info`,
+`POST /v1/artifacts/{id}/upgrade`, and `GET /v1/artifact-upgrades/{job_id}`.
+Queueing requires operator authorization; polling remains read-only.
+
+For an offline, downloaded artifact directory:
+
+```bash
+python -m oracle_builder.artifacts.cli upgrade-info runs/old-run
+python -m oracle_builder.artifacts.cli upgrade runs/old-run \
+  --dataset datasets/original-frozen.sqlite --batch-size 32
+```
+
+Every upgrade replaces the current artifact while retaining its UUID and
+incrementing `artifact_revision`. It preserves the training execution UUID,
+model assets, training configuration, and scientific records. The updated
+artifact records `lineage.upgraded_from`, its previous fingerprint, original
+`producer`, an appended `updated_by` entry, and `upgrade_history`, then receives
+a new seal. The managed artifact store retains the previous immutable revision;
+the catalog points to the updated revision. Offline upgrades retain a sibling
+revision backup and restore it if publication fails. Supplying an optional
+output directory exports the next revision without replacing the source path.
+Existing valid PCA matrices are retained byte-for-byte and their metadata keeps
+the fit origin. Deployment publication also carries the PCA product forward.
+
+PCA backfill loads the saved model without retraining, verifies dataset identity,
+revision, semantic fingerprint, and image payload checksums, and reuses the
+original item-level training split. Classification artifacts without a usable
+historical split cannot receive a defensible train-only PCA; the upgrade fails
+without replacing the current artifact. Whole-dataset embedding/clustering runs use all their
+original inputs. Segmentation artifacts receive applicable version metadata
+updates. Fewer than two examples record PCA as unavailable.
+
+## Version identifiers
+
+Oracle Builder release `0.3.0` writes run-artifact schema `1.1.0`, model-artifact
+standard/contract `2.1.0`, inference-bundle schema `1.1.0`, and PCA capability
+`1.0.0`. Run readers continue to accept schema `1.0.0` and standard `2.0.0`.
+These identifiers describe different contracts; inference transport and dataset
+schema versions are independent and do not change for an artifact-only feature.
+
+Feature releases must update the Builder package/runtime version together and
+the relevant artifact/capability version when its persisted contract changes.
+Additive compatible changes increment the minor schema version; incompatible
+changes require an explicit migration and compatibility decision. Original
+producer versions are never overwritten by an upgrade. The new run schema binds
+revision, standard, capability, lineage, and upgrade provenance into its semantic
+fingerprint; legacy fingerprints retain their original calculation.
 
 ## Portable versus runtime configuration
 

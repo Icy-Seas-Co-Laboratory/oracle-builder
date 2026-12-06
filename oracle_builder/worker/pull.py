@@ -259,6 +259,31 @@ class TrainingExecutor:
     def execute(self, *, work_unit: Mapping[str, Any], inputs: Mapping[str, Path],
                 configuration: Path | None, staging: Path,
                 emit_event: Callable[[str, str, Mapping[str, Any] | None], None]) -> Mapping[str, Any]:
+        upgrade = work_unit.get("parameters", {}).get("artifact_upgrade")
+        if upgrade is not None:
+            from oracle_builder import __version__
+            from oracle_builder.artifacts.upgrade import upgrade_model_artifact
+
+            if (
+                configuration is not None or set(inputs) not in ({"model"}, {"model", "input"})
+                or not isinstance(upgrade, Mapping)
+                or set(upgrade) - {"target_version", "batch_size", "name"}
+                or set(work_unit.get("parameters", {})) != {"artifact_upgrade"}
+            ):
+                raise PullProtocolError("Artifact upgrade requires only a sealed model and optional original dataset")
+            if upgrade.get("target_version") != __version__:
+                raise PullProtocolError("Worker Oracle Builder version does not match the pinned upgrade target")
+            emit_event("artifact_upgrade_started", "Updating artifact capabilities without retraining", {"version": __version__})
+            result = upgrade_model_artifact(
+                inputs["model"], staging / "upgraded",
+                dataset=inputs["input"] / "payload" if "input" in inputs else None,
+                batch_size=upgrade.get("batch_size", 32), name=upgrade.get("name"),
+            )
+            for child in (staging / "upgraded").iterdir():
+                child.replace(staging / child.name)
+            (staging / "upgraded").rmdir()
+            emit_event("artifact_upgrade_completed", "Sealed upgraded model artifact", {"artifact_id": result["artifact_id"]})
+            return {"artifact_root": ".", "artifact_id": result["artifact_id"]}
         posthoc = work_unit.get("parameters", {}).get("posthoc_fit")
         if posthoc is not None:
             if configuration is not None or set(inputs) != {"model", "input"} or not isinstance(posthoc, Mapping):

@@ -1,6 +1,8 @@
 import json
 import sqlite3
 
+import numpy as np
+
 from oracle_builder.data.sqlite_dataset import create_synthetic_classification
 from oracle_builder.datasets.schema import set_dataset_lifecycle
 from oracle_builder.embedding.training import train_embedding_run
@@ -58,3 +60,10 @@ export_savedmodel = false
     assert json.loads((output / 'artifact.json').read_text())['status'] == 'complete'
     assert json.loads((output / 'model/model_manifest.json').read_text())['task'] == 'embedding'
     assert report['self_supervised_health'] == summary['health']
+    pca = report['embedding_pca']
+    assert pca['sample_count'] == 4
+    assert pca['fit_scope'] == 'all_training_inputs'
+    assert pca['component_count'] == 3
+    with np.load(output / pca['path'], allow_pickle=False) as saved:
+        assert saved['components'].shape == (3, 4)
+        assert saved['mean'].shape == (4,)

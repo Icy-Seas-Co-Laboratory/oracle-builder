@@ -82,6 +82,24 @@ def test_worker_pool_surface_does_not_expose_managed_compute_lifecycle(capsys):
     assert client.calls[0][2] == {"name": "remote", "allowed_actions": ["train"], "max_workers": 2}
 
 
+def test_artifact_upgrade_commands_use_only_orchestrator_ids(capsys):
+    code, output, client = invoke(capsys, ["artifact", "upgrade-info", "artifact id"])
+    assert code == 0
+    assert output["path"] == "/v1/artifacts/artifact%20id/upgrade-info"
+    assert client.calls == [("GET", "/v1/artifacts/artifact%20id/upgrade-info", None, None)]
+
+    code, output, client = invoke(capsys, ["artifact", "upgrade", "artifact id", "--worker-pool", "train-pool", "--dataset", "frozen-1", "--batch-size", "48", "--name", "PCA-ready"])
+    assert code == 0
+    assert output["path"] == "/v1/artifacts/artifact%20id/upgrade"
+    assert client.calls == [("POST", "/v1/artifacts/artifact%20id/upgrade", {
+        "worker_pool_id": "train-pool", "dataset_id": "frozen-1", "batch_size": 48, "name": "PCA-ready",
+    }, None)]
+
+    code, output, client = invoke(capsys, ["artifact", "upgrade-status", "job id"])
+    assert code == 0
+    assert output["path"] == "/v1/artifact-upgrades/job%20id"
+
+
 def test_inference_submission_is_an_orchestrator_request(capsys):
     code, output, client = invoke(capsys, [
         "inference", "submit", "--name", "batch", "--model", "model-1",

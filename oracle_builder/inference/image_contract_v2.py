@@ -22,6 +22,56 @@ IMAGE_FIELDS = frozenset({
 IMAGE_SELECTABLE_FIELDS = IMAGE_FIELDS | {"diagnostics"}
 
 
+def normalize_label_catalog(rows: Any) -> list[dict[str, Any]]:
+    """Return stable sealed class identities; never infer labels from position."""
+    if not isinstance(rows, list):
+        raise ValueError("sealed label catalog must be a list")
+    catalog: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for row in rows:
+        if not isinstance(row, dict) or "class_index" not in row:
+            raise ValueError("sealed label catalog rows require an explicit class_index")
+        try:
+            class_index = int(row["class_index"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("sealed label catalog has an invalid class index") from exc
+        name = row.get("name")
+        if class_index < 0 or class_index in seen:
+            raise ValueError("sealed label catalog class indices must be unique non-negative integers")
+        if not isinstance(name, str) or not name:
+            raise ValueError("sealed label catalog rows require a name")
+        item: dict[str, Any] = {"class_index": class_index, "label_id": row.get("label_id"), "name": name}
+        for key in ("concept_id", "concept_node_id", "concept_relationship"):
+            if row.get(key) is not None:
+                item[key] = row[key]
+        catalog.append(item)
+        seen.add(class_index)
+    return sorted(catalog, key=lambda row: int(row["class_index"]))
+
+
+def sealed_label_catalog(run_dir: str | Path, model_task: str) -> list[dict[str, Any]]:
+    """Read class identities from sealed metadata without loading a model."""
+    task = str(model_task).strip().lower()
+    if task not in {"classification", "embedding"}:
+        return []
+    root = Path(run_dir)
+    manifest_rows: Any = None
+    try:
+        model_manifest = json.loads((root / "model" / "model_manifest.json").read_text(encoding="utf-8"))
+        manifest_rows = (model_manifest.get("outputs") or {}).get("labels")
+    except (OSError, ValueError, AttributeError):
+        pass
+    if isinstance(manifest_rows, list) and manifest_rows:
+        return normalize_label_catalog(manifest_rows)
+    from oracle_builder.artifacts import read_run_config
+    try:
+        config = read_run_config(root)
+    except FileNotFoundError:
+        return []
+    rows = config.get("neural_labels", (config.get("data") or {}).get("labels", []))
+    return normalize_label_catalog(rows) if rows else []
+
+
 def validate_image_output_shape(output: Any) -> None:
     """Reject silently dropped stable fields at the transport boundary."""
     if not isinstance(output, dict):
@@ -226,7 +276,7 @@ def capabilities_for_artifact(run_dir: str | Path, model_task: str) -> dict[str,
             "model_task": task, "request_task": request_task,
             "required_inputs": ["image", "candidate_mask"] if candidate_required else ["image"],
             "default_outputs": ["mask"], "possible_outputs": possible,
-            "input_shape": shape, "target_mode": target_mode,
+            "input_shape": shape, "target_mode": target_mode, "labels": [],
         }
     possible: set[str] = set()
     if task == "classification":
@@ -258,6 +308,7 @@ def capabilities_for_artifact(run_dir: str | Path, model_task: str) -> dict[str,
         "required_inputs": ["image"],
         "default_outputs": sorted(possible), "possible_outputs": sorted(possible),
         "input_shape": shape,
+        "labels": sealed_label_catalog(root, task),
         "output_schema_name": IMAGE_OUTPUT_SCHEMA,
         "output_schema_version": IMAGE_OUTPUT_VERSION,
     }

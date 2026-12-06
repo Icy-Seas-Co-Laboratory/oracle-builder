@@ -28,10 +28,14 @@ def test_durable_operation_ledger_records_progress_and_result(tmp_path):
     assert orchestrator.operation_events(after=events[0]["sequence"], operation_id=operation["operation_id"])[0]["event_type"] == "started"
 
 
-def test_server_logs_are_bounded_to_allow_listed_stack_files(tmp_path):
+@pytest.mark.parametrize("timestamped", [False, True])
+def test_server_logs_are_bounded_to_allow_listed_stack_files(tmp_path, timestamped):
     log_root = tmp_path / "logs"
     log_root.mkdir()
-    (log_root / "orchestrator.log").write_text("old\nnew\n", encoding="utf-8")
+    filename = "orchestrator-20261206T014110Z-18377.log" if timestamped else "orchestrator.log"
+    (log_root / filename).write_text("old\nnew\n", encoding="utf-8")
+    if timestamped:
+        (log_root / "orchestrator.log").symlink_to(filename)
     (log_root / "oracle-worker.log").write_text("worker\n", encoding="utf-8")
     orchestrator = Orchestrator(tmp_path / "orchestrator.sqlite", workspace_root=tmp_path, log_root=log_root)
 

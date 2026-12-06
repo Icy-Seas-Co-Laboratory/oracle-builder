@@ -100,6 +100,37 @@ def test_training_and_deployment_profiles_are_distinct(tmp_path, monkeypatch):
     assert validate_run_artifact(training)["valid"]
 
 
+def test_deployment_preserves_pca_matrix_and_rebinds_its_provenance(tmp_path, monkeypatch):
+    import numpy as np
+    from oracle_builder.artifacts import read_run_manifest, reopen_run_artifact
+    from oracle_builder.embedding.pca import write_embedding_pca
+
+    training = _complete_training_record(tmp_path)
+    source = read_run_manifest(training)
+    reopen_run_artifact(training, reason="Add PCA test fixture")
+    config = _config()
+    config["artifact"] = {"artifact_id": source["artifact_id"]}
+    write_embedding_pca([np.eye(4)], training, config, ["a", "b", "c", "d"])
+    seal_run_artifact(training)
+    before = (training / "model/embedding_pca.npz").read_bytes()
+
+    def fake_environment(path):
+        layout = RunLayout(path)
+        layout.environment.write_text("{}\n")
+        layout.requirements.write_text("")
+        return {}
+
+    monkeypatch.setattr("oracle_builder.artifacts.deployment.write_environment", fake_environment)
+    deployment = tmp_path / "deployment-pca"
+    result = publish_deployment_asset(training, deployment)
+    assert (deployment / "model/embedding_pca.npz").read_bytes() == before
+    metadata = json.loads((deployment / "model/embedding_pca.json").read_text())
+    assert metadata["artifact_id"] == result["artifact_id"]
+    assert metadata["origin_artifact_id"] == source["artifact_id"]
+    assert "embedding_pca" in read_run_manifest(deployment)["capabilities"]
+    assert validate_run_artifact(deployment)["valid"]
+
+
 def test_deployment_product_does_not_package_downstream_clustering_evidence(
     tmp_path, monkeypatch
 ):

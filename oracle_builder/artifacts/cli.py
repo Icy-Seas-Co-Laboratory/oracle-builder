@@ -56,6 +56,13 @@ def build_parser() -> argparse.ArgumentParser:
     materialize.add_argument("output")
     materialize.add_argument("--dataset")
     materialize.add_argument("--source-root")
+    upgrade = commands.add_parser("upgrade", help="Upgrade a sealed artifact in place, retaining a recoverable prior revision.")
+    upgrade.add_argument("run")
+    upgrade.add_argument("output", nargs="?", help="Optional path for an exported next revision; default upgrades RUN in place.")
+    upgrade.add_argument("--dataset")
+    upgrade.add_argument("--batch-size", type=int, default=32)
+    upgrade_info = commands.add_parser("upgrade-info", help="Inspect an artifact's offline upgrade needs.")
+    upgrade_info.add_argument("run")
     return parser
 
 
@@ -95,6 +102,14 @@ def main(argv: list[str] | None = None) -> int:
             dataset=args.dataset,
             source_root=args.source_root,
         )
+    elif args.command == "upgrade":
+        # Deliberately lazy: ordinary artifact inspection must not import the
+        # TensorFlow/data stack used only for a missing PCA backfill.
+        from oracle_builder.artifacts.upgrade import upgrade_model_artifact
+        result = upgrade_model_artifact(args.run, args.output, dataset=args.dataset, batch_size=args.batch_size)
+    elif args.command == "upgrade-info":
+        from oracle_builder.artifacts.upgrade import upgrade_info
+        result = upgrade_info(args.run)
     else:
         result = unpack_run_artifact(args.package, args.output)
     print(json.dumps(result, indent=2, sort_keys=True, default=str))

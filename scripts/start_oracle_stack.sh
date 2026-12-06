@@ -11,6 +11,9 @@ WEBGUI_PORT="${ORACLE_WEBGUI_PORT:-5111}"
 STARTUP_TIMEOUT_SECONDS="${ORACLE_STARTUP_TIMEOUT_SECONDS:-300}"
 ORCHESTRATOR_URL="http://${HOST}:${ORCHESTRATOR_PORT}"
 LOG_DIR="$RUNTIME_DIR/logs"
+LOG_SESSION="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+STACK_LOG=""
+SHUTDOWN_REASON="launcher exit"
 WORKER_PIDS=()
 ORCHESTRATOR_PID=""
 INFERENCE_PID=""
@@ -166,32 +169,57 @@ raise SystemExit(0 if "startup_reconciliation" in payload else 1)
 '
 }
 
+prepare_log() {
+  local name="$1" path="$LOG_DIR/${1}-${LOG_SESSION}.log"
+  # Retain the last pre-session log when upgrading an existing runtime.
+  if [[ -f "$LOG_DIR/$name.log" && ! -L "$LOG_DIR/$name.log" ]]; then
+    mv "$LOG_DIR/$name.log" "$LOG_DIR/$name-before-${LOG_SESSION}.log" || return
+  fi
+  (set -o noclobber; : >"$path") || return
+  ln -sfn "${name}-${LOG_SESSION}.log" "$LOG_DIR/$name.log" || return
+  printf '%s\n' "$path"
+}
+
+log_lifecycle() {
+  [[ -z "$STACK_LOG" ]] && return 0
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$STACK_LOG" || true
+}
+
 stop_process() {
-  local pid="$1"
+  local pid="$1" name="$2" status=0
   [[ -z "$pid" ]] && return 0
   if kill -0 "$pid" >/dev/null 2>&1; then
     kill "$pid" >/dev/null 2>&1 || true
-    wait "$pid" 2>/dev/null || true
   fi
+  wait "$pid" 2>/dev/null || status=$?
+  log_lifecycle "$name pid=$pid exit_status=$status"
 }
 
 cleanup() {
   local exit_code=$?
-  trap - EXIT INT TERM
-  stop_process "$WEBGUI_PID"
-  stop_process "$ORCHESTRATOR_PID"
-  stop_process "$INFERENCE_PID"
+  trap - EXIT INT TERM ERR
+  log_lifecycle "Stopping stack: reason=$SHUTDOWN_REASON exit_status=$exit_code"
+  stop_process "$WEBGUI_PID" webgui
+  stop_process "$ORCHESTRATOR_PID" orchestrator
+  stop_process "$INFERENCE_PID" inference-runtime
   # Bash 3.2 (the system Bash on macOS) treats expansion of an empty indexed
   # array as an unset variable under `set -u`. The startup can fail before any
   # workers are launched, so guard the expansion used by the cleanup trap.
   if [[ -n "${WORKER_PIDS[*]-}" ]]; then
-    for worker_pid in "${WORKER_PIDS[@]}"; do stop_process "$worker_pid"; done
+    for worker_pid in "${WORKER_PIDS[@]}"; do stop_process "$worker_pid" oracle-worker; done
   fi
   if [[ -n "$LOCAL_JOIN_TOKEN_FILE" && -f "$LOCAL_JOIN_TOKEN_FILE" ]]; then rm -f "$LOCAL_JOIN_TOKEN_FILE"; fi
   exit "$exit_code"
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'SHUTDOWN_REASON="SIGINT received"; exit 130' INT
+trap 'SHUTDOWN_REASON="SIGTERM received"; exit 143' TERM
+trap 'SHUTDOWN_REASON="command failed at line $LINENO (status $?)"' ERR
+
+mkdir -p "$LOG_DIR"
+STACK_LOG="$(prepare_log stack)"
+log_lifecycle "Starting stack: launcher_pid=$$ session=$LOG_SESSION"
 
 require_command uv
 require_command npm
@@ -258,6 +286,7 @@ fi
 
 if [[ "$ORCHESTRATOR_RUNNING" == "0" ]]; then
   echo "Starting oracle-orchestrator…"
+  ORCHESTRATOR_LOG="$(prepare_log orchestrator)"
   # Keep one non-empty argv array. Bash 3 with `set -u` treats an empty
   # indexed array expansion as unset, which broke the no-S3/no-profile local
   # startup path on macOS.
@@ -296,12 +325,14 @@ if [[ "$ORCHESTRATOR_RUNNING" == "0" ]]; then
     ORCHESTRATOR_EXTRAS=(--extra api)
     if [[ -n "$ARTIFACT_S3_BUCKET" ]]; then ORCHESTRATOR_EXTRAS+=(--extra storage-s3); fi
     exec uv run "${ORCHESTRATOR_EXTRAS[@]}" oracle-orchestrator "${ORCHESTRATOR_ARGS[@]}"
-  ) >"$LOG_DIR/orchestrator.log" 2>&1 &
+  ) >"$ORCHESTRATOR_LOG" 2>&1 &
   ORCHESTRATOR_PID=$!
+  log_lifecycle "Started orchestrator pid=$ORCHESTRATOR_PID log=$ORCHESTRATOR_LOG"
   wait_for "orchestrator" "$ORCHESTRATOR_URL/health/live" "$ORCHESTRATOR_PID"
 fi
 
 echo "Starting resident inference runtime…"
+INFERENCE_LOG="$(prepare_log inference-runtime)"
 (
   cd "$ROOT_DIR"
   export ORACLE_INFERENCE_RUNTIME_TOKEN="$INFERENCE_INTERNAL_TOKEN"
@@ -314,8 +345,9 @@ echo "Starting resident inference runtime…"
     --artifact-root "$RUNTIME_DIR/artifacts" \
     --host 127.0.0.1 \
     --port "$INFERENCE_PORT"
-) >"$LOG_DIR/inference-runtime.log" 2>&1 &
+) >"$INFERENCE_LOG" 2>&1 &
 INFERENCE_PID=$!
+log_lifecycle "Started inference-runtime pid=$INFERENCE_PID log=$INFERENCE_LOG"
 wait_for "inference-runtime" "http://127.0.0.1:${INFERENCE_PORT}/internal/v2/health" "$INFERENCE_PID"
 
 # Keep the worker in its existing pool across restarts. Queued work is scoped
@@ -419,6 +451,7 @@ elif [[ "$ACCELERATOR" == "metal" ]]; then
   WORKER_CAPABILITIES+=(--capability "gpu_ids=0")
 fi
 for LOCAL_POOL_ID in "${LOCAL_POOL_IDS[@]}"; do
+WORKER_LOG="$(prepare_log "oracle-worker-${LOCAL_POOL_ID}")"
 (
   cd "$ROOT_DIR"
   export ORACLE_BUILDER_WORKER_REGISTRATION_TOKEN
@@ -458,8 +491,9 @@ for LOCAL_POOL_ID in "${LOCAL_POOL_IDS[@]}"; do
     worker_child=$!
     wait "$worker_child" || true
   done
-) >"$LOG_DIR/oracle-worker-${LOCAL_POOL_ID}.log" 2>&1 &
+) >"$WORKER_LOG" 2>&1 &
 WORKER_PID=$!
+log_lifecycle "Started oracle-worker pid=$WORKER_PID pool=$LOCAL_POOL_ID log=$WORKER_LOG"
 WORKER_PIDS+=("$WORKER_PID")
 for attempt in $(seq 1 20); do
   if curl --noproxy '*' --fail --silent "$ORCHESTRATOR_URL/v1/workers?pool_id=$LOCAL_POOL_ID" | python3 -c '
@@ -487,13 +521,15 @@ done
 done
 
 echo "Starting web GUI…"
+WEBGUI_LOG="$(prepare_log webgui)"
 (
   cd "$ROOT_DIR/webgui"
   export ORCHESTRATOR_URL
   export ORCHESTRATOR_OPERATOR_TOKEN="${ORACLE_ORCHESTRATOR_TOKEN:-}"
   exec npm run dev -- --host "$HOST" --port "$WEBGUI_PORT"
-) >"$LOG_DIR/webgui.log" 2>&1 &
+) >"$WEBGUI_LOG" 2>&1 &
 WEBGUI_PID=$!
+log_lifecycle "Started webgui pid=$WEBGUI_PID log=$WEBGUI_LOG"
 wait_for "webgui" "http://${HOST}:${WEBGUI_PORT}/" "$WEBGUI_PID"
 
 cat <<EOF
@@ -506,6 +542,12 @@ Oracle Builder stack is running.
   Accelerator:   ${ACCELERATOR}
 
 Press Ctrl-C to stop the stack. Logs are in ${LOG_DIR}.
+Launch log: ${STACK_LOG}
 EOF
 
-wait "$WEBGUI_PID"
+SHUTDOWN_REASON="webgui exited"
+if wait "$WEBGUI_PID"; then
+  exit 0
+else
+  exit "$?"
+fi

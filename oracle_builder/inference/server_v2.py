@@ -129,7 +129,7 @@ def create_inference_runtime_app(
     *,
     materialized_root: str | Path | None = None,
     max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
-    max_items: int = 64,
+    max_items: int = 1024,
 ) -> FastAPI:
     """Create the loopback-only serving app used by the public API proxy."""
     if not isinstance(internal_token, str) or not internal_token:
@@ -212,7 +212,24 @@ def create_inference_runtime_app(
         except (ResidentRuntimeError, ValueError) as exc:
             _LOG.exception("Resident model warmup failed")
             raise _detail(409, "Model warmup failed") from exc
-        return {"model": model.to_dict(), "capabilities": capabilities, "runtime": result}
+        diagnostics = result.get("runtime")
+        effective_max_batch_size = (
+            diagnostics.get("max_batch_size")
+            if isinstance(diagnostics, dict)
+            else None
+        )
+        if (
+            isinstance(effective_max_batch_size, bool)
+            or not isinstance(effective_max_batch_size, int)
+            or effective_max_batch_size < 1
+        ):
+            effective_max_batch_size = 1
+        return {
+            "model": model.to_dict(),
+            "capabilities": capabilities,
+            "runtime": result,
+            "effective_max_batch_size": effective_max_batch_size,
+        }
 
     @app.get("/internal/v2/models/{artifact_id}:describe")
     async def describe(
@@ -297,9 +314,9 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8111)
     parser.add_argument("--max-request-mib", type=int, default=32)
-    parser.add_argument("--max-items", type=int, default=64)
+    parser.add_argument("--max-items", type=int, default=1024)
     parser.add_argument("--max-loaded-models", type=int, default=2)
-    parser.add_argument("--classification-max-batch-size", type=int, default=64)
+    parser.add_argument("--classification-max-batch-size", type=int, default=1024)
     parser.add_argument("--classification-max-wait-ms", type=int, default=8)
     parser.add_argument("--queue-capacity", type=int, default=1024)
     args = parser.parse_args()

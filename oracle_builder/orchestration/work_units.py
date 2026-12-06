@@ -140,6 +140,13 @@ def build_work_unit(
             if not isinstance(raw_posthoc, Mapping) or action_parameters:
                 raise ValueError("posthoc_fit must be an object and cannot share a training policy")
             action_parameters = {"posthoc_fit": dict(raw_posthoc)}
+        raw_upgrade = parameters.get("artifact_upgrade")
+        if raw_upgrade is not None:
+            if not isinstance(raw_upgrade, Mapping) or action_parameters or configuration is not None:
+                raise ValueError("artifact_upgrade cannot share a training policy or configuration")
+            if set(raw_upgrade) - {"target_version", "batch_size", "name"}:
+                raise ValueError("artifact_upgrade contains unsupported parameters")
+            action_parameters = {"artifact_upgrade": dict(raw_upgrade)}
     return WorkUnit(
         work_unit_id=work_unit_id,
         attempt_id=attempt_id,

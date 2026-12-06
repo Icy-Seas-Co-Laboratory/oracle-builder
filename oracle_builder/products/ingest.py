@@ -16,6 +16,8 @@ import tensorflow as tf
 from tensorflow import keras
 
 from oracle_builder.classification.features import L2Normalization
+from oracle_builder import __version__
+from oracle_builder.artifacts.versions import MODEL_BUNDLE_SCHEMA_VERSION
 
 from oracle_builder.artifacts import (
     RunLayout,
@@ -635,7 +637,8 @@ def ingest_keras_model(
         (layout.model / "inspection.json").write_text(json.dumps(inspection, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         model_manifest = {
             "schema_name": "oracle_builder_inference_bundle",
-            "schema_version": "1.0.0",
+            "schema_version": MODEL_BUNDLE_SCHEMA_VERSION,
+            "producer": {"name": "oracle-builder", "version": __version__},
             "model_asset_id": str(uuid.uuid4()),
             "artifact_id": manifest["artifact_id"],
             "run_id": run_id,
@@ -799,7 +802,8 @@ def ingest_savedmodel(
         (layout.model / "inspection.json").write_text(json.dumps(inspection, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         exported = layout.model / "export_savedmodel"
         model_manifest = {
-            "schema_name": "oracle_builder_inference_bundle", "schema_version": "1.0.0",
+            "schema_name": "oracle_builder_inference_bundle", "schema_version": MODEL_BUNDLE_SCHEMA_VERSION,
+            "producer": {"name": "oracle-builder", "version": __version__},
             "model_asset_id": str(uuid.uuid4()), "artifact_id": manifest["artifact_id"], "run_id": run_id,
             "task": task, "architecture": "external_savedmodel", "input": config["external_model_contract"]["input"],
             "outputs": config["external_model_contract"]["outputs"],

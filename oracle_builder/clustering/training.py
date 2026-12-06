@@ -589,11 +589,22 @@ def train_clustering_run(
         )
 
         save_report = save_model_artifacts(model, output, config)
+        from oracle_builder.embedding.pca import embedding_batches, write_embedding_pca
+
+        pca = write_embedding_pca(
+            embedding_batches(
+                model, source.indexed_image_dataset(index, batch_size=inference_plan.batch_size),
+                sample_count=len(index),
+            ),
+            output, config, [ref.uuid for ref in index.refs],
+            fit_scope="all_training_inputs",
+        )
         load_report = run_load_tests(output, config, save_report)
         write_load_test_report(output, load_report)
         summary = {
             "clustering": cluster_index.summary(),
             "serving_embedding_health": embedding_health,
+            "embedding_pca": pca,
             "training": {key: values[-1] for key, values in history.history.items() if values},
             "inference_batching": inference_plan.to_dict(),
             "distribution": {

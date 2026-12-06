@@ -249,6 +249,63 @@ class _PredictionLane:
                         ),
                     }
                 )
+                batch_diagnostics = combined.parameters.get("batch_diagnostics")
+                if isinstance(batch_diagnostics, dict):
+                    phase_timings = batch_diagnostics.get("phase_timings_ms")
+                    bounded_timings = {
+                        name: float(value)
+                        for name in ("prepare", "model", "evidence")
+                        if isinstance(phase_timings, dict)
+                        and isinstance(
+                            (value := phase_timings.get(name)), (int, float)
+                        )
+                        and not isinstance(value, bool)
+                        and np.isfinite(value)
+                        and value >= 0
+                    }
+                    prepared_item_count = batch_diagnostics.get(
+                        "prepared_item_count", len(all_items)
+                    )
+                    if not isinstance(prepared_item_count, int) or isinstance(
+                        prepared_item_count, bool
+                    ):
+                        prepared_item_count = len(all_items)
+                    result_set.parameters["batch_diagnostics"] = {
+                        "item_count": len(all_items),
+                        "prepared_item_count": max(
+                            0, min(prepared_item_count, len(all_items))
+                        ),
+                        "phase_timings_ms": bounded_timings,
+                        "scope": (
+                            "shared_resident_batch"
+                            if len(pending) > 1
+                            else "resident_request_batch"
+                        ),
+                    }
+                    fallback_count = batch_diagnostics.get(
+                        "scalar_compatibility_fallback_count"
+                    )
+                    if isinstance(fallback_count, int) and not isinstance(
+                        fallback_count, bool
+                    ):
+                        result_set.parameters["batch_diagnostics"][
+                            "scalar_compatibility_fallback_count"
+                        ] = max(0, min(fallback_count, len(all_items)))
+                    algorithm = batch_diagnostics.get("identity_evidence_algorithm")
+                    if isinstance(algorithm, str) and algorithm:
+                        result_set.parameters["batch_diagnostics"]["identity_evidence_algorithm"] = algorithm
+                    for name in (
+                        "identity_evidence_tie_resolution",
+                        "identity_evidence_support_tie_resolution",
+                    ):
+                        value = batch_diagnostics.get(name)
+                        if (
+                            isinstance(value, (int, float))
+                            and not isinstance(value, bool)
+                            and np.isfinite(value)
+                            and value > 0
+                        ):
+                            result_set.parameters["batch_diagnostics"][name] = float(value)
                 for sequence, result in enumerate(
                     combined.results[offset : offset + len(request.items)]
                 ):
@@ -282,7 +339,7 @@ class ResidentInferenceRuntime:
         self,
         *,
         max_loaded_models: int = 2,
-        classification_max_batch_size: int = 64,
+        classification_max_batch_size: int = 1024,
         classification_max_wait_ms: int = 8,
         queue_capacity: int = 1024,
         loader: Callable[[Path], InferenceBundle] | None = None,

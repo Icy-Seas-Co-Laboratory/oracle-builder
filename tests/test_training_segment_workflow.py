@@ -242,6 +242,10 @@ save_predictions = false
     )) == 0
     assert read_run_manifest(run_dir)["status"] == "complete"
     assert validate_run_artifact(run_dir)["valid"]
+    pca = json.loads((run_dir / "model/embedding_pca.json").read_text())
+    assert pca["sample_count"] == 6  # Training only; six validation items are excluded.
+    assert pca["fit_scope"] == "train"
+    assert (run_dir / pca["path"]).is_file()
 
 
 def test_cpu_ordered_batch_segments_match_uninterrupted_model_and_optimizer(tmp_path):

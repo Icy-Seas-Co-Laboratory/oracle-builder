@@ -18,6 +18,18 @@ auto-detection with `ORACLE_ACCELERATOR=cpu`, `cuda`, or `metal`. The local GUI
 and Orchestrator use ports 5111 and 8110 by default. Open the GUI at
 `http://127.0.0.1:5111/`; runtime state is kept under `.oracle-runtime/`.
 
+Each launch keeps separate service logs in `.oracle-runtime/logs/`, named with
+a UTC timestamp and launcher PID, for example
+`orchestrator-20261206T014110Z-18377.log`. The familiar `orchestrator.log`,
+`inference-runtime.log`, `webgui.log`, and worker log paths are symlinks to the
+latest launch. Existing regular log files are archived before replacing them
+with symlinks. Logs are retained until explicitly removed.
+
+`stack.log` points to the latest lifecycle log, which records startup, child
+PIDs, launcher shutdown reason, and exit statuses. Check it alongside the service
+logs when diagnosing a stop. A forced kill (`SIGKILL`) or power loss cannot
+write a shutdown entry. These changes take effect on the next stack launch.
+
 For a containerized single-host deployment, use the [Docker demo guide](../deploy/docker/README.md).
 
 ## Choose a first workflow

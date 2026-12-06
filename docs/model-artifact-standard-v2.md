@@ -3,6 +3,10 @@
 V2 separates the deployable model from the training record while retaining the
 V1 directory reader and compatibility fields.
 
+The current additive standard is **2.1.0**, introduced with Oracle Builder
+**0.3.0**. It adds versioned capabilities and artifact upgrade provenance while
+retaining support for standard **2.0.0** artifacts. See [artifact upgrades and versioning](run-artifact-v1.md#upgrade-completed-artifacts).
+
 ## Profiles
 
 `artifact.json.standard.profile` is one of:

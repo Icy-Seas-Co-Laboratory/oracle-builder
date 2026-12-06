@@ -234,6 +234,8 @@ def fit_existing_model_posthoc(
         model_manifest["artifact_id"] = product_manifest["artifact_id"]
         model_manifest["run_id"] = run_id
         model_manifest["source_model_artifact_id"] = source_manifest["artifact_id"]
+        from oracle_data_contracts.artifacts.pca import rebind_pca
+        rebind_pca(output, artifact_id=product_manifest["artifact_id"], run_id=run_id)
         model_manifest.get("outputs", {}).pop("posthoc", None)
         model_manifest_path.write_text(json.dumps(model_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         contract_path = output / "model" / "contract.json"

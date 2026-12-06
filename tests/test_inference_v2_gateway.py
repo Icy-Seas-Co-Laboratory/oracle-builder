@@ -1,12 +1,16 @@
 """Public V2 gateway keeps artifact selection and authorization at the control plane."""
 
 from hashlib import sha256
+import json
+from types import SimpleNamespace
 
 import httpx
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from oracle_builder.orchestration.api import create_app
+from oracle_builder.orchestration.pca_read import PcaUnavailable
+from test_pca_read import _artifact
 
 
 FINGERPRINT = "a" * 64
@@ -35,6 +39,10 @@ class _Catalog:
 
     def stop_operation_runner(self):
         pass
+
+    def _model_artifact_ref_for_inference(self, artifact):
+        assert artifact is ARTIFACT
+        return object()
 
 
 def _app(calls):
@@ -123,3 +131,63 @@ def test_gateway_lists_embedding_and_clustering_artifacts():
     with TestClient(app) as client:
         models = client.get("/v2/inference/models").json()["models"]
     assert {row["task"] for row in models} == {"classification", "embedding", "clustering", "segmentation"}
+
+
+def test_gateway_reads_verified_labels_without_contacting_resident_runtime(tmp_path):
+    calls = []
+    app, token = _app(calls)
+    root = tmp_path / "model"
+    (root / "model").mkdir(parents=True)
+    labels = [{"class_index": 4, "label_id": "label-4", "name": "copepod", "concept_id": "concept-4"}]
+    payload = json.dumps({"outputs": {"labels": labels}}).encode()
+    label_path = root / "model" / "model_manifest.json"
+    label_path.write_bytes(payload)
+    (root / "artifact.json").write_text(json.dumps({
+        "artifact_id": "model-1", "fingerprint_sha256": FINGERPRINT,
+        "inventory": [{"path": "model/model_manifest.json", "sha256": sha256(payload).hexdigest()}],
+    }), encoding="utf-8")
+    app.state.orchestrator.artifact_store = SimpleNamespace(resolve=lambda _: root)
+    with TestClient(app) as client:
+        assert client.get("/v2/inference/models/model-1/labels").status_code == 401
+        headers = {"Authorization": f"Bearer {token}", "X-Artifact-Fingerprint": FINGERPRINT}
+        response = client.get("/v2/inference/models/model-1/labels", headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {
+        "artifact_id": "model-1", "artifact_fingerprint_sha256": FINGERPRINT,
+        "labels": labels,
+    }
+    assert calls == []
+
+
+def test_gateway_pca_requires_role_fingerprint_and_reads_without_runtime(tmp_path):
+    calls = []
+    app, token = _app(calls)
+    root, _ = _artifact(tmp_path)
+    manifest = json.loads((root / "artifact.json").read_text())
+    manifest["artifact_id"] = "model-1"
+    manifest["fingerprint_sha256"] = FINGERPRINT
+    (root / "artifact.json").write_text(json.dumps(manifest))
+    app.state.orchestrator._model_artifact_ref_for_inference = lambda artifact: object()
+    app.state.orchestrator.artifact_store = SimpleNamespace(resolve=lambda ref: root)
+    with TestClient(app) as client:
+        assert client.get("/v2/inference/models/model-1/pca").status_code == 401
+        assert client.get("/v2/inference/models/model-1/pca", headers={"Authorization": f"Bearer {token}"}).status_code == 400
+        bad = {"Authorization": f"Bearer {token}", "X-Artifact-Fingerprint": "b" * 64}
+        assert client.get("/v2/inference/models/model-1/pca", headers=bad).status_code == 409
+        good = {"Authorization": f"Bearer {token}", "X-Artifact-Fingerprint": FINGERPRINT}
+        response = client.get("/v2/inference/models/model-1/pca", headers=good)
+        assert response.status_code == 200
+        assert response.json()["components_returned"] == 32
+        (root / "model/embedding_pca.npz").unlink()
+        missing = client.get("/v2/inference/models/model-1/pca", headers=good)
+        assert missing.status_code == 404
+        assert missing.json()["detail"]["code"] == "pca_unavailable"
+        unknown = client.get("/v2/inference/models/unknown/pca", headers=good)
+        assert unknown.status_code == 404 and unknown.json()["detail"]["code"] == "pca_unavailable"
+        def unavailable_payload(ref):
+            raise FileNotFoundError("/private/model/path")
+        app.state.orchestrator.artifact_store.resolve = unavailable_payload
+        absent = client.get("/v2/inference/models/model-1/pca", headers=good)
+        assert absent.status_code == 404
+        assert "/private" not in absent.text
+    assert calls == []

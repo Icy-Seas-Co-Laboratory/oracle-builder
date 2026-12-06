@@ -175,3 +175,162 @@ def test_packet_batch_excludes_duplicate_self_uuids_and_handles_zero_queries():
     assert [
         row["label"] for row in small_blocks[1]["knn"]["neighbors"]
     ] == [0, 1, 2, 3]
+
+
+def test_packet_batch_keeps_deterministic_batched_order_for_near_neighbors_after_self_exclusion(
+    monkeypatch,
+):
+    index = IdentityEvidenceIndex.build(
+        np.asarray(
+            [
+                [1.0, 0.0],
+                [0.9, 0.1],
+                [1.0, 0.0],
+                [1.0, 0.001],
+                [0.0, 1.0],
+            ],
+            dtype="float32",
+        ),
+        np.asarray([2, 2, 0, 1, 1]),
+        ["self", "self", "first", "boundary", "distant"],
+    )
+    probabilities = np.asarray([[0.6, 0.3, 0.1]], dtype="float32")
+    def unexpected_scalar(*_args, **_kwargs):
+        raise AssertionError("near-neighbor batch must not fall back to scalar search")
+
+    monkeypatch.setattr(index, "packet", unexpected_scalar)
+    diagnostics = {}
+
+    packets = index.packet_batch(
+        np.asarray([[1.0, 0.0]], dtype="float32"),
+        probabilities,
+        query_uuids=["self"],
+        k=1,
+        query_block_size=1,
+        reference_block_size=2,
+        diagnostics=diagnostics,
+    )
+
+    assert diagnostics == {
+        "scalar_compatibility_fallback_count": 0,
+        "identity_evidence_algorithm": "exhaustive_batched_operational_ties_v4",
+        "identity_evidence_tie_resolution": 2e-6,
+        "identity_evidence_support_tie_resolution": 2e-6,
+    }
+    assert packets[0]["knn"]["nearest_neighbor_uuid"] == "first"
+    assert all(
+        neighbor["uuid"] != "self"
+        for neighbor in packets[0]["knn"]["neighbors"]
+    )
+
+
+def test_packet_batch_keeps_nonambiguous_and_tiny_indices_on_fast_path(monkeypatch):
+    index = IdentityEvidenceIndex.build(
+        np.asarray([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]], dtype="float32"),
+        np.asarray([0, 1, 2]),
+        ["first", "second", "third"],
+    )
+
+    def unexpected_scalar(*_args, **_kwargs):
+        raise AssertionError("nonambiguous batch query used scalar compatibility path")
+
+    monkeypatch.setattr(index, "packet", unexpected_scalar)
+    diagnostics = {}
+    packet = index.packet_batch(
+        np.asarray([[1.0, 0.0]], dtype="float32"),
+        np.asarray([[0.8, 0.1, 0.1]], dtype="float32"),
+        k=1,
+        query_block_size=1,
+        reference_block_size=1,
+        diagnostics=diagnostics,
+    )[0]
+
+    assert packet["knn"]["nearest_neighbor_uuid"] == "first"
+    assert diagnostics == {
+        "scalar_compatibility_fallback_count": 0,
+        "identity_evidence_algorithm": "exhaustive_batched_operational_ties_v4",
+        "identity_evidence_tie_resolution": 2e-6,
+        "identity_evidence_support_tie_resolution": 2e-6,
+    }
+    empty_diagnostics = {}
+    assert index.packet_batch(
+        np.empty((0, 2), dtype="float32"),
+        np.empty((0, 3), dtype="float32"),
+        diagnostics=empty_diagnostics,
+    ) == []
+    assert empty_diagnostics == {
+        "scalar_compatibility_fallback_count": 0,
+        "identity_evidence_algorithm": "exhaustive_batched_operational_ties_v4",
+        "identity_evidence_tie_resolution": 2e-6,
+        "identity_evidence_support_tie_resolution": 2e-6,
+    }
+
+    tiny = IdentityEvidenceIndex.build(
+        np.asarray([[1.0, 0.0], [0.0, 1.0]], dtype="float32"),
+        np.asarray([0, 1]),
+        ["self", "remaining"],
+    )
+    monkeypatch.setattr(tiny, "packet", unexpected_scalar)
+    tiny_packet = tiny.packet_batch(
+        np.asarray([[1.0, 0.0]], dtype="float32"),
+        np.asarray([[0.8, 0.2]], dtype="float32"),
+        query_uuids=["self"],
+        k=5,
+    )[0]
+    assert tiny_packet["knn"]["k_used"] == 1
+    assert tiny_packet["knn"]["nearest_neighbor_uuid"] == "remaining"
+
+
+def test_packet_batch_canonicalizes_near_ties_across_block_shapes():
+    """A sub-resolution score difference cannot change an evidence label."""
+    index = IdentityEvidenceIndex.build(
+        np.asarray(
+            [[1.0, 0.001], [1.0, 0.0], [0.0, 1.0]], dtype="float32"
+        ),
+        np.asarray([3, 8, 9]),
+        ["stable-first", "raw-slightly-higher", "distant"],
+    )
+    queries = np.asarray([[1.0, 0.0], [1.0, 0.0]], dtype="float32")
+    probabilities = np.asarray([[0.1, 0.8, 0.1]] * 2, dtype="float32")
+
+    small = index.packet_batch(
+        queries, probabilities, k=1, query_block_size=1, reference_block_size=1
+    )
+    large = index.packet_batch(
+        queries, probabilities, k=1, query_block_size=8, reference_block_size=8
+    )
+
+    assert small == large
+    assert [packet["knn"]["nearest_neighbor_uuid"] for packet in small] == [
+        "stable-first", "stable-first"
+    ]
+    assert [packet["knn"]["strongest_label"] for packet in small] == [3, 3]
+    assert [packet["prototype"]["predicted_class"] for packet in small] == [3, 3]
+
+
+def test_packet_batch_canonicalizes_adversarial_near_duplicates_with_filler_queries():
+    rng = np.random.default_rng(991)
+    base = rng.normal(size=257).astype("float32")
+    base /= np.linalg.norm(base)
+    references = rng.normal(size=(67, 257)).astype("float32")
+    references[:12] = base + rng.normal(
+        scale=1e-4, size=(12, 257),
+    ).astype("float32")
+    index = IdentityEvidenceIndex.build(
+        references, np.arange(67) % 4, [str(index) for index in range(67)]
+    )
+    query = base[None, :]
+    probabilities = np.asarray([[0.4, 0.3, 0.2, 0.1]], dtype="float32")
+    small = index.packet_batch(query, probabilities, k=5, query_block_size=1, reference_block_size=7)
+    fillers = rng.normal(size=(15, 257)).astype("float32")
+    large = index.packet_batch(
+        np.vstack((query, fillers)),
+        np.repeat(probabilities, 16, axis=0),
+        k=5,
+        query_block_size=16,
+        reference_block_size=67,
+    )
+    expected_neighbors = [row["uuid"] for row in small[0]["knn"]["neighbors"]]
+    assert [row["uuid"] for row in large[0]["knn"]["neighbors"]] == expected_neighbors
+    assert large[0]["knn"]["strongest_label"] == small[0]["knn"]["strongest_label"]
+    assert large[0]["prototype"]["predicted_class"] == small[0]["prototype"]["predicted_class"]

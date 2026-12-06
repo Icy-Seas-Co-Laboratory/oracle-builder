@@ -13,12 +13,45 @@ from oracle_builder.progress import BatchProgress
 
 
 EVIDENCE_SCHEMA_VERSION = 1
+# Evidence is an exhaustive, deterministic search rather than an approximate
+# nearest-neighbour index. Batched float32 products can differ from scalar GEMV
+# by a few ULP, so equal evidence scores are resolved only by reference index.
+# That stable policy is operationally meaningful; machine-precision score
+# differences are not.
+# Scores within this resolution are operationally indistinguishable.  We rank
+# them as a stable reference-index tie so CPU/GPU/BLAS reduction order cannot
+# alter an annotation-facing neighbour or its support label.
+EVIDENCE_SIMILARITY_TIE_RESOLUTION = 2e-6
+EVIDENCE_SUPPORT_TIE_RESOLUTION = 2e-6
+EVIDENCE_ALGORITHM = "exhaustive_batched_operational_ties_v4"
 
 
 def _normalize(values: np.ndarray) -> np.ndarray:
     values = np.asarray(values, dtype="float32")
     norms = np.linalg.norm(values, axis=-1, keepdims=True)
     return np.divide(values, norms, out=np.zeros_like(values), where=norms > 0)
+
+
+def _operational_rank(values: np.ndarray, resolution: float) -> np.ndarray:
+    """Return stable ranking buckets while retaining raw scores for display."""
+    return np.rint(np.asarray(values, dtype="float64") / resolution)
+
+
+def _coarse_similarity_guard(dimension: int) -> float:
+    """Bound float32 dot-product drift before deterministic candidate rescoring."""
+    epsilon = float(np.finfo("float32").eps)
+    scaled = max(0.0, float(dimension) * epsilon)
+    gamma = scaled / (1.0 - scaled) if scaled < 1.0 else 1.0
+    return EVIDENCE_SIMILARITY_TIE_RESOLUTION + 2.0 * gamma
+
+
+def _deterministic_similarities(
+    query: np.ndarray, references: np.ndarray,
+) -> np.ndarray:
+    """Score a bounded candidate set with a fixed float64 elementwise reduction."""
+    query64 = np.asarray(query, dtype="float64")
+    references64 = np.asarray(references, dtype="float64")
+    return np.sum(references64 * query64[None, :], axis=1, dtype="float64")
 
 
 @dataclass
@@ -116,14 +149,22 @@ class IdentityEvidenceIndex:
             np.arange(len(self.embeddings), dtype="int64")[None, :],
             similarities[None, :],
             retained_k,
+            rank_similarities=_deterministic_similarities(
+                query, np.asarray(self.embeddings)
+            )[None, :],
         )
         valid = neighbor_indices[0] >= 0
+        neighbor_rank_similarities = _deterministic_similarities(
+            query, np.asarray(self.embeddings)[neighbor_indices[0, valid]],
+        )
         return self._packet_from_neighbors(
             query,
             probability_values,
             prototype_similarities,
+            _deterministic_similarities(query, np.asarray(self.prototypes)),
             neighbor_indices[0, valid],
             neighbor_similarities[0, valid],
+            neighbor_rank_similarities,
             requested_k=requested_k,
         )
 
@@ -136,12 +177,16 @@ class IdentityEvidenceIndex:
         k: int = 5,
         query_block_size: int = 64,
         reference_block_size: int = 16_384,
+        diagnostics: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Build exact evidence packets with bounded similarity working memory.
 
         Query and reference blocks are multiplied as matrices, while only each
-        query's exact top-k candidates survive between reference blocks.  This
-        avoids both one BLAS call per sample and a full
+        query's exact top-k candidates survive between reference blocks. Equal
+        similarities are first canonically binned at the documented operational
+        tie resolution, then ordered by reference index in
+        ``_exact_top_k_rows``. This avoids both one BLAS call per ordinary
+        sample and a full
         ``query_count * reference_count`` similarity matrix.
         """
         queries = np.asarray(embeddings, dtype="float32")
@@ -170,7 +215,8 @@ class IdentityEvidenceIndex:
 
         normalized_queries = _normalize(queries)
         requested_k = int(k)
-        retained_k = min(max(requested_k, 1), len(self.embeddings))
+        output_k = min(max(requested_k, 1), len(self.embeddings))
+        retained_k = output_k
         packets: list[dict[str, Any]] = []
         for query_start in range(0, len(normalized_queries), query_block_size):
             query_stop = min(query_start + query_block_size, len(normalized_queries))
@@ -182,6 +228,7 @@ class IdentityEvidenceIndex:
             best_similarities = np.full(
                 (len(query_block), retained_k), -np.inf, dtype="float32"
             )
+            coarse_guard = _coarse_similarity_guard(query_block.shape[1])
             for reference_start in range(0, len(self.embeddings), reference_block_size):
                 reference_stop = min(
                     reference_start + reference_block_size, len(self.embeddings)
@@ -198,34 +245,66 @@ class IdentityEvidenceIndex:
                 reference_indices = np.arange(
                     reference_start, reference_stop, dtype="int64"
                 )
-                candidate_indices = np.concatenate(
-                    (
-                        best_indices,
-                        np.broadcast_to(
-                            reference_indices, (len(query_block), len(reference_indices))
-                        ),
-                    ),
-                    axis=1,
-                )
-                candidate_similarities = np.concatenate(
-                    (best_similarities, similarities), axis=1
-                )
-                best_indices, best_similarities = _exact_top_k_rows(
-                    candidate_indices, candidate_similarities, retained_k
-                )
+                for row, query in enumerate(query_block):
+                    valid_positions = np.flatnonzero(
+                        ~np.isnan(similarities[row])
+                        & (similarities[row] > -np.inf)
+                    )
+                    take = min(retained_k, len(valid_positions))
+                    if take:
+                        valid_scores = similarities[row, valid_positions]
+                        if take < len(valid_positions):
+                            partition = np.argpartition(-valid_scores, take - 1)[:take]
+                            cutoff = float(np.min(valid_scores[partition]))
+                            valid_positions = valid_positions[
+                                valid_scores >= cutoff - coarse_guard
+                            ]
+                    retained = best_indices[row] >= 0
+                    candidate_indices = np.concatenate((
+                        best_indices[row, retained], reference_indices[valid_positions],
+                    ))
+                    candidate_similarities = np.concatenate((
+                        best_similarities[row, retained], similarities[row, valid_positions],
+                    ))
+                    if not len(candidate_indices):
+                        continue
+                    rank_similarities = _deterministic_similarities(
+                        query, np.asarray(self.embeddings)[candidate_indices],
+                    )
+                    selected_indices, selected_similarities = _exact_top_k_rows(
+                        candidate_indices[None, :], candidate_similarities[None, :],
+                        retained_k, rank_similarities=rank_similarities[None, :],
+                    )
+                    best_indices[row] = selected_indices[0]
+                    best_similarities[row] = selected_similarities[0]
 
             for row, query in enumerate(query_block):
                 valid = best_indices[row] >= 0
+                candidate_indices = best_indices[row, valid]
+                candidate_similarities = best_similarities[row, valid]
+                candidate_rank_similarities = _deterministic_similarities(
+                    query, np.asarray(self.embeddings)[candidate_indices],
+                )
                 packets.append(
                     self._packet_from_neighbors(
                         query,
                         probability_rows[query_start + row],
                         prototype_similarities[row],
-                        best_indices[row, valid],
-                        best_similarities[row, valid],
+                        _deterministic_similarities(
+                            query, np.asarray(self.prototypes),
+                        ),
+                        candidate_indices[:output_k],
+                        candidate_similarities[:output_k],
+                        candidate_rank_similarities[:output_k],
                         requested_k=requested_k,
                     )
                 )
+        if diagnostics is not None:
+            # Retain the established telemetry field for API compatibility.
+            diagnostics["scalar_compatibility_fallback_count"] = 0
+            diagnostics["identity_evidence_algorithm"] = EVIDENCE_ALGORITHM
+            diagnostics["identity_evidence_tie_resolution"] = EVIDENCE_SIMILARITY_TIE_RESOLUTION
+            diagnostics["identity_evidence_support_tie_resolution"] = EVIDENCE_SUPPORT_TIE_RESOLUTION
         return packets
 
     def _packet_from_neighbors(
@@ -233,21 +312,37 @@ class IdentityEvidenceIndex:
         query: np.ndarray,
         probabilities: np.ndarray,
         prototype_similarities: np.ndarray,
+        prototype_rank_similarities: np.ndarray,
         neighbor_indices: np.ndarray,
         neighbor_similarities: np.ndarray,
+        neighbor_rank_similarities: np.ndarray,
         *,
         requested_k: int,
     ) -> dict[str, Any]:
-        prototype_order = np.argsort(-prototype_similarities)
+        prototype_ranks = _operational_rank(
+            prototype_rank_similarities, EVIDENCE_SIMILARITY_TIE_RESOLUTION
+        )
+        prototype_order = np.lexsort(
+            (
+                self.prototype_labels,
+                -prototype_ranks,
+            )
+        )
         prototype_best = int(prototype_order[0])
-        prototype_second = (
-            float(prototype_similarities[prototype_order[1]]) if len(prototype_order) > 1 else 0.0
+        prototype_margin = (
+            float(
+                (prototype_ranks[prototype_best] - prototype_ranks[prototype_order[1]])
+                * EVIDENCE_SIMILARITY_TIE_RESOLUTION
+            )
+            if len(prototype_order) > 1 else 0.0
         )
         k_used = len(neighbor_indices)
         neighbor_labels = self.labels[neighbor_indices]
         label_counts: dict[int, int] = {}
         weighted_support_raw: dict[int, float] = {}
-        for label, similarity in zip(neighbor_labels, neighbor_similarities, strict=True):
+        for label, similarity in zip(
+            neighbor_labels, neighbor_rank_similarities, strict=True,
+        ):
             label = int(label)
             label_counts[label] = label_counts.get(label, 0) + 1
             weight = (float(similarity) + 1.0) / 2.0
@@ -257,10 +352,28 @@ class IdentityEvidenceIndex:
             label: value / support_total if support_total else 0.0
             for label, value in weighted_support_raw.items()
         }
-        support_order = sorted(weighted_support, key=lambda label: (-weighted_support[label], label))
+        support_ranks = {
+            label: float(_operational_rank(
+                np.asarray([value]), EVIDENCE_SUPPORT_TIE_RESOLUTION,
+            )[0])
+            for label, value in weighted_support.items()
+        }
+        support_order = sorted(
+            weighted_support,
+            key=lambda label: (
+                -support_ranks[label],
+                label,
+            ),
+        )
         strongest_label = support_order[0] if support_order else None
         strongest_support = weighted_support.get(strongest_label, 0.0)
         second_support = weighted_support.get(support_order[1], 0.0) if len(support_order) > 1 else 0.0
+        support_margin = (
+            (support_ranks[strongest_label] - support_ranks[support_order[1]])
+            * EVIDENCE_SUPPORT_TIE_RESOLUTION
+            if strongest_label is not None and len(support_order) > 1
+            else strongest_support - second_support
+        )
 
         predicted_class = int(np.argmax(probabilities))
         return {
@@ -280,9 +393,7 @@ class IdentityEvidenceIndex:
                 },
                 "predicted_class": int(self.prototype_labels[prototype_best]),
                 "nearest_similarity": float(prototype_similarities[prototype_best]),
-                "similarity_margin": float(
-                    prototype_similarities[prototype_best] - prototype_second
-                ),
+                "similarity_margin": prototype_margin,
             },
             "knn": {
                 "k_requested": requested_k,
@@ -299,7 +410,7 @@ class IdentityEvidenceIndex:
                 "weighted_label_support": {
                     str(label): float(value) for label, value in weighted_support.items()
                 },
-                "label_support_margin": float(strongest_support - second_support),
+                "label_support_margin": float(support_margin),
                 "neighbors": [
                     {
                         "uuid": str(self.uuids[index]),
@@ -315,32 +426,50 @@ class IdentityEvidenceIndex:
 
 
 def _exact_top_k_rows(
-    indices: np.ndarray, similarities: np.ndarray, k: int
+    indices: np.ndarray, similarities: np.ndarray, k: int,
+    *, rank_similarities: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Select exact row-wise top-k values with reference-index tie breaking."""
+    """Select exhaustive row-wise top-k values with operational-tie ordering.
+
+    Raw similarities are retained in the result, but their rank is based on a
+    fixed float32-resolution bucket. This deliberately treats microscopic
+    numerical drift as a tie and makes the associated reference-index
+    tiebreaker independent of the matrix multiplication block shape.
+    """
     output_indices = np.full((len(indices), k), -1, dtype="int64")
     output_similarities = np.full((len(indices), k), -np.inf, dtype="float32")
     for row in range(len(indices)):
+        ranks = similarities if rank_similarities is None else rank_similarities
         valid_positions = np.flatnonzero(
             (indices[row] >= 0)
             & ~np.isnan(similarities[row])
+            & ~np.isnan(ranks[row])
             & (similarities[row] > -np.inf)
+            & (ranks[row] > -np.inf)
         )
         take = min(k, len(valid_positions))
         if not take:
             continue
-        valid_similarities = similarities[row, valid_positions]
+        valid_similarities = ranks[row, valid_positions]
+        rank_similarities = _operational_rank(
+            valid_similarities, EVIDENCE_SIMILARITY_TIE_RESOLUTION
+        )
         if take < len(valid_positions):
-            partition = np.argpartition(-valid_similarities, take - 1)[:take]
-            cutoff = np.min(valid_similarities[partition])
-            above = valid_positions[valid_similarities > cutoff]
-            tied = valid_positions[valid_similarities == cutoff]
+            partition = np.argpartition(-rank_similarities, take - 1)[:take]
+            cutoff = np.min(rank_similarities[partition])
+            above = valid_positions[rank_similarities > cutoff]
+            tied = valid_positions[rank_similarities == cutoff]
             tied = tied[np.argsort(indices[row, tied], kind="stable")]
             selected = np.concatenate((above, tied[: take - len(above)]))
         else:
             selected = valid_positions
         order = np.lexsort(
-            (indices[row, selected], -similarities[row, selected])
+            (
+                indices[row, selected],
+                -_operational_rank(
+                    ranks[row, selected], EVIDENCE_SIMILARITY_TIE_RESOLUTION
+                ),
+            )
         )
         selected = selected[order]
         output_indices[row, :take] = indices[row, selected]

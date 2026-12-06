@@ -16,7 +16,9 @@ from oracle_data_contracts.artifacts.standard import standard_descriptor
 
 
 RUN_ARTIFACT_SCHEMA_NAME = "oracle_builder_model_run"
-RUN_ARTIFACT_SCHEMA_VERSION = "1.0.0"
+RUN_ARTIFACT_SCHEMA_VERSION = "1.1.0"
+LEGACY_RUN_ARTIFACT_SCHEMA_VERSION = "1.0.0"
+SUPPORTED_MODEL_ARTIFACT_STANDARD_VERSIONS = {"2.0.0", "2.1.0"}
 RUN_LIFECYCLES = {"working", "sealed"}
 RUN_STATUSES = {"running", "interrupted", "complete", "failed"}
 ARTIFACT_TYPES = {"model_run", "model_product"}
@@ -121,6 +123,14 @@ def _model_contract(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _producer() -> dict[str, Any]:
+    try:
+        import oracle_builder
+
+        version = oracle_builder.__version__
+    except (ImportError, AttributeError):
+        version = None
+    if version is not None:
+        return {"name": "oracle-builder", "version": version}
     try:
         version = importlib.metadata.version("oracle-builder")
     except importlib.metadata.PackageNotFoundError:
@@ -248,6 +258,7 @@ def create_run_artifact(
         },
         "artifact_type": artifact_type,
         "producer": _producer(),
+        "artifact_revision": 1,
         "artifact_id": str(uuid.uuid4()),
         "run_id": str(uuid.UUID(run_id)),
         "name": name,
@@ -257,6 +268,8 @@ def create_run_artifact(
         "updated_at": now,
         "completed_at": None,
         "lineage": dict(lineage or config.get("lineage", {})),
+        "updated_by": [],
+        "upgrade_history": [],
         "dataset": dict(config.get("dataset", {})),
         "product": dict(config.get("product", {})),
         "model": _model_contract(config),
@@ -432,6 +445,9 @@ def _fingerprint(
             semantic["artifact_type"] = manifest["artifact_type"]
         if "product" in manifest:
             semantic["product"] = manifest["product"]
+    if manifest.get("artifact_schema", {}).get("version") == RUN_ARTIFACT_SCHEMA_VERSION:
+        for key in ("artifact_revision", "updated_by", "upgrade_history", "lineage", "standard", "capabilities"):
+            semantic[key] = manifest.get(key)
     encoded = json.dumps(
         semantic, sort_keys=True, separators=(",", ":"), default=str
     ).encode("utf-8")
@@ -453,6 +469,31 @@ def seal_run_artifact(run_dir: str | Path) -> dict[str, Any]:
             raise ValueError(
                 "Cannot seal an incomplete completed-run artifact; missing: "
                 + ", ".join(missing)
+            )
+    pca_metadata = layout.model / "embedding_pca.json"
+    model_manifest_path = layout.model / "model_manifest.json"
+    if manifest.get("artifact_schema", {}).get("version") == RUN_ARTIFACT_SCHEMA_VERSION:
+        pca_capability = None
+        if pca_metadata.is_file():
+            from oracle_data_contracts.artifacts.pca import pca_status
+            if pca_status(layout.root, manifest) == "complete":
+                pca_capability = {
+                    "version": "1.0.0",
+                    "metadata": "model/embedding_pca.json",
+                    "path": "model/embedding_pca.npz",
+                }
+        manifest.setdefault("capabilities", {}).pop("embedding_pca", None)
+        if pca_capability:
+            manifest["capabilities"]["embedding_pca"] = pca_capability
+        if model_manifest_path.is_file():
+            model_manifest = json.loads(model_manifest_path.read_text(encoding="utf-8"))
+            capabilities = model_manifest.setdefault("capabilities", {})
+            capabilities.pop("embedding_pca", None)
+            if pca_capability:
+                capabilities["embedding_pca"] = pca_capability
+            model_manifest_path.write_text(
+                json.dumps(model_manifest, indent=2, sort_keys=True, default=str) + "\n",
+                encoding="utf-8",
             )
     # ``artifact.json`` and ``checksums.sha256`` are deliberately excluded
     # from the inventory.  Finalize the only covered generated file first so
@@ -497,9 +538,8 @@ def validate_run_artifact(run_dir: str | Path) -> dict[str, Any]:
     except Exception as exc:
         return {"valid": False, "errors": [str(exc)], "warnings": []}
     schema = manifest.get("artifact_schema", {})
-    if schema != {
-        "name": RUN_ARTIFACT_SCHEMA_NAME,
-        "version": RUN_ARTIFACT_SCHEMA_VERSION,
+    if schema.get("name") != RUN_ARTIFACT_SCHEMA_NAME or schema.get("version") not in {
+        LEGACY_RUN_ARTIFACT_SCHEMA_VERSION, RUN_ARTIFACT_SCHEMA_VERSION
     }:
         errors.append(f"Unsupported run artifact schema: {schema}")
     standard = manifest.get("standard")
@@ -508,6 +548,8 @@ def validate_run_artifact(run_dir: str | Path) -> dict[str, Any]:
             errors.append("Unsupported model-artifact profile")
         if standard.get("name") != "oracle_model_artifact":
             errors.append("Unsupported model-artifact standard")
+        if standard.get("version") not in SUPPORTED_MODEL_ARTIFACT_STANDARD_VERSIONS:
+            errors.append("Unsupported model-artifact standard version")
     # Artifacts produced before the explicit type field was introduced are
     # ordinary model runs.
     if manifest.get("artifact_type", "model_run") not in ARTIFACT_TYPES:
@@ -568,14 +610,13 @@ def validate_run_artifact(run_dir: str | Path) -> dict[str, Any]:
             for path in sorted(set(expected_by_path) | set(observed_by_path)):
                 if expected_by_path.get(path) != observed_by_path.get(path):
                     errors.append(f"Inventory mismatch: {path}")
-        if _fingerprint(manifest, expected) != manifest.get("fingerprint_sha256"):
+        fingerprint = _fingerprint(manifest, expected)
+        if fingerprint != manifest.get("fingerprint_sha256"):
             # Early V1 runs received artifact_type during the product-schema
             # transition, but their already-sealed fingerprints correctly used
             # the former semantic payload. Accept that form only when its
             # recorded inventory has already passed verification above.
-            legacy_fingerprint = _fingerprint(
-                manifest, expected, include_product_identity=False
-            )
+            legacy_fingerprint = _fingerprint(manifest, expected, include_product_identity=False)
             if legacy_fingerprint == manifest.get("fingerprint_sha256"):
                 warnings.append(
                     "Artifact uses the verified pre-product fingerprint form"

@@ -9,6 +9,10 @@ from typing import Any
 import tensorflow as tf
 from tensorflow import keras
 
+from oracle_builder import __version__
+
+from oracle_builder.artifacts.versions import MODEL_BUNDLE_SCHEMA_VERSION
+
 from oracle_builder.artifacts import write_model_contract
 from oracle_builder.classification.features import build_feature_model
 
@@ -254,7 +258,11 @@ def save_model_artifacts(
         )
     model_manifest = {
         "schema_name": "oracle_builder_inference_bundle",
-        "schema_version": "1.0.0",
+        "schema_version": MODEL_BUNDLE_SCHEMA_VERSION,
+        "producer": {
+            "name": "oracle-builder",
+            "version": __version__,
+        },
         "model_asset_id": str(uuid.uuid4()),
         "artifact_id": config.get("artifact", {}).get("artifact_id"),
         "run_id": config.get("run", {}).get("run_id"),

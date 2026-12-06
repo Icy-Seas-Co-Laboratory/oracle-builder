@@ -8,6 +8,7 @@ import uuid
 import numpy as np
 import pytest
 
+from oracle_builder.classification.evidence import IdentityEvidenceIndex
 from oracle_builder.inference import (
     ArrayPayload,
     InferenceBundle,
@@ -37,6 +38,21 @@ def model_reference(task: str = "classification") -> ModelReference:
         architecture="simple_cnn" if task == "classification" else "unet",
         artifact_fingerprint="a" * 64,
     )
+
+
+def _assert_nested_approximately_equal(actual, expected):
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            _assert_nested_approximately_equal(actual[key], expected[key])
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected)
+        for actual_value, expected_value in zip(actual, expected, strict=True):
+            _assert_nested_approximately_equal(actual_value, expected_value)
+    elif isinstance(expected, float):
+        assert actual == pytest.approx(expected, rel=1e-6, abs=1e-7)
+    else:
+        assert actual == expected
 
 
 def test_inference_item_and_array_assets_have_uuid_and_hash_identity():
@@ -148,6 +164,137 @@ def test_classification_bundle_uses_one_model_call_for_a_supplied_batch():
     assert result_set.execution["accelerator"] in {"gpu", "cpu"}
     assert isinstance(result_set.execution["gpu_accelerated"], bool)
     assert all(result.output["decision"]["class_index"] == 1 for result in result_set.results)
+
+
+def test_classification_bundle_batches_exact_evidence_with_correlated_failures(monkeypatch):
+    class Model:
+        def predict_outputs(self, values, verbose=0):
+            batch_size = len(values)
+            return {
+                "logits": np.asarray(
+                    [[2.0, 1.0], [0.25, 1.75]], dtype="float32"
+                )[:batch_size],
+                "probabilities": np.asarray(
+                    [[0.75, 0.25], [0.15, 0.85]], dtype="float32"
+                )[:batch_size],
+                "features": np.asarray(
+                    [[1.0, 0.0], [0.0, 1.0]], dtype="float32"
+                )[:batch_size],
+            }
+
+    evidence_index = IdentityEvidenceIndex.build(
+        np.asarray(
+            [[1.0, 0.0], [0.8, 0.6], [0.0, 1.0], [-0.8, -0.6]],
+            dtype="float32",
+        ),
+        np.asarray([0, 0, 1, 1]),
+        ["self-a", "a-neighbor", "self-b", "opposite"],
+    )
+    scalar_packet = evidence_index.packet
+    batch_packet = evidence_index.packet_batch
+    scalar_calls = []
+    batch_calls = []
+
+    def record_scalar(*args, **kwargs):
+        scalar_calls.append(kwargs.get("query_uuid"))
+        return scalar_packet(*args, **kwargs)
+
+    def record_batch(*args, **kwargs):
+        batch_calls.append(list(kwargs["query_uuids"]))
+        return batch_packet(*args, **kwargs)
+
+    monkeypatch.setattr(evidence_index, "packet", record_scalar)
+    monkeypatch.setattr(evidence_index, "packet_batch", record_batch)
+    config = {
+        "run": {"task": "classification", "model": "test"},
+        "data": {"input_shape": [2, 2, 1]},
+        "dataset": {
+            "labels": [
+                {"class_index": 0, "name": "a"},
+                {"class_index": 1, "name": "b"},
+            ]
+        },
+        "model": {"normalize_embeddings": True},
+        "preprocessing": {
+            "resize_mode": "fit_pad",
+            "normalization": "dtype",
+            "rescale": True,
+            "channel_mode": "grayscale",
+            "interpolation": "bilinear",
+        },
+        "evidence": {"knn_k": 3},
+    }
+    bundle = InferenceBundle(
+        Model(), config, model_reference(), evidence_index=evidence_index
+    )
+    items = [
+        InferenceItem.from_array(
+            np.ones((2, 2), dtype="uint8"),
+            source=SourceReference("pelagia", "roi", "self-a"),
+        ),
+        InferenceItem.from_array(
+            np.ones((2, 2), dtype="uint8"), metadata={"reject": True}
+        ),
+        InferenceItem.from_array(
+            np.zeros((2, 2), dtype="uint8"),
+            source=SourceReference("pelagia", "roi", "self-b"),
+        ),
+    ]
+    prepare = bundle._prepare_classification
+
+    def reject_marked(item):
+        if item.metadata.get("reject"):
+            raise ValueError("invalid test input")
+        return prepare(item)
+
+    monkeypatch.setattr(bundle, "_prepare_classification", reject_marked)
+
+    result_set = bundle.predict_batch(items)
+
+    assert batch_calls == [["self-a", "self-b"]]
+    assert scalar_calls == []
+    assert [result.status for result in result_set.results] == ["ok", "rejected", "ok"]
+    assert [result.request_id for result in result_set.results] == [
+        item.request_id for item in items
+    ]
+    assert [
+        result_set.results[index].output["decision"]["label_name"]
+        for index in (0, 2)
+    ] == ["a", "b"]
+    np.testing.assert_allclose(
+        result_set.results[0].output["embedding"].values,
+        [1.0, 0.0],
+    )
+    assert [
+        row["probability"]
+        for row in result_set.results[2].output["probabilities"]
+    ] == pytest.approx([0.15, 0.85])
+    expected = [
+        scalar_packet(
+            np.asarray([1.0, 0.0]),
+            np.asarray([0.75, 0.25]),
+            query_uuid="self-a",
+            k=3,
+        ),
+        scalar_packet(
+            np.asarray([0.0, 1.0]),
+            np.asarray([0.15, 0.85]),
+            query_uuid="self-b",
+            k=3,
+        ),
+    ]
+    _assert_nested_approximately_equal(result_set.results[0].output["evidence"], expected[0])
+    _assert_nested_approximately_equal(result_set.results[2].output["evidence"], expected[1])
+    diagnostics = result_set.parameters["batch_diagnostics"]
+    assert diagnostics["item_count"] == 3
+    assert diagnostics["prepared_item_count"] == 2
+    assert diagnostics["scalar_compatibility_fallback_count"] == 0
+    assert diagnostics["phase_timings_ms"].keys() == {"prepare", "model", "evidence"}
+    assert all(value >= 0 for value in diagnostics["phase_timings_ms"].values())
+
+    scalar_result = bundle.predict(items[0])
+    assert scalar_result.status == "ok"
+    assert scalar_calls == ["self-a"]
 
 
 def test_classification_bundle_includes_posthoc_head_without_replacing_neural_output():

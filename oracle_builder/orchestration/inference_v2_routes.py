@@ -13,6 +13,8 @@ from fastapi.responses import Response
 from oracle_builder.inference.transport_v2 import V2_NPZ_MEDIA_TYPE
 
 from oracle_builder.orchestration.service import Orchestrator
+from oracle_builder.orchestration.pca_read import PcaIntegrityError, PcaUnavailable, read_pca
+from oracle_builder.orchestration.label_read import LabelIntegrityError, LabelUnavailable, read_labels
 
 
 MAX_FRAME_BYTES = 32 * 1024 * 1024
@@ -103,6 +105,55 @@ def register_inference_v2_routes(
         if reply.status_code != 200:
             raise HTTPException(reply.status_code, "Model capabilities are unavailable")
         return {**public_model(artifact), "capabilities": reply.json()["capabilities"]}
+
+    @app.get("/v2/inference/models/{artifact_id}/pca")
+    def model_pca(request: Request, artifact_id: str, x_artifact_fingerprint: str | None = Header(default=None)) -> dict[str, Any]:
+        if role_tokens_configured and role_for_authorization(request.headers.get("authorization")) not in {"analyst", "operator", "admin"}:
+            raise HTTPException(401, "An authorized API role token is required")
+        if not x_artifact_fingerprint:
+            raise HTTPException(400, "X-Artifact-Fingerprint is required")
+        try:
+            artifact = eligible(artifact_id, x_artifact_fingerprint)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                raise HTTPException(404, {"code": "pca_unavailable", "message": "The model artifact is not available in this catalog"}) from exc
+            raise
+        try:
+            ref = orchestrator._model_artifact_ref_for_inference(artifact)
+            root = orchestrator.artifact_store.resolve(ref)
+            return read_pca(root, artifact_id=artifact_id, fingerprint=str(artifact["fingerprint_sha256"]).lower())
+        except PcaUnavailable as exc:
+            raise HTTPException(404, {"code": "pca_unavailable", "message": str(exc)}) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, {"code": "pca_unavailable", "message": "The model artifact payload is unavailable"}) from exc
+        except OSError as exc:
+            raise HTTPException(409, {"code": "pca_integrity_failure", "message": "The model PCA payload could not be read"}) from exc
+        except (PcaIntegrityError, ValueError) as exc:
+            raise HTTPException(409, {"code": "pca_integrity_failure", "message": str(exc)}) from exc
+
+    @app.get("/v2/inference/models/{artifact_id}/labels")
+    def model_labels(request: Request, artifact_id: str, x_artifact_fingerprint: str | None = Header(default=None)) -> dict[str, Any]:
+        if role_tokens_configured and role_for_authorization(request.headers.get("authorization")) not in {"analyst", "operator", "admin"}:
+            raise HTTPException(401, "An authorized API role token is required")
+        if not x_artifact_fingerprint:
+            raise HTTPException(400, "X-Artifact-Fingerprint is required")
+        try:
+            artifact = eligible(artifact_id, x_artifact_fingerprint)
+            ref = orchestrator._model_artifact_ref_for_inference(artifact)
+            root = orchestrator.artifact_store.resolve(ref)
+            return read_labels(root, artifact_id=artifact_id, fingerprint=str(artifact["fingerprint_sha256"]).lower(), task=str(artifact.get("task") or ""))
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                raise HTTPException(404, {"code": "labels_unavailable", "message": "The model artifact is not available in this catalog"}) from exc
+            raise
+        except LabelUnavailable as exc:
+            raise HTTPException(404, {"code": "labels_unavailable", "message": str(exc)}) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, {"code": "labels_unavailable", "message": "The model artifact payload is unavailable"}) from exc
+        except OSError as exc:
+            raise HTTPException(409, {"code": "labels_integrity_failure", "message": "The sealed label catalog could not be read"}) from exc
+        except (LabelIntegrityError, ValueError) as exc:
+            raise HTTPException(409, {"code": "labels_integrity_failure", "message": str(exc)}) from exc
 
     @app.post("/v2/inference/models/{artifact_id}:warm")
     async def warm_model(artifact_id: str, x_artifact_fingerprint: str | None = Header(default=None)) -> Response:

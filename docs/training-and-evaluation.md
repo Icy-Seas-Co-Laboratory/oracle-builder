@@ -149,6 +149,57 @@ memory_growth = true
 or visible device deterministically, and `mirrored` only when a multi-GPU run is
 intended; its global batch size must divide evenly across replicas.
 
+## Training embedding PCA
+
+Completed classification, embedding, and clustering training runs automatically
+write `model/embedding_pca.npz` and `model/embedding_pca.json`. PCA uses every
+training example once, with the final model in inference mode and unaugmented
+serving preprocessing. Classification uses only labeled items in the run's
+training split, excluding validation/test items. SSL-only embedding and clustering
+runs use their entire training input index, including unlabeled images.
+Stratified classification fits one shared basis over all training items at their
+canonical serving resolutions, rather than stochastic training resolutions.
+
+PCA centers the model's public embedding (`features` for classifiers/clustering,
+`embedding` for embedding products). It performs no additional normalization,
+feature rescaling, or whitening. Existing normalization inside the model is
+preserved. Fitting merges centered float64 covariance batches and decomposes the
+full covariance matrix; it does not sample the dataset. Numerical working memory
+scales with embedding dimension squared plus one batch; item identities and
+coverage checks additionally require memory proportional to training count.
+The complete image/embedding array is never retained for PCA fitting.
+
+The NumPy archive contains `mean`, row-oriented `components` ordered by decreasing
+variance, `explained_variance`, `explained_variance_ratio`, `singular_values`, and
+`sample_count`. It retains `min(training_count - 1, embedding_dimension)` axes,
+so future inference can select a prefix without refitting. Metadata records the
+training membership hash, dataset fingerprint, run/artifact identity, fit scope,
+and transform convention. Both files are covered by the sealed run inventory.
+Fewer than two examples produce an explicit unavailable metadata record without
+a matrix. Constant embeddings have zero explained variance and zero variance
+ratios; their axes provide no useful separation.
+Metadata includes `effective_rank` and its numerical eigenvalue tolerance. Axes
+beyond that rank have no identified training variation and should be excluded
+when choosing `k`. The full nominal basis is retained for inspection; tied
+eigenvalues (including zero) can have different bases if PCA is recomputed on
+another platform. Future inference must reuse the saved basis.
+
+Apply the saved transform only to embeddings from the same model and serving
+preprocessing, choosing an output dimension `k`:
+
+```python
+from oracle_builder.embedding.pca import transform_embeddings
+
+reduced = transform_embeddings(
+    inference_embeddings, "runs/RUN_NAME/model/embedding_pca.npz", n_components=k
+)
+# Equivalent NumPy formula: (inference_embeddings - mean) @ components[:k].T
+```
+
+Inference continues to return the original embedding. The saved transform is a
+portable reduction artifact; new inference batches reuse its training mean and
+basis rather than fitting PCA again.
+
 ## Evaluate and infer
 
 ```bash

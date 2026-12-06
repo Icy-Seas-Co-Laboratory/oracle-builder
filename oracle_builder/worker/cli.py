@@ -112,6 +112,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         capabilities["inference_shards_v1"] = True
     capabilities["execution_instance_id"] = str(uuid.uuid4())
     if "train" in registry.actions:
+        from oracle_builder import __version__
+
+        capabilities["artifact_upgrade_versions"] = [__version__]
         capabilities["training_verification_v1"] = True
         capabilities["work_unit_v2"] = True
         capabilities["training_segments_v1"] = True

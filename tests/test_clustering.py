@@ -164,6 +164,13 @@ enabled = false
     result = train_clustering_run(config, database, output)
 
     assert result["clustering"]["cluster_count"] == 2
+    pca = result["embedding_pca"]
+    assert pca["sample_count"] == 6
+    assert pca["fit_scope"] == "all_training_inputs"
+    dimension = result["clustering"]["embedding_dim"]
+    with np.load(output / pca["path"], allow_pickle=False) as saved:
+        assert saved["components"].shape == (min(5, dimension), dimension)
+        assert saved["mean"].shape == (dimension,)
     assert (output / "artifact.json").exists()
     assert (output / "model" / "clustering_evidence" / "metadata.json").exists()
     assert (output / "model" / "export_savedmodel").exists()

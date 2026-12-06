@@ -87,7 +87,7 @@ def publish_deployment_asset(
             if not source_path.exists():
                 raise FileNotFoundError(source_path)
             shutil.copy2(source_path, layout.model / name)
-        for name in ("export_savedmodel", "inspection.json", "model_summary.txt"):
+        for name in ("export_savedmodel", "inspection.json", "model_summary.txt", "embedding_pca.json", "embedding_pca.npz"):
             source_path = model_source / name
             if source_path.is_dir():
                 shutil.copytree(source_path, layout.model / name)
@@ -141,6 +141,8 @@ def publish_deployment_asset(
         model_manifest["artifact_id"] = manifest["artifact_id"]
         model_manifest["run_id"] = deployment_run_id
         model_manifest["training_record_id"] = source_manifest["artifact_id"]
+        from oracle_data_contracts.artifacts.pca import rebind_pca
+        rebind_pca(destination, artifact_id=manifest["artifact_id"], run_id=deployment_run_id)
         model_manifest_path.write_text(
             json.dumps(model_manifest, indent=2, sort_keys=True, default=str) + "\n",
             encoding="utf-8",

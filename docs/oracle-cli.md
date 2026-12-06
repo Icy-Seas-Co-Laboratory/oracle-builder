@@ -58,6 +58,14 @@ The control-plane CLI is the supported operational interface. Historical data
 may be imported through one-way migration tooling, but no legacy execution or
 compute-endpoint path is supported.
 
+`oracle artifact upgrade-info ARTIFACT_ID` reports version and capability gaps.
+Use `oracle artifact upgrade ARTIFACT_ID --worker-pool POOL_ID --wait` to replace
+the current revision under the same artifact ID through a compatible worker. Missing training PCA uses
+the original frozen dataset (optionally selected with `--dataset DATASET_ID`),
+and preserves the saved model and historical splits. Inspect progress with
+`oracle artifact upgrade-status JOB_ID`. See [artifact upgrades](run-artifact-v1.md#upgrade-completed-artifacts)
+for offline maintenance and version identifiers.
+
 Read-only commands work anonymously against the default API policy. Commands
 that create, upload, queue, cancel, or otherwise change state require an
 `operator` or `admin` token supplied by `--token` or

@@ -95,7 +95,7 @@ class _Runtime:
     def warm(self, selector: str):
         assert selector == FINGERPRINT
         self.warm_count += 1
-        return {"state": "ready"}
+        return {"state": "ready", "runtime": {"max_batch_size": 128}}
 
     def predict(self, selector: str, items: list[InferenceItem]) -> InferenceResultSet:
         assert selector == FINGERPRINT
@@ -187,6 +187,7 @@ def test_sidecar_warms_catalog_pinned_model_and_reuses_materialization(tmp_path:
 
     assert first.status_code == 200
     assert first.json()["model"]["artifact_fingerprint"] == FINGERPRINT
+    assert first.json()["effective_max_batch_size"] == 128
     assert second.status_code == 200
     assert runtime.warm_count == 2
     assert runtime.register_count == 1

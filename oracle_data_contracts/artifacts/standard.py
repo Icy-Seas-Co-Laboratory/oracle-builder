@@ -10,7 +10,7 @@ from typing import Any
 
 
 MODEL_ARTIFACT_SCHEMA_NAME = "oracle_model_artifact"
-MODEL_ARTIFACT_SCHEMA_VERSION = "2.0.0"
+MODEL_ARTIFACT_SCHEMA_VERSION = "2.1.0"
 MODEL_ARTIFACT_PROFILES = {"deployment_asset", "training_record"}
 
 

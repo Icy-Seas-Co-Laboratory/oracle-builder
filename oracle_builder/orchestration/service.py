@@ -2235,6 +2235,10 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         if not self._worker_supports_action(worker, str(unit.get("action", ""))):
             return False
         capabilities = json.loads(worker["capabilities_json"])
+        upgrade = (unit.get("parameters") or {}).get("artifact_upgrade")
+        upgrade_versions = capabilities.get("artifact_upgrade_versions", [])
+        if upgrade and (not isinstance(upgrade_versions, list) or upgrade.get("target_version") not in upgrade_versions):
+            return False
         execution = (unit.get("parameters") or {}).get("queue_execution") or {}
         if execution.get("required_execution_contract_version") == 2 and not all(capabilities.get(key) is True for key in ("work_unit_v2", "training_segments_v1", "worker_control_v1")):
             return False
@@ -2489,6 +2493,16 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 raise ValueError("Worker pool is disabled")
             if unit.action not in set(json.loads(pool["allowed_actions_json"])):
                 raise ValueError("Work-unit action is not allowed by this worker pool")
+            if unit.parameters.get("artifact_upgrade"):
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute("""SELECT job_id FROM jobs WHERE
+                    status NOT IN ('indexed','failed','cancelled') AND
+                    json_extract(work_unit_json,'$.parameters.artifact_upgrade') IS NOT NULL AND
+                    json_extract(work_unit_json,'$.inputs.model.artifact_id')=? LIMIT 1""",
+                    (unit.inputs["model"].artifact_id,),
+                ).fetchone()
+                if existing:
+                    raise ValueError("An upgrade for this artifact is already queued or running")
             try:
                 db.execute(
                     """INSERT INTO jobs(job_id,specification_id,oracle_serve_url,action,parameters_json,resources_json,
@@ -2501,6 +2515,18 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 raise ValueError("A job already exists for this work unit") from exc
         self._record_event(unit.work_unit_id, "queued", "Work unit queued for pull workers", {"pool_id": pool_id, "work_unit_sha256": unit.sha256})
         return self.job(unit.work_unit_id) or {}
+
+    def artifact_upgrade_info(self, artifact_id: str) -> dict[str, Any]:
+        from oracle_builder.orchestration.artifact_upgrades import upgrade_info
+        return upgrade_info(self, artifact_id)
+
+    def create_artifact_upgrade(self, artifact_id: str, **kwargs: Any) -> dict[str, Any]:
+        from oracle_builder.orchestration.artifact_upgrades import create_upgrade
+        return create_upgrade(self, artifact_id, **kwargs)
+
+    def artifact_upgrade_job(self, job_id: str) -> dict[str, Any]:
+        from oracle_builder.orchestration.artifact_upgrades import upgrade_job
+        return upgrade_job(self, job_id)
 
     # Durable inference -------------------------------------------------
     # Inference deliberately has its own request record instead of pretending
@@ -3641,6 +3667,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 elif is_model_run:
                     from oracle_builder.artifacts import validate_run_artifact
                     validator = validate_run_artifact
+                    if sealed_unit.get("parameters", {}).get("artifact_upgrade"):
+                        from oracle_builder.orchestration.artifact_upgrades import validate_upgrade_output
+                        validate_upgrade_output(self, candidate_path, sealed_unit)
                 elif is_inference_result:
                     validator = self._valid_inference_output
                     if sealed_unit.get('parameters', {}).get('shard_id'):
@@ -4823,6 +4852,11 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 values = (artifact_id, manifest.get("run_id"), manifest.get("artifact_type", "model_run"), manifest.get("name") or manifest_path.parent.name,
                           facts.get("task") or model.get("task"), facts.get("architecture") or model.get("architecture"), facts.get("variant") or model.get("variant"), manifest.get("status"), manifest.get("lifecycle"), dataset.get("dataset_id"), dataset.get("fingerprint_sha256"), manifest.get("fingerprint_sha256"), str(manifest_path.parent), _json(manifest), now, now)
                 with self._connection() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    current_revision = db.execute("SELECT manifest_json FROM artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
+                    if current_revision and int(json.loads(current_revision[0]).get("artifact_revision", 1)) > int(manifest.get("artifact_revision", 1)):
+                        already_indexed.append(artifact_id)
+                        continue
                     db.execute("""INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                       ON CONFLICT(artifact_id) DO UPDATE SET run_id=excluded.run_id,artifact_type=excluded.artifact_type,
                       name=COALESCE((SELECT name FROM artifact_name_overrides WHERE artifact_id=excluded.artifact_id),excluded.name),
@@ -5006,7 +5040,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         for row in pending_models:
             try:
                 ref = ArtifactRef.from_dict(json.loads(row["output_ref_json"]))
-                if ref.kind != "model_run":
+                if ref.kind not in {"model_run", "model_product"}:
                     continue
                 report = self.scan(self.artifact_store.resolve(ref))
                 if ref.artifact_id not in report["artifacts"]:

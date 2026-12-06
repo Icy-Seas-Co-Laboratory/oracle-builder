@@ -61,6 +61,18 @@ class _FakeBundle:
     def predict_batch(self, items):
         self.batch_sizes.append(len(items))
         result_set = InferenceResultSet(model=self.model_reference)
+        result_set.parameters["batch_diagnostics"] = {
+            "item_count": len(items),
+            "prepared_item_count": len(items),
+            "scalar_compatibility_fallback_count": 1,
+            "phase_timings_ms": {
+                "prepare": 1.0,
+                "model": 2.0,
+                "evidence": 3.0,
+                "unbounded_extra": 4.0,
+            },
+            "ignored": "not propagated",
+        }
         for sequence, item in enumerate(items):
             result_set.append(
                 InferenceResult(
@@ -96,9 +108,21 @@ def test_resident_runtime_warms_and_resolves_immutable_aliases(tmp_path: Path):
         assert warmed["state"] == "ready"
         result = runtime.predict(artifact_id, [InferenceItem.from_array(np.ones((2, 2), dtype="uint8"))])
         assert result.counts["succeeded"] == 1
+        assert result.parameters["batch_diagnostics"] == {
+            "item_count": 1,
+            "prepared_item_count": 1,
+            "scalar_compatibility_fallback_count": 1,
+            "phase_timings_ms": {
+                "prepare": 1.0,
+                "model": 2.0,
+                "evidence": 3.0,
+            },
+            "scope": "resident_request_batch",
+        }
         row = runtime.describe()[0]
         assert row["task"] == "classification"
         assert row["runtime"]["mode"] == "classification_microbatch"
+        assert row["runtime"]["max_batch_size"] == 1024
     finally:
         runtime.close()
 
@@ -154,6 +178,15 @@ def test_resident_runtime_microbatches_concurrent_classification_requests(tmp_pa
         assert bundle.batch_sizes == [2]
         assert len(results) == 2
         assert all(value.counts["succeeded"] == 1 for value in results)
+        assert all(
+            value.parameters["batch_diagnostics"]["scope"]
+            == "shared_resident_batch"
+            for value in results
+        )
+        assert all(
+            value.parameters["batch_diagnostics"]["item_count"] == 2
+            for value in results
+        )
     finally:
         runtime.close()
 

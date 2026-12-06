@@ -340,6 +340,7 @@ class InferenceBundle:
         prepared: list[np.ndarray] = []
         prepared_indices: list[int] = []
         started: dict[int, tuple[float, str]] = {}
+        prepare_started = time.perf_counter()
         for index, item in enumerate(materialized_items):
             started[index] = (time.perf_counter(), utc_now())
             try:
@@ -353,23 +354,59 @@ class InferenceBundle:
                     sequence_number=index,
                     started=started[index],
                 )
+        phase_timings_ms = {
+            "prepare": (time.perf_counter() - prepare_started) * 1000.0,
+            "model": 0.0,
+            "evidence": 0.0,
+        }
+        identity_evidence_diagnostics: dict[str, Any] | None = None
         if prepared:
             try:
-                values = self._classification_executor.predict(self._stack_classification_inputs(prepared))
-                cluster_packets = None
-                if self.cluster_index is not None and values["features"] is not None:
-                    embeddings = np.asarray(values["features"], dtype="float32")
-                    query_uuids = [
-                        materialized_items[item_index].source.resource_id
-                        if materialized_items[item_index].source is not None
-                        else None
-                        for item_index in prepared_indices
-                    ]
-                    cluster_packets = self.cluster_index.packet_many(
-                        embeddings,
-                        query_uuids=query_uuids,
-                        top_k=int(self.config.get("clustering", {}).get("top_k", 5)),
+                model_started = time.perf_counter()
+                try:
+                    values = self._classification_executor.predict(
+                        self._stack_classification_inputs(prepared)
                     )
+                finally:
+                    phase_timings_ms["model"] = (
+                        time.perf_counter() - model_started
+                    ) * 1000.0
+                evidence_started = time.perf_counter()
+                cluster_packets = None
+                identity_packets = None
+                try:
+                    if values["features"] is not None:
+                        embeddings = np.asarray(values["features"], dtype="float32")
+                        query_uuids = [
+                            materialized_items[item_index].source.resource_id
+                            if materialized_items[item_index].source is not None
+                            else None
+                            for item_index in prepared_indices
+                        ]
+                        if (
+                            self.model_reference.task == "classification"
+                            and self.evidence_index is not None
+                        ):
+                            identity_evidence_diagnostics = {}
+                            identity_packets = self.evidence_index.packet_batch(
+                                embeddings,
+                                np.asarray(values["probabilities"]),
+                                query_uuids=query_uuids,
+                                k=int(self.config.get("evidence", {}).get("knn_k", 5)),
+                                diagnostics=identity_evidence_diagnostics,
+                            )
+                        if self.cluster_index is not None:
+                            cluster_packets = self.cluster_index.packet_many(
+                                embeddings,
+                                query_uuids=query_uuids,
+                                top_k=int(
+                                    self.config.get("clustering", {}).get("top_k", 5)
+                                ),
+                            )
+                finally:
+                    phase_timings_ms["evidence"] = (
+                        time.perf_counter() - evidence_started
+                    ) * 1000.0
                 for batch_index, item_index in enumerate(prepared_indices):
                     item = materialized_items[item_index]
                     results[item_index] = self._success_result(
@@ -378,6 +415,11 @@ class InferenceBundle:
                             item,
                             values,
                             batch_index,
+                            evidence_packet=(
+                                identity_packets[batch_index]
+                                if identity_packets is not None
+                                else None
+                            ),
                             cluster_packet=(
                                 cluster_packets[batch_index]
                                 if cluster_packets is not None
@@ -400,6 +442,15 @@ class InferenceBundle:
         for result in results:
             assert result is not None
             result_set.append(result)
+        result_set.parameters["batch_diagnostics"] = {
+            "item_count": len(materialized_items),
+            "prepared_item_count": len(prepared),
+            "phase_timings_ms": phase_timings_ms,
+        }
+        if identity_evidence_diagnostics is not None:
+            result_set.parameters["batch_diagnostics"].update(
+                identity_evidence_diagnostics
+            )
         return result_set.complete()
 
     def predict_stream(
@@ -678,6 +729,7 @@ class InferenceBundle:
         item: InferenceItem,
         values: dict[str, Any],
         batch_index: int,
+        evidence_packet: dict[str, Any] | None = None,
         cluster_packet: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         logits = np.asarray(values["logits"][batch_index], dtype="float32")
@@ -741,13 +793,17 @@ class InferenceBundle:
                 self.config.get("model", {}).get("normalize_embeddings", True)
             )
             if self.evidence_index is not None:
-                output["evidence"] = self.evidence_index.packet(
-                    embedding,
-                    probabilities,
-                    query_uuid=(
-                        item.source.resource_id if item.source is not None else None
-                    ),
-                    k=int(self.config.get("evidence", {}).get("knn_k", 5)),
+                output["evidence"] = (
+                    evidence_packet
+                    if evidence_packet is not None
+                    else self.evidence_index.packet(
+                        embedding,
+                        probabilities,
+                        query_uuid=(
+                            item.source.resource_id if item.source is not None else None
+                        ),
+                        k=int(self.config.get("evidence", {}).get("knn_k", 5)),
+                    )
                 )
             if self.cluster_index is not None:
                 output["clustering_evidence"] = cluster_packet or self.cluster_index.packet(

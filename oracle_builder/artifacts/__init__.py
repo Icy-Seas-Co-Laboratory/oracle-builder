@@ -44,6 +44,13 @@ def publish_deployment_asset(*args, **kwargs):
 
     return publish(*args, **kwargs)
 
+
+def upgrade_model_artifact(*args, **kwargs):
+    """Create an upgraded artifact without modifying the source artifact."""
+    from oracle_builder.artifacts.upgrade import upgrade_model_artifact as upgrade
+
+    return upgrade(*args, **kwargs)
+
 __all__ = [
     "RUN_ARTIFACT_SCHEMA_NAME",
     "RUN_ARTIFACT_SCHEMA_VERSION",
@@ -76,4 +83,5 @@ __all__ = [
     "standard_descriptor",
     "write_model_contract",
     "publish_deployment_asset",
+    "upgrade_model_artifact",
 ]

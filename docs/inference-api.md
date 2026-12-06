@@ -20,13 +20,16 @@ A changed fingerprint returns `409`.
 
 `POST /v2/inference/models/{artifact_id}:warm` verifies and loads the model
 before interactive traffic. The first prediction also loads it if needed.
-The warm response repeats that descriptor. Classification, embedding, and
+The warm response repeats that descriptor and reports
+`effective_max_batch_size`. The configured ceiling is 1,024 items; model
+warmup halves that ceiling on TensorFlow out-of-memory errors, and clients must
+honor the resolved value for subsequent requests. Classification, embedding, and
 clustering artifacts use the `classification` request task because they share
 the image-input family; `model_task` identifies the actual artifact task.
 Segmentation artifacts use `mask_refinement`.
 `POST /v2/inference/models/{artifact_id}:predict` accepts and returns
 `application/vnd.oracle-builder.inference.v2+npz`. The public request frame is
-limited to 32 MiB; the resident service also limits item count and decompressed
+limited to 32 MiB regardless of the item ceiling; the resident service also limits item count and decompressed
 arrays. The resident cache is bounded and evicts idle least-recently-used models.
 
 `WS /v2/inference/models/{artifact_id}/stream` accepts the same NPZ request as

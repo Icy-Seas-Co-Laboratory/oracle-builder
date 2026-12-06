@@ -197,6 +197,18 @@ def build_parser() -> argparse.ArgumentParser:
     ars.add_parser("list")
     artifact_show = ars.add_parser("show")
     artifact_show.add_argument("artifact_id")
+    artifact_upgrade_info = ars.add_parser("upgrade-info", help="Inspect whether an artifact can be rebuilt with the latest Builder capabilities.")
+    artifact_upgrade_info.add_argument("artifact_id")
+    artifact_upgrade = ars.add_parser("upgrade", help="Queue an in-place artifact update that retains its ID and advances its revision.")
+    artifact_upgrade.add_argument("artifact_id")
+    artifact_upgrade.add_argument("--worker-pool", required=True, dest="worker_pool_id")
+    artifact_upgrade.add_argument("--dataset", dest="dataset_id", help="Frozen dataset to use when an upgrade needs data (for example, PCA).")
+    artifact_upgrade.add_argument("--batch-size", type=_positive, default=32)
+    artifact_upgrade.add_argument("--name")
+    artifact_upgrade.add_argument("--wait", action="store_true", help="Wait until the upgrade reaches a terminal state.")
+    artifact_upgrade.add_argument("--poll-seconds", type=float, default=2.0)
+    artifact_upgrade_status = ars.add_parser("upgrade-status", help="Inspect a queued artifact upgrade.")
+    artifact_upgrade_status.add_argument("job_id")
     artifact_replicas = ars.add_parser("replicas", help="Inspect durable S3-compatible replica state.")
     artifact_replicas.add_argument("--status", choices=("pending", "replicated", "failed"))
     for name in ("replica-retry", "replica-verify", "replica-restore"):
@@ -329,6 +341,15 @@ def _request_for(args: argparse.Namespace, client: OrchestratorClient) -> Any:
     if area == "artifact":
         if command == "list": return client.request("GET", "/v1/artifacts")
         if command == "show": return client.request("GET", f"/v1/artifacts/{quote(args.artifact_id)}")
+        if command == "upgrade-info": return client.request("GET", f"/v1/artifacts/{quote(args.artifact_id)}/upgrade-info")
+        if command == "upgrade-status": return client.request("GET", f"/v1/artifact-upgrades/{quote(args.job_id)}")
+        if command == "upgrade":
+            body = {"worker_pool_id": args.worker_pool_id, "batch_size": args.batch_size}
+            if args.dataset_id: body["dataset_id"] = args.dataset_id
+            if args.name: body["name"] = args.name
+            created = client.request("POST", f"/v1/artifacts/{quote(args.artifact_id)}/upgrade", body=body)
+            if not args.wait: return created
+            return _wait_for_artifact_upgrade(client, _artifact_upgrade_job_id(created), args.poll_seconds)
         if command == "replicas": return client.request("GET", "/v1/artifact-replicas", query={"status": args.status})
         actions = {"replica-retry": "retry", "replica-verify": "verify", "replica-restore": "restore"}
         if command in actions:
@@ -410,6 +431,23 @@ def _wait_for_inference(client: OrchestratorClient, run_id: str, poll_seconds: f
         run = client.request("GET", f"/v1/inference-runs/{quote(run_id)}")
         status = str(run.get("status", run.get("state", ""))).lower() if isinstance(run, dict) else ""
         if status in terminal: return run
+        time.sleep(poll_seconds)
+
+
+def _artifact_upgrade_job_id(value: Any) -> str:
+    if isinstance(value, dict):
+        for key in ("job_id", "upgrade_job_id", "id"):
+            if value.get(key): return str(value[key])
+    raise ValueError("Orchestrator response did not include an artifact upgrade job id")
+
+
+def _wait_for_artifact_upgrade(client: OrchestratorClient, job_id: str, poll_seconds: float) -> Any:
+    if poll_seconds <= 0: raise ValueError("--poll-seconds must be positive")
+    terminal = {"completed", "indexed", "failed", "cancelled", "canceled"}
+    while True:
+        upgrade = client.request("GET", f"/v1/artifact-upgrades/{quote(job_id)}")
+        status = str(upgrade.get("status", upgrade.get("state", ""))).lower() if isinstance(upgrade, dict) else ""
+        if status in terminal: return upgrade
         time.sleep(poll_seconds)
 
 

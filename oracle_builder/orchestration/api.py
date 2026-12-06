@@ -193,6 +193,14 @@ class QueuedRunReplacementRequest(BaseModel):
     ssl_epochs: int | None = Field(default=None, ge=1)
 
 
+class ArtifactUpgradeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    worker_pool_id: str
+    dataset_id: str | None = None
+    batch_size: int = Field(default=32, ge=1, le=65536, strict=True)
+    name: str | None = Field(default=None, min_length=1, max_length=240)
+
+
 class InferenceRunRequest(BaseModel):
     """Typed, path-free request for durable batch inference."""
     model_config = ConfigDict(extra="forbid")
@@ -434,7 +442,8 @@ def create_app(
         await app.state.inference_http_client.aclose()
         orchestrator.stop_operation_runner()
 
-    app = FastAPI(title="Oracle Builder Orchestrator API", version="0.1.0", lifespan=lifespan)
+    from oracle_builder import __version__
+    app = FastAPI(title="Oracle Builder Orchestrator API", version=__version__, lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.api_role_tokens_configured = bool(configured_role_tokens)
     app.state.anonymous_get_requests: dict[str, deque[float]] = defaultdict(deque)
@@ -1587,6 +1596,23 @@ def create_app(
     def artifact_detail(artifact_id: str) -> dict[str, Any]:
         try: return orchestrator.artifact_detail(artifact_id)
         except KeyError as exc: raise HTTPException(status_code=404, detail="Artifact was not found") from exc
+
+    @app.get("/v1/artifacts/{artifact_id}/upgrade-info")
+    def artifact_upgrade_info(artifact_id: str) -> dict[str, Any]:
+        try: return orchestrator.artifact_upgrade_info(artifact_id)
+        except KeyError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc: raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/v1/artifacts/{artifact_id}/upgrade", status_code=202)
+    def upgrade_artifact(artifact_id: str, body: ArtifactUpgradeRequest) -> dict[str, Any]:
+        try: return orchestrator.create_artifact_upgrade(artifact_id, **body.model_dump())
+        except KeyError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc: raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/v1/artifact-upgrades/{job_id}")
+    def artifact_upgrade_job(job_id: str) -> dict[str, Any]:
+        try: return orchestrator.artifact_upgrade_job(job_id)
+        except KeyError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/v1/artifacts/{artifact_id}/architecture-view")
     def artifact_architecture_view(artifact_id: str) -> dict[str, Any]:
