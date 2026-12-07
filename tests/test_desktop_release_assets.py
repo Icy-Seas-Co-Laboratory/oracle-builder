@@ -104,7 +104,7 @@ def test_verify_rejects_noncanonical_manifest_and_zero_byte_bundle(tmp_path: Pat
 def test_linux_staging_ignores_appdir_work_tree_symlinks(tmp_path: Path) -> None:
     source, output = tmp_path / "bundle", tmp_path / "out"
     bundle(source, "linux")
-    work = source / "appimage" / "Pelagia.AppDir" / "usr" / "lib"
+    work = source / "appimage" / "Oracle.Builder.AppDir" / "usr" / "lib"
     work.mkdir(parents=True)
     (work / "libexample.so").symlink_to("libexample.so.1")
     stage(source, output, "oracle-builder", "linux")

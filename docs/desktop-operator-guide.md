@@ -116,7 +116,7 @@ export APPLE_SIGNING_IDENTITY="Developer ID Application: …"
 mkdir -p dist/desktop-signed/macos
 python scripts/sign_macos_desktop.py \
   --app "apps/desktop/src-tauri/target/release/bundle/macos/Oracle Builder.app" \
-  --dmg-output "dist/desktop-signed/macos/Oracle Builder_0.3.0_aarch64.dmg"
+  --dmg-output "dist/desktop-signed/macos/Oracle Builder_0.4.0_aarch64.dmg"
 ```
 
 The signer does not use `codesign --deep`. It discovers and signs every Mach-O
@@ -276,3 +276,48 @@ the figure-preview interaction has not been exercised with a real artifact
 figure in a packaged WebView. Windows and Linux builds/launches, Windows
 signing, and a full scientific training/publication workflow remain open.
 Windows local GPU training remains WSL2-only until separately qualified.
+
+## Automatic GitHub release bundles
+
+Publishing a release triggers `.github/workflows/desktop.yml` for Windows,
+macOS and Linux. It builds the immutable tagged commit, checks its Python
+version against the tag and stamps the installer version accordingly. The
+existing native, gateway, packaged-Python and Windows installed-app checks
+remain in the matrix. macOS uses the current ARM64/Metal profile; Windows and
+Linux use x86_64/CPU profiles. This does not qualify scientific or GPU behavior
+on untested hosts.
+
+After all three targets pass, a separate publisher verifies the source commit,
+run/release identity, accelerator profiles, three canonical manifests and all
+installer hashes. It attaches six installers, the manifests and
+`SHA256SUMS-unsigned.txt`. Asset names follow
+`oracle-builder-vVERSION-PLATFORM-ARCH-unsigned.EXT`; existing assets are never
+overwritten. The upload directory contains only canonical verified files.
+
+These automatic bundles have no distribution signing or Apple notarization.
+The existing protected Windows signing, Linux attestation and macOS signing
+procedures remain separate; their credentials are not used by this workflow.
+Source archives appear immediately, while bundles arrive only after successful
+builds. GitHub macOS ARM runner capacity can delay jobs. Retry failed jobs after
+checking the diagnostics; an interrupted upload may require inspection of
+partially uploaded unsigned assets before retrying publication.
+
+To backfill a published tag, dispatch from the default branch:
+
+```bash
+gh workflow run desktop.yml --ref main -f release_tag=v0.4.0
+```
+
+An empty `release_tag` builds CI artifacts without release publication. A
+backfill uses source from the tag and release tooling from the workflow commit.
+Tags must match the package version and belong to default-branch history. A
+tag push alone does not build release assets. Releases created using another
+workflow's default `GITHUB_TOKEN` require an explicit dispatch because their
+release event does not start another workflow. See
+[GitHub release event rules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release)
+and [token triggering rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs).
+
+The v0.4.0 preparation passed 134 focused desktop/release/signing tests (one
+Windows-only skip), GUI type checking/build, 10 JavaScript tests, one catalog
+browser test and workflow linting. Hosted build completion is tracked separately
+from this local validation.
