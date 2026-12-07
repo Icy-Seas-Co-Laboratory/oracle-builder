@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import argparse
 import csv
-from contextlib import suppress
-from dataclasses import asdict, dataclass
+import errno
+from contextlib import ExitStack, suppress
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -418,6 +420,34 @@ def _private_python_environment() -> dict[str, str]:
     return environment
 
 
+def _available_local_ports(config: RuntimeConfig) -> RuntimeConfig:
+    """Reserve both loopback addresses during selection so they stay distinct."""
+    ports = {}
+    occupied = {}
+    with ExitStack() as reservations:
+        for field in ("orchestrator_port", "inference_port"):
+            preferred = getattr(config, field)
+            listener = reservations.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            if os.name == "nt":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                listener.bind(("127.0.0.1", preferred))
+            except OSError as exc:
+                if exc.errno not in {errno.EADDRINUSE, errno.EACCES} and getattr(exc, "winerror", None) not in {10013, 10048}:
+                    raise
+                occupied[field] = listener
+                continue
+            listener.listen(1)
+            ports[field] = preferred
+        for field, listener in occupied.items():
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            ports[field] = listener.getsockname()[1]
+    return replace(config, **ports)
+
+
 def start(args: argparse.Namespace) -> int:
     root = Path(args.runtime_dir).expanduser().resolve()
     current = _request_state(root)
@@ -427,13 +457,18 @@ def start(args: argparse.Namespace) -> int:
         raise RuntimeError(f"desktop runtime is {current.get('state', 'not ready')}; inspect it before starting")
     config = _load_config(root)
     command = [config.python, "-m", "oracle_builder.desktop.runtime", "run", "--runtime-dir", str(root)]
+    if getattr(args, "auto_ports", False):
+        command.append("--auto-ports")
     environment = _private_python_environment()
-    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True, "env": environment}
+    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT, "close_fds": True, "env": environment}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(command, **kwargs)
+    logs = root / "logs"
+    logs.mkdir(exist_ok=True)
+    with (logs / "supervisor.log").open("ab", buffering=0) as log:
+        process = subprocess.Popen(command, stdout=log, **kwargs)
     deadline = time.monotonic() + args.timeout_seconds
     while time.monotonic() < deadline:
         current = _request_state(root)
@@ -442,8 +477,10 @@ def start(args: argparse.Namespace) -> int:
                 print(json.dumps(current, sort_keys=True)); return 0
             if current.get("state") in {"degraded", "stopping"}:
                 raise RuntimeError(f"desktop runtime became {current['state']} during startup")
+        if process.poll() is not None:
+            raise RuntimeError("Local services exited during startup. Open the runtime logs for details.")
         time.sleep(0.1)
-    raise RuntimeError("desktop runtime did not become ready; inspect runtime logs")
+    raise RuntimeError("Local services did not become ready. Open the runtime logs for details.")
 
 
 def stop(args: argparse.Namespace) -> int:
@@ -780,6 +817,7 @@ class Supervisor:
             "runtime_dir": str(self.root),
             "supervisor": dict(self.supervisor_record or {}),
             "orchestrator_url": f"http://127.0.0.1:{self.config.orchestrator_port}",
+            "inference_port": self.config.inference_port,
             "accelerator": self.config.accelerator,
             "children": children,
             **({"error": self.partial_stop_error} if self.partial_stop_error else {}),
@@ -946,9 +984,21 @@ class Supervisor:
             if self.server:
                 self.server.shutdown()
 
-    def run(self) -> int:
+    def run(self, *, auto_ports: bool = False) -> int:
         self._acquire_lock()
-        try: self.start()
+        try:
+            if auto_ports and not _live_ledger_records(self.root):
+                previous = _load_config(self.root)
+                self.config = _available_local_ports(previous)
+                if self.config != previous:
+                    _atomic_json(_config_path(self.root), asdict(self.config))
+                    print(
+                        f"Selected available local ports {self.config.orchestrator_port} (orchestrator) "
+                        f"and {self.config.inference_port} (inference) after checking "
+                        f"{previous.orchestrator_port} and {previous.inference_port}.",
+                        flush=True,
+                    )
+            self.start()
         except Exception:
             try:
                 self.stop(verify_activity=False, cleanup_created_only=True)
@@ -968,7 +1018,7 @@ class Supervisor:
 
 
 def run(args: argparse.Namespace) -> int:
-    return Supervisor(_load_config(Path(args.runtime_dir).expanduser().resolve())).run()
+    return Supervisor(_load_config(Path(args.runtime_dir).expanduser().resolve())).run(auto_ports=args.auto_ports)
 
 
 def main() -> None:
@@ -977,14 +1027,17 @@ def main() -> None:
     configure_p = sub.add_parser("configure"); configure_p.add_argument("--runtime-dir", required=True); configure_p.add_argument("--workspace-root", required=True); configure_p.add_argument("--python", default=sys.executable); configure_p.add_argument("--orchestrator-port", type=int, default=8110); configure_p.add_argument("--inference-port", type=int, default=8111); configure_p.add_argument("--accelerator", default="cpu"); configure_p.add_argument("--worker-profiles")
     for command in ("start", "stop"):
         entry = sub.add_parser(command); entry.add_argument("--runtime-dir", required=True); entry.add_argument("--timeout-seconds", type=float, default=30)
+        if command == "start":
+            entry.add_argument("--auto-ports", action="store_true", help="Use available loopback ports if preferred ports are occupied.")
     status_p = sub.add_parser("status"); status_p.add_argument("--runtime-dir", required=True)
     credentials_p = sub.add_parser("credentials"); credentials_p.add_argument("--runtime-dir", required=True)
     run_p = sub.add_parser("run"); run_p.add_argument("--runtime-dir", required=True)
+    run_p.add_argument("--auto-ports", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         result = {"configure": configure, "start": start, "stop": stop, "status": status, "credentials": credentials, "run": run}[args.command](args)
-    except RuntimeError as exc:
-        parser.error(str(exc))
+    except (RuntimeError, OSError) as exc:
+        parser.exit(1, f"{exc}\n")
     raise SystemExit(result)
 
 

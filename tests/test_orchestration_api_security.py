@@ -28,6 +28,30 @@ def test_hashed_role_tokens_gate_mutations_but_not_anonymous_reads(tmp_path):
     assert created.status_code == 201
 
 
+def test_desktop_access_reports_operator_permission_without_mutating(tmp_path):
+    tokens = {"operator": "operator-secret", "analyst": "analyst-secret"}
+    digests = {role: sha256(token.encode()).hexdigest() for role, token in tokens.items()}
+    path = "/health/desktop-access"
+    with TestClient(_app(tmp_path, role_tokens=digests)) as client:
+        for token, can_operate in [(None, False), ("invalid", False), (tokens["analyst"], False), (tokens["operator"], True)]:
+            headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+            response = client.get(path, headers=headers)
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json() == {
+                "service": "oracle-orchestrator",
+                "operator_token_required": True,
+                "can_operate": can_operate,
+            }
+
+    with TestClient(_app(tmp_path)) as client:
+        assert client.get(path).json() == {
+            "service": "oracle-orchestrator",
+            "operator_token_required": False,
+            "can_operate": True,
+        }
+
+
 def test_runtime_admission_mutation_requires_operator_token(tmp_path):
     token = "operator-secret"
     orchestrator = _orchestrator(tmp_path)

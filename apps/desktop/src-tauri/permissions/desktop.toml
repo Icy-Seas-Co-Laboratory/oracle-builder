@@ -4,19 +4,29 @@ description = "Read Oracle Builder desktop settings from the bundled settings wi
 commands.allow = ["desktop_settings"]
 
 [[permission]]
-identifier = "allow-desktop-save-settings"
-description = "Save Oracle Builder desktop settings from the bundled settings window."
-commands.allow = ["desktop_save_settings"]
+identifier = "allow-desktop-choose-folder"
+description = "Choose a local workspace in the native folder picker."
+commands.allow = ["desktop_choose_folder"]
 
 [[permission]]
-identifier = "allow-desktop-configure-runtime"
-description = "Configure the managed Oracle Builder runtime from the bundled settings window."
-commands.allow = ["desktop_configure_runtime"]
+identifier = "allow-desktop-open-browser"
+description = "Open an Oracle Builder web address in the default browser."
+commands.allow = ["desktop_open_browser"]
 
 [[permission]]
-identifier = "allow-desktop-start-runtime"
-description = "Start the managed Oracle Builder runtime from the bundled settings window."
-commands.allow = ["desktop_start_runtime"]
+identifier = "allow-desktop-check-remote"
+description = "Check an Oracle API address and optional operator token."
+commands.allow = ["desktop_check_remote"]
+
+[[permission]]
+identifier = "allow-desktop-setup-events"
+description = "Read recent Oracle Builder launcher events."
+commands.allow = ["desktop_setup_events"]
+
+[[permission]]
+identifier = "allow-desktop-open-logs"
+description = "Open the Oracle Builder launcher or local runtime log folder."
+commands.allow = ["desktop_open_logs"]
 
 [[permission]]
 identifier = "allow-desktop-stop-runtime"

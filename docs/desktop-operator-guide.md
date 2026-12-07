@@ -4,10 +4,11 @@ The Oracle Builder desktop beta is a Tauri shell around the production SvelteKit
 GUI. It supports a remote orchestrator or an explicitly configured, private
 local runtime. The installed application needs no system Python or source checkout. Use Desktop Settings for normal connection setup; explicitly configured deployment environment overrides remain available.
 
-On first launch the app opens **Desktop Settings** instead of failing. Enter a
-remote URL/token for the current session, or enter absolute runtime/workspace
-directories and use **Set up local runtime**, **Start local runtime**, then **Open Oracle Builder**.
-The tray menu can reopen these settings at any time. Opening the workspace again reconnects it with the selected settings. Connection addresses and local paths are retained; remote operator tokens remain in memory for the current session.
+On first launch the app opens **Desktop Settings**. For local work, select **On this computer**, use **Choose folder**, and select **Start and open**. The selected folder is the workspace. New installations keep runtime state in its `.oracle-runtime` subfolder. Existing installations continue using their saved runtime folder. Use **Stop saved runtime** before switching to another local workspace. If a preferred port is occupied, setup picks an available port. The launcher warns if it finds another Oracle Builder server on a port it checks.
+
+**Setup events** shows the steps and outcome. **Open launcher logs** opens the folder containing the persistent launcher event log and workspace sidecar log. **Open runtime logs** opens the chosen runtime’s supervisor, orchestrator, and inference logs.
+
+For a remote connection, select **Remote server** and enter the Oracle API address. The tray menu reopens Desktop Settings. The app remembers the most recent connection mode, remote address, and local workspace. The remote operator token stays in memory for the current session.
 
 ## Local runtime
 
@@ -63,9 +64,11 @@ existing local SQLite state.
 
 ## Remote mode
 
-Set `ORACLE_DESKTOP_ORCHESTRATOR_URL` to an authorized orchestrator URL and,
-when mutation rights are required, set `ORACLE_DESKTOP_OPERATOR_TOKEN` through
-the platform's deployment secret mechanism. Remote mode never launches a local
+Enter the HTTP or HTTPS web or API address with its path prefix. The launcher checks the supplied address and tries the same path with `/api` if needed. A web interface URL can be opened separately with **Open web interface**. Use **Check connection** to check the address and access before opening. The app also checks the remote API before reconnecting the workspace. Servers with the desktop access endpoint report whether the supplied token grants operator access.
+
+Use **Get an application token** for instructions. Ask the server administrator for the raw Oracle Builder operator token, or retrieve it from the deployment secret store if you administer the server. A server that allows anonymous reads can be opened without a token. The token is required for operator actions on token-protected servers. HTTP sends the token without TLS.
+
+For managed deployment, set `ORACLE_DESKTOP_ORCHESTRATOR_URL` and supply `ORACLE_DESKTOP_OPERATOR_TOKEN` through the platform's deployment secret mechanism when needed. Remote mode never launches a local
 Python service or worker. The primary desktop window has only four scoped native
 download commands, restricted to its current private origin and session. Its
 network traffic is mediated by the local Node proxy.

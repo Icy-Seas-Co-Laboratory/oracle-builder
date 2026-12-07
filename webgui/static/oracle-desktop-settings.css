@@ -1,6 +1,120 @@
-body { font: 15px system-ui; margin: 28px; max-width: 620px; color: #17202a; }
-label { display: block; margin-top: 14px; font-weight: 600; }
-input { box-sizing: border-box; width: 100%; padding: 8px; margin-top: 4px; }
-button { margin: 16px 8px 0 0; padding: 8px 12px; }
-#result { white-space: pre-wrap; margin-top: 18px; color: #375a7f; }
-.hint { color: #5c6770; font-size: 13px; }
+:root {
+  color-scheme: light dark;
+  font: 15px/1.45 system-ui, sans-serif;
+  color: CanvasText;
+  background: Canvas;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 700px; margin: auto; padding: 28px; }
+h1 { margin: 0 0 20px; font-size: 1.9rem; line-height: 1.15; }
+h2 { margin: 0; font-size: 1.18rem; }
+.mode {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  margin: 0 0 24px;
+}
+.mode label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, CanvasText 23%, Canvas);
+  border-radius: 8px;
+}
+.mode label:has(input:checked) { border-color: LinkText; }
+.mode input { margin: 0; accent-color: LinkText; }
+form {
+  border-top: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
+  padding-top: 20px;
+}
+form label { display: block; font-weight: 600; }
+form input {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  margin-top: 5px;
+  border: 1px solid color-mix(in srgb, CanvasText 30%, Canvas);
+  border-radius: 6px;
+  font: inherit;
+}
+button { padding: 8px 12px; border: 1px solid ButtonBorder; border-radius: 6px; font: inherit; }
+button:not(:disabled), summary, .mode label { cursor: pointer; }
+button.primary { color: HighlightText; background: Highlight; border-color: Highlight; }
+button:disabled { opacity: .55; }
+.hint { color: color-mix(in srgb, CanvasText 76%, Canvas); font-size: .9rem; margin: 6px 0 16px; }
+.folder { display: flex; align-items: center; gap: 12px; margin: 12px 0 18px; }
+.folder button { flex: none; }
+#folder, code { overflow-wrap: anywhere; }
+details { margin-top: 12px; }
+details p { font-size: .9rem; }
+summary { color: LinkText; }
+.ports, .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.ports label { flex: 1 1 145px; }
+#result { margin: 16px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+dialog { max-width: 440px; border: 1px solid ButtonBorder; border-radius: 8px; padding: 16px; }
+dialog p { margin-top: 0; }
+.launcher-header, .diagnostics-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.launcher-header { margin-bottom: 20px; }
+.launcher-header h1 { margin: 0; }
+.setup-state {
+  padding: 3px 10px;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
+  background: color-mix(in srgb, CanvasText 6%, Canvas);
+  border-radius: 999px;
+  font-size: .83rem;
+  font-weight: 650;
+}
+.setup-state[data-state="working"], .setup-state[data-state="ready"] {
+  background: color-mix(in srgb, Highlight 20%, Canvas);
+}
+.setup-state[data-state="error"], .setup-warning {
+  background: color-mix(in srgb, #d98612 19%, Canvas);
+}
+.setup-warning, .setup-result:not([hidden]) {
+  border: 1px solid color-mix(in srgb, CanvasText 18%, Canvas);
+  border-radius: 8px;
+  padding: 9px 12px;
+  margin: 14px 0 0;
+  overflow-wrap: anywhere;
+}
+.diagnostics {
+  margin-top: 22px;
+  padding: 13px 15px;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
+  border-radius: 9px;
+}
+.log-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.log-actions button { font-size: .82rem; padding: 5px 8px; }
+#events-empty { margin: 10px 0 0; }
+#events {
+  display: grid;
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  min-height: 78px;
+  max-height: 180px;
+  overflow: auto;
+  font-size: .87rem;
+}
+#events:empty { display: none; }
+#events li {
+  display: grid;
+  grid-template-columns: 7.2em minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  border-top: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+  padding: 5px 0;
+}
+#events time { font-variant-numeric: tabular-nums; color: color-mix(in srgb, CanvasText 67%, Canvas); }
+#events span { overflow-wrap: anywhere; }
+#events li[data-level="warning"] span, #events li[data-level="error"] span { font-weight: 650; }

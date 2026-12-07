@@ -5,9 +5,11 @@
   "permissions": [
     "core:default",
     "allow-desktop-settings",
-    "allow-desktop-save-settings",
-    "allow-desktop-configure-runtime",
-    "allow-desktop-start-runtime",
+    "allow-desktop-choose-folder",
+    "allow-desktop-open-browser",
+    "allow-desktop-check-remote",
+    "allow-desktop-setup-events",
+    "allow-desktop-open-logs",
     "allow-desktop-stop-runtime",
     "allow-desktop-open-main"
   ]

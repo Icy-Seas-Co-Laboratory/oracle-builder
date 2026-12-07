@@ -558,6 +558,23 @@ def test_request_state_never_contacts_stale_supervisor_port(tmp_path, monkeypatc
     assert runtime._request_state(root) is None
 
 
+def test_auto_ports_keep_available_preference_and_replace_occupied_port(tmp_path):
+    import socket
+
+    with socket.socket() as occupied, socket.socket() as free:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        free.bind(("127.0.0.1", 0))
+        first = occupied.getsockname()[1]
+        second = free.getsockname()[1]
+        free.close()
+        config = runtime.RuntimeConfig(str(tmp_path), str(tmp_path), sys.executable, first, second)
+        selected = runtime._available_local_ports(config)
+
+    assert selected.orchestrator_port not in {first, second}
+    assert selected.inference_port == second
+
+
 def test_start_does_not_report_degraded_control_response_as_running(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "_request_state", lambda _root: {"state": "degraded"})
     monkeypatch.setattr(runtime.subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("must not launch a competing supervisor"))

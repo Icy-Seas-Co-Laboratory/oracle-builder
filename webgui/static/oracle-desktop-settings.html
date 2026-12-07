@@ -1,1 +1,80 @@
-<!doctype html><html><head><meta charset="utf-8"><title>Oracle Builder Desktop Settings</title><link rel="stylesheet" href="/oracle-desktop-settings.css"></head><body><h1>Oracle Builder Desktop</h1><p class="hint">Choose a remote Oracle service, or set up this computer for local work. The service address and local folders are remembered; the access token is kept only until the app closes.</p><label>Remote Oracle service<input id="url" placeholder="https://oracle.example"></label><label>Access token (optional)<input id="token" type="password"></label><hr><label>Local runtime folder<input id="runtime" placeholder="/absolute/oracle-runtime"></label><label>Local workspace folder<input id="workspace" placeholder="/absolute/oracle-workspace"></label><details><summary>Local service ports</summary><label>Orchestrator port<input id="orchestrator-port" type="number" min="1024" max="65535" value="8110"></label><label>Inference port<input id="inference-port" type="number" min="1024" max="65535" value="8111"></label></details><p><button id="save">Save connection</button><button id="configure">Set up local runtime</button><button id="start">Start local runtime</button><button id="stop">Stop local runtime</button><button id="open">Open Oracle Builder</button></p><pre id="result"></pre><script src="/oracle-desktop-settings.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Oracle Builder Desktop Settings</title>
+  <link rel="stylesheet" href="/oracle-desktop-settings.css">
+</head>
+<body>
+  <main>
+    <header class="launcher-header">
+      <h1>Oracle Builder Desktop</h1>
+      <span id="setup-state" class="setup-state" data-state="idle">Setup</span>
+    </header>
+    <fieldset class="mode" aria-label="Connection mode">
+      <label><input type="radio" name="mode" id="local-mode" checked> On this computer</label>
+      <label><input type="radio" name="mode" id="remote-mode"> Remote server</label>
+    </fieldset>
+
+    <form id="local">
+      <h2>Local workspace</h2>
+      <p class="hint">Choose a workspace folder, then start Oracle Builder. If a preferred port is busy, setup picks an available port.</p>
+      <div class="folder">
+        <button type="button" id="choose">Choose folder…</button>
+        <span id="folder" aria-live="polite">No folder selected</span>
+      </div>
+      <details>
+        <summary>Preferred ports for a new runtime</summary>
+        <div class="ports">
+          <label for="orchestrator-port">Orchestrator port
+            <input id="orchestrator-port" type="number" min="1024" max="65535" value="8110" required>
+          </label>
+          <label for="inference-port">Inference port
+            <input id="inference-port" type="number" min="1024" max="65535" value="8111" required>
+          </label>
+        </div>
+      </details>
+      <div class="actions">
+        <button type="submit" class="primary" id="local-open" disabled>Start and open</button>
+        <button type="button" id="stop" disabled>Stop saved runtime</button>
+      </div>
+    </form>
+
+    <form id="remote" hidden>
+      <h2>Remote connection</h2>
+      <label for="url">Server address</label>
+      <input id="url" type="url" placeholder="https://oracle.example.com" autocomplete="off" required>
+      <p class="hint">Paste the web or API address. Oracle Builder finds the API automatically over HTTP or HTTPS.</p>
+      <label for="token">Operator token</label>
+      <input id="token" type="password" autocomplete="off" aria-describedby="token-hint">
+      <p id="token-hint" class="hint">Leave blank to connect with the access your server allows without a token. The app keeps this token for the current session.</p>
+      <details>
+        <summary>Get an application token</summary>
+        <p>Ask your server administrator for the Oracle API address and the Oracle Builder operator token. Use the raw token from your secret store. With Docker or the demo deployment, this is the value of <code>ORCHESTRATOR_OPERATOR_TOKEN</code> in the Web GUI’s server configuration.</p>
+        <p>If you administer a new server, generate a token with <code>openssl rand -hex 32</code> and configure its SHA-256 digest under <code>operator</code> in <code>ORACLE_ORCHESTRATOR_ROLE_TOKENS_SHA256</code> before restarting the orchestrator. Share the raw token through your secret store.</p>
+      </details>
+      <div class="actions">
+        <button type="submit" class="primary">Connect and open</button>
+        <button type="button" id="check">Check connection</button>
+        <button type="button" id="browser">Open web interface</button>
+      </div>
+    </form>
+    <p id="warning" class="setup-warning" role="status" hidden></p>
+    <p id="result" class="setup-result" role="status" aria-live="polite" hidden></p>
+
+    <section class="diagnostics" aria-labelledby="events-heading">
+      <div class="diagnostics-header">
+        <h2 id="events-heading">Setup events</h2>
+        <div class="log-actions">
+          <button type="button" id="launcher-logs">Open launcher logs</button>
+          <button type="button" id="runtime-logs" disabled>Open runtime logs</button>
+        </div>
+      </div>
+      <p id="events-empty" class="hint">Events appear here when you start or check a connection.</p>
+      <ol id="events" role="log" aria-label="Setup event log" tabindex="0"></ol>
+    </section>
+  </main>
+  <script src="/oracle-desktop-settings.js"></script>
+</body>
+</html>

@@ -5,26 +5,27 @@ mod downloads;
 use std::{
     env,
     fs::OpenOptions,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use getrandom::fill;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::net::IpAddr;
 use tauri::{
     ipc::CapabilityBuilder,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
     webview::NewWindowResponse,
-    Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 struct GuiServer(Mutex<Option<Child>>);
@@ -73,6 +74,8 @@ struct DesktopSettings {
     operator_token: String,
     runtime_dir: String,
     workspace_root: String,
+    #[serde(default)]
+    mode: Option<ConnectionMode>,
     #[serde(default = "default_orchestrator_port")]
     orchestrator_port: u16,
     #[serde(default = "default_inference_port")]
@@ -91,11 +94,19 @@ impl Default for DesktopSettings {
             operator_token: String::new(),
             runtime_dir: String::new(),
             workspace_root: String::new(),
+            mode: None,
             orchestrator_port: default_orchestrator_port(),
             inference_port: default_inference_port(),
         }
     }
 }
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ConnectionMode {
+    Local,
+    Remote,
+}
+
 struct Settings(Mutex<DesktopSettings>);
 struct RuntimeOperations(Mutex<()>);
 #[derive(Default, Deserialize, Serialize)]
@@ -104,11 +115,125 @@ struct PersistedSettings {
     orchestrator_url: String,
     runtime_dir: String,
     workspace_root: String,
+    #[serde(default)]
+    mode: Option<ConnectionMode>,
     #[serde(default = "default_orchestrator_port")]
     orchestrator_port: u16,
     #[serde(default = "default_inference_port")]
     inference_port: u16,
 }
+#[derive(Deserialize, Serialize, Clone)]
+struct SetupEvent {
+    time: u64,
+    level: String,
+    message: String,
+}
+
+fn setup_log(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_log_dir()
+        .map_err(|error| error.to_string())?
+        .join("launcher.jsonl"))
+}
+
+fn log_setup(app: &tauri::AppHandle, level: &str, message: impl Into<String>) {
+    let event = SetupEvent {
+        time: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        level: level.into(),
+        message: message.into(),
+    };
+    if let Ok(path) = setup_log(app) {
+        let write_event = || -> Result<(), Box<dyn std::error::Error>> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut line = serde_json::to_vec(&event)?;
+            line.push(b'\n');
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(&line)?;
+            Ok(())
+        };
+        if let Err(error) = write_event() {
+            eprintln!("Could not write Oracle Builder launcher log: {error}");
+        }
+    }
+    let _ = app.emit_to("settings", "oracle-setup-event", event);
+}
+
+fn read_log_tail(path: &Path, limit: u64) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let offset = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn runtime_log_dir(settings: &DesktopSettings) -> PathBuf {
+    Path::new(&settings.runtime_dir).join("logs")
+}
+
+#[tauri::command]
+fn desktop_setup_events(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<Vec<SetupEvent>, String> {
+    require_settings(&window)?;
+    match read_log_tail(&setup_log(&app)?, 32 * 1024) {
+        Ok(tail) => {
+            let mut events: Vec<_> = tail
+                .lines()
+                .rev()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .take(60)
+                .collect();
+            events.reverse();
+            Ok(events)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+fn desktop_open_logs(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    runtime: bool,
+) -> Result<(), String> {
+    require_settings(&window)?;
+    let directory = if runtime {
+        let settings = current_settings(&app)?;
+        if settings.runtime_dir.is_empty() {
+            return Err("Choose a folder and start local setup to create runtime logs.".into());
+        }
+        let directory = runtime_log_dir(&settings);
+        if !directory.is_dir() {
+            return Err(
+                "The runtime has not written logs yet. You can open the launcher logs now.".into(),
+            );
+        }
+        directory
+    } else {
+        let directory = app
+            .path()
+            .app_log_dir()
+            .map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        directory
+    };
+    app.opener()
+        .open_path(directory.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
 fn settings_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
@@ -128,6 +253,7 @@ fn load_settings(app: &tauri::AppHandle) -> DesktopSettings {
             orchestrator_url: saved.orchestrator_url,
             runtime_dir: saved.runtime_dir,
             workspace_root: saved.workspace_root,
+            mode: saved.mode,
             orchestrator_port: saved.orchestrator_port,
             inference_port: saved.inference_port,
             operator_token: String::new(),
@@ -143,6 +269,7 @@ fn persist_settings(app: &tauri::AppHandle, settings: &DesktopSettings) -> Resul
         orchestrator_url: settings.orchestrator_url.clone(),
         runtime_dir: settings.runtime_dir.clone(),
         workspace_root: settings.workspace_root.clone(),
+        mode: settings.mode.clone(),
         orchestrator_port: settings.orchestrator_port,
         inference_port: settings.inference_port,
     };
@@ -238,49 +365,31 @@ fn node(app: &tauri::AppHandle) -> Result<String, String> {
     }
     Err("The packaged Node runtime is missing. Reinstall this desktop package.".into())
 }
-fn validated_remote_url(value: &str) -> Result<String, String> {
-    let url = Url::parse(value).map_err(|_| "Remote orchestrator URL is invalid")?;
+fn web_url(value: &str) -> Result<Url, String> {
+    let url = Url::parse(value.trim()).map_err(|_| {
+        "Enter a complete Oracle Builder address, such as https://oracle.example.com."
+    })?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Enter an Oracle Builder address that starts with https:// or http://.".into());
+    }
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || (url.path() != "" && url.path() != "/")
     {
         return Err(
-            "Remote orchestrator URL must not contain credentials, path, query, or fragment".into(),
+            "Enter the server address without credentials, a query string, or a fragment.".into(),
         );
     }
-    let host = url
-        .host_str()
-        .ok_or("Remote orchestrator URL needs a host")?;
-    let local = host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
-    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
-        return Err("Remote orchestrator must use HTTPS; HTTP is allowed only for literal loopback or localhost".into());
-    }
-    Ok(url.to_string().trim_end_matches('/').to_owned())
+    Ok(url)
 }
-fn credentials(app: &tauri::AppHandle) -> Result<(String, Option<String>), String> {
-    if let Ok(url) = env::var("ORACLE_DESKTOP_ORCHESTRATOR_URL") {
-        return Ok((
-            validated_remote_url(&url)?,
-            env::var("ORACLE_DESKTOP_OPERATOR_TOKEN").ok(),
-        ));
-    }
-    let s = app
-        .state::<Settings>()
-        .0
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .clone();
-    if !s.orchestrator_url.trim().is_empty() {
-        let token = (!s.operator_token.is_empty()).then_some(s.operator_token);
-        return Ok((validated_remote_url(&s.orchestrator_url)?, token));
-    }
+fn validated_remote_url(value: &str) -> Result<String, String> {
+    Ok(web_url(value)?.as_str().trim_end_matches('/').to_owned())
+}
+fn local_credentials(
+    app: &tauri::AppHandle,
+    s: &DesktopSettings,
+) -> Result<(String, Option<String>), String> {
     if s.runtime_dir.trim().is_empty() {
         return Err(
             "Choose Remote connection or configure a local runtime in Desktop Settings.".into(),
@@ -335,7 +444,7 @@ fn ready(host: &str, port: u16, token: &str) -> bool {
     s.read_to_string(&mut r).is_ok() && r.starts_with("HTTP/1.1 200")
 }
 
-fn start_gui(app: &tauri::AppHandle) -> Result<(), String> {
+fn start_gui(app: &tauri::AppHandle, url: String, operator: Option<String>) -> Result<(), String> {
     if app.get_webview_window("main").is_some() {
         return Ok(());
     };
@@ -346,7 +455,6 @@ fn start_gui(app: &tauri::AppHandle) -> Result<(), String> {
     let origin = format!("http://{host}:{port}");
     let epoch = random_token()?;
     let dir = webgui_dir(app)?;
-    let (url, operator) = credentials(app)?;
     let mut c = Command::new(node(app)?);
     let log_path = app
         .path()
@@ -377,7 +485,8 @@ fn start_gui(app: &tauri::AppHandle) -> Result<(), String> {
     c.env("BODY_SIZE_LIMIT", "Infinity")
         .env("NODE_ENV", "production")
         .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_PATH");
+        .env_remove("NODE_PATH")
+        .env_remove("ORCHESTRATOR_OPERATOR_TOKEN");
     if let Some(t) = operator {
         c.env("ORCHESTRATOR_OPERATOR_TOKEN", t);
     }
@@ -467,18 +576,11 @@ fn start_gui(app: &tauri::AppHandle) -> Result<(), String> {
     stop_gui_child(app);
     Err("The local GUI sidecar did not become ready. Check Desktop Settings or reinstall the package.".into())
 }
-fn runtime_command(app: &tauri::AppHandle, action: &str) -> Result<Value, String> {
-    let operations = app.state::<RuntimeOperations>();
-    let _operation = operations
-        .0
-        .lock()
-        .map_err(|_| "runtime operation lock poisoned")?;
-    let s = app
-        .state::<Settings>()
-        .0
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .clone();
+fn runtime_command(
+    app: &tauri::AppHandle,
+    s: &DesktopSettings,
+    action: &str,
+) -> Result<Value, String> {
     if s.runtime_dir.trim().is_empty() {
         return Err("Runtime directory is required".into());
     };
@@ -489,7 +591,7 @@ fn runtime_command(app: &tauri::AppHandle, action: &str) -> Result<Value, String
         "oracle_builder.desktop.runtime".into(),
         action.into(),
         "--runtime-dir".into(),
-        s.runtime_dir,
+        s.runtime_dir.clone(),
     ];
     if action == "configure" {
         if s.workspace_root.trim().is_empty() {
@@ -497,7 +599,7 @@ fn runtime_command(app: &tauri::AppHandle, action: &str) -> Result<Value, String
         };
         args.extend([
             "--workspace-root".into(),
-            s.workspace_root,
+            s.workspace_root.clone(),
             "--python".into(),
             py.clone(),
             "--orchestrator-port".into(),
@@ -506,6 +608,13 @@ fn runtime_command(app: &tauri::AppHandle, action: &str) -> Result<Value, String
             s.inference_port.to_string(),
         ])
     };
+    if action == "start" {
+        args.extend([
+            "--auto-ports".into(),
+            "--timeout-seconds".into(),
+            "100".into(),
+        ]);
+    }
     let mut command = Command::new(py);
     command
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -525,21 +634,29 @@ fn runtime_command(app: &tauri::AppHandle, action: &str) -> Result<Value, String
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let timeout = if action == "start" { 115 } else { 45 };
+    let deadline = Instant::now() + Duration::from_secs(timeout);
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
-            return Err("desktop runtime command timed out after 45 seconds".into());
+            let _ = child.wait();
+            return Err(format!("Local {action} timed out after {timeout} seconds. Open the runtime logs for details."));
         }
         thread::sleep(Duration::from_millis(50));
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(
-            String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(16 * 1024)])
-                .trim()
-                .to_string(),
-        );
+    // Status returns JSON for stopped (3) and degraded (4) runtimes as well.
+    let reported_status = action == "status" && matches!(out.status.code(), Some(3 | 4));
+    if !out.status.success() && !reported_status {
+        let stderr = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(16 * 1024)]);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(str::trim);
+        return Err(detail
+            .unwrap_or("The local runtime command failed. Open the runtime logs for details.")
+            .to_owned());
     };
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
@@ -564,64 +681,150 @@ fn desktop_settings(
         .clone())
 }
 #[tauri::command]
-fn desktop_save_settings(
+async fn desktop_choose_folder(
+    window: tauri::WebviewWindow,
+    initial: Option<String>,
+) -> Result<Option<String>, String> {
+    require_settings(&window)?;
+    let mut dialog = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Choose an Oracle Builder workspace folder");
+    if let Some(path) = initial.filter(|path| Path::new(path).is_dir()) {
+        dialog = dialog.set_directory(path);
+    }
+    let selected = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_folder())
+        .await
+        .map_err(|error| error.to_string())?;
+    selected
+        .map(|path| {
+            path.into_path()
+                .map_err(|error| error.to_string())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "Choose a folder with a valid Unicode name.".into())
+        })
+        .transpose()
+}
+
+#[tauri::command]
+fn desktop_open_browser(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    settings: DesktopSettings,
+    address: String,
 ) -> Result<(), String> {
     require_settings(&window)?;
-    if !settings.orchestrator_url.trim().is_empty() {
-        validated_remote_url(&settings.orchestrator_url)?;
-    }
-    if settings.orchestrator_port < 1024
-        || settings.inference_port < 1024
-        || settings.orchestrator_port == settings.inference_port
-    {
-        return Err("Choose distinct local service ports between 1024 and 65535.".into());
-    }
-    persist_settings(&app, &settings)?;
+    app.opener()
+        .open_url(web_url(&address)?.as_str(), None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+fn current_settings(app: &tauri::AppHandle) -> Result<DesktopSettings, String> {
+    Ok(app
+        .state::<Settings>()
+        .0
+        .lock()
+        .map_err(|_| "settings lock poisoned")?
+        .clone())
+}
+
+fn save_settings(app: &tauri::AppHandle, settings: DesktopSettings) -> Result<(), String> {
+    persist_settings(app, &settings)?;
     *app.state::<Settings>()
         .0
         .lock()
         .map_err(|_| "settings lock poisoned")? = settings;
     Ok(())
 }
-#[tauri::command]
-async fn desktop_configure_runtime(
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-) -> Result<Value, String> {
-    require_settings(&window)?;
-    tauri::async_runtime::spawn_blocking(move || runtime_command(&app, "configure"))
-        .await
-        .map_err(|e| e.to_string())?
+
+fn local_paths(settings: &mut DesktopSettings, folder: &Path) -> Result<(), String> {
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err("Choose an existing workspace folder.".into());
+    }
+    // Keep the configured runtime for installations created with two folders.
+    if !settings.runtime_dir.is_empty()
+        && (Path::new(&settings.workspace_root) == folder
+            || std::fs::canonicalize(&settings.workspace_root).is_ok_and(|previous| {
+                std::fs::canonicalize(folder).is_ok_and(|selected| selected == previous)
+            }))
+    {
+        return Ok(());
+    }
+    settings.workspace_root = folder
+        .to_str()
+        .ok_or("Choose a folder with a valid Unicode name.")?
+        .into();
+    settings.runtime_dir = folder
+        .join(".oracle-runtime")
+        .to_str()
+        .ok_or("Invalid runtime path.")?
+        .into();
+    Ok(())
 }
-#[tauri::command]
-async fn desktop_start_runtime(
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-) -> Result<Value, String> {
-    require_settings(&window)?;
-    tauri::async_runtime::spawn_blocking(move || runtime_command(&app, "start"))
-        .await
-        .map_err(|e| e.to_string())?
+
+fn configured(settings: &DesktopSettings) -> Result<bool, String> {
+    if settings.runtime_dir.is_empty() {
+        return Ok(false);
+    }
+    Path::new(&settings.runtime_dir)
+        .join("desktop-runtime.json")
+        .try_exists()
+        .map_err(|error| error.to_string())
 }
+
+fn running_oracle_on(port: u16) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_millis(300);
+    let Ok(mut socket) = TcpStream::connect_timeout(&address, timeout) else {
+        return false;
+    };
+    let _ = socket.set_read_timeout(Some(timeout));
+    let _ = socket.set_write_timeout(Some(timeout));
+    if socket
+        .write_all(
+            format!(
+                "GET /health/ready HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    if socket.take(8192).read_to_string(&mut response).is_err() {
+        return false;
+    }
+    let Some((header, body)) = response.split_once("\r\n\r\n") else {
+        return false;
+    };
+    if !header.starts_with("HTTP/1.0 200") && !header.starts_with("HTTP/1.1 200") {
+        return false;
+    }
+    serde_json::from_str::<Value>(body).is_ok_and(|value| {
+        value["database"] == "ready"
+            && value["worker_pools"].is_object()
+            && value["computer_name"].is_string()
+    })
+}
+
+fn runtime_ports(status: &Value) -> (Option<u16>, Option<u16>) {
+    let orchestrator = status["orchestrator_url"]
+        .as_str()
+        .and_then(|address| Url::parse(address).ok())
+        .and_then(|url| url.port());
+    let inference = status["inference_port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok());
+    (orchestrator, inference)
+}
+
 #[tauri::command]
 async fn desktop_stop_runtime(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-) -> Result<Value, String> {
-    require_settings(&window)?;
-    tauri::async_runtime::spawn_blocking(move || runtime_command(&app, "stop"))
-        .await
-        .map_err(|e| e.to_string())?
-}
-#[tauri::command]
-async fn desktop_open_main(
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-    reconnect: Option<bool>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     require_settings(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let operations = app.state::<RuntimeOperations>();
@@ -629,25 +832,226 @@ async fn desktop_open_main(
             .0
             .lock()
             .map_err(|_| "runtime operation lock poisoned")?;
-        if app.get_webview_window("main").is_some() && !reconnect.unwrap_or(false) {
-            return Ok(false);
+        log_setup(
+            &app,
+            "info",
+            "Checking active work before stopping local services.",
+        );
+        match runtime_command(&app, &current_settings(&app)?, "stop") {
+            Ok(_) => {
+                log_setup(&app, "success", "Local services stopped.");
+                Ok(())
+            }
+            Err(error) => {
+                log_setup(&app, "error", &error);
+                Err(error)
+            }
         }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+enum LaunchSettings {
+    Local {
+        folder: String,
+        orchestrator_port: u16,
+        inference_port: u16,
+    },
+    Remote {
+        address: String,
+        operator_token: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct RemoteConnection {
+    address: String,
+    message: String,
+}
+
+fn probe_remote(
+    app: &tauri::AppHandle,
+    address: &str,
+    token: &str,
+) -> Result<RemoteConnection, String> {
+    log_setup(
+        app,
+        "info",
+        format!("Looking for the Oracle API at {address}."),
+    );
+    let mut command = Command::new(node(app)?);
+    command
+        .args([
+            "--input-type=module",
+            "-e",
+            include_str!("remote-check.mjs"),
+        ])
+        .env("ORCHESTRATOR_URL", address)
+        .env("ORCHESTRATOR_OPERATOR_TOKEN", token)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let result = command
+        .output()
+        .map_err(|error| format!("Could not check the Oracle server: {error}"))?;
+    let message = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+    if message.is_empty() {
+        return Err("Could not check the Oracle server. Verify the address and try again.".into());
+    }
+    if !result.status.success() {
+        log_setup(app, "error", &message);
+        return Err(message);
+    }
+    let connection: RemoteConnection = serde_json::from_str(&message)
+        .map_err(|_| "The connection check returned an invalid response.")?;
+    log_setup(
+        app,
+        "success",
+        format!("Oracle API found at {}.", connection.address),
+    );
+    Ok(connection)
+}
+
+#[tauri::command]
+async fn desktop_check_remote(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    address: String,
+    operator_token: String,
+) -> Result<RemoteConnection, String> {
+    require_settings(&window)?;
+    let address = validated_remote_url(&address)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        probe_remote(&app, &address, operator_token.trim())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn desktop_open_main(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    launch: LaunchSettings,
+    reconnect: bool,
+) -> Result<Option<String>, String> {
+    require_settings(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let operations = app.state::<RuntimeOperations>();
+        let _operation = operations
+            .0
+            .lock()
+            .map_err(|_| "runtime operation lock poisoned")?;
+        if app.get_webview_window("main").is_some() && !reconnect {
+            return Ok(None);
+        }
+
+        let mut settings = current_settings(&app)?;
+        let (address, token, message) = match launch {
+            LaunchSettings::Local {
+                folder,
+                orchestrator_port,
+                inference_port,
+            } => {
+                if orchestrator_port < 1024
+                    || inference_port < 1024
+                    || orchestrator_port == inference_port
+                {
+                    return Err(
+                        "Choose distinct local service ports between 1024 and 65535.".into(),
+                    );
+                }
+                let previous = settings.clone();
+                local_paths(&mut settings, Path::new(&folder))?;
+                if settings.runtime_dir != previous.runtime_dir
+                    && configured(&previous)?
+                    && runtime_command(&app, &previous, "status")?["state"] != "stopped"
+                {
+                    return Err(
+                        "Stop the saved local runtime before switching workspace folders.".into(),
+                    );
+                }
+                settings.mode = Some(ConnectionMode::Local);
+                let existing = configured(&settings)?;
+                let own_port = if existing {
+                    runtime_ports(&runtime_command(&app, &settings, "status")?).0
+                } else {
+                    None
+                };
+                let preferred = if existing { settings.orchestrator_port } else { orchestrator_port };
+                for port in [default_orchestrator_port(), preferred].into_iter().collect::<std::collections::BTreeSet<_>>() {
+                    if Some(port) != own_port && running_oracle_on(port) {
+                        log_setup(&app, "warning", format!("Another Oracle Builder server appears to be running on port {port}. This workspace will use separate ports."));
+                    }
+                }
+                if !existing {
+                    settings.orchestrator_port = orchestrator_port;
+                    settings.inference_port = inference_port;
+                    log_setup(&app, "info", "Creating the local runtime in your workspace.");
+                    if let Err(error) = runtime_command(&app, &settings, "configure") {
+                        log_setup(&app, "error", &error);
+                        return Err(error);
+                    }
+                }
+                save_settings(&app, settings.clone())?;
+                log_setup(&app, "info", "Checking local ports and waiting for the orchestrator and inference services.");
+                let status = match runtime_command(&app, &settings, "start") {
+                    Ok(status) => status,
+                    Err(error) => {
+                        log_setup(&app, "error", &error);
+                        return Err(error);
+                    }
+                };
+                if let (Some(control), Some(inference)) = runtime_ports(&status) {
+                    if (control, inference) != (settings.orchestrator_port, settings.inference_port) {
+                        log_setup(&app, "warning", "Local service ports changed because a preferred port was unavailable.");
+                    }
+                    log_setup(&app, "success", format!("Local services ready. Orchestrator port {control}, inference port {inference}."));
+                    settings.orchestrator_port = control;
+                    settings.inference_port = inference;
+                    save_settings(&app, settings.clone())?;
+                }
+                let (address, token) = local_credentials(&app, &settings)?;
+                (address, token, "Opened your local Oracle Builder workspace.".into())
+            }
+            LaunchSettings::Remote {
+                address,
+                operator_token,
+            } => {
+                let address = validated_remote_url(&address)?;
+                let token = operator_token.trim().to_owned();
+                let connection = probe_remote(&app, &address, &token)?;
+                settings.mode = Some(ConnectionMode::Remote);
+                settings.orchestrator_url = address;
+                settings.operator_token = token.clone();
+                save_settings(&app, settings)?;
+                (connection.address, (!token.is_empty()).then_some(token), connection.message)
+            }
+        };
+
         app.state::<downloads::DownloadManager>().deactivate();
         if let Some(window) = app.get_webview_window("main") {
             window.destroy().map_err(|e| e.to_string())?;
         }
-        if let Some(mut child) = app
-            .state::<GuiServer>()
-            .0
-            .lock()
-            .map_err(|_| "GUI process lock poisoned")?
-            .take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+        stop_gui_child(&app);
+        log_setup(&app, "info", "Opening the Oracle Builder workspace.");
+        if let Err(error) = start_gui(&app, address, token) {
+            log_setup(&app, "error", &error);
+            return Err(error);
         }
-        start_gui(&app)?;
-        Ok(true)
+        log_setup(&app, "success", &message);
+        Ok(Some(message))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -664,8 +1068,8 @@ fn settings_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         WebviewUrl::App("oracle-desktop-settings.html".into()),
     )
     .title("Oracle Builder Desktop Settings")
-    .inner_size(680., 650.)
-    .min_inner_size(560., 500.)
+    .inner_size(780., 780.)
+    .min_inner_size(560., 560.)
     .build()?;
     Ok(())
 }
@@ -676,12 +1080,20 @@ fn app_context() -> tauri::Context<tauri::Wry> {
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let warning =
+                "Oracle Builder is already open. The existing desktop instance is still running.";
+            log_setup(app, "warning", warning);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.set_focus();
-            } else if let Some(window) = app.get_webview_window("settings") {
-                let _ = window.show();
-                let _ = window.set_focus();
+                window
+                    .dialog()
+                    .message(warning)
+                    .title("Oracle Builder")
+                    .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
+                    .show(|_| {});
+            } else {
+                let _ = settings_window(app);
             }
         }))
         .plugin(tauri_plugin_opener::init())
@@ -692,9 +1104,11 @@ fn main() {
         .manage(RuntimeOperations(Mutex::new(())))
         .invoke_handler(tauri::generate_handler![
             desktop_settings,
-            desktop_save_settings,
-            desktop_configure_runtime,
-            desktop_start_runtime,
+            desktop_choose_folder,
+            desktop_open_browser,
+            desktop_check_remote,
+            desktop_setup_events,
+            desktop_open_logs,
             desktop_stop_runtime,
             desktop_open_main,
             downloads::download_begin,
@@ -733,9 +1147,18 @@ fn main() {
                 tray = tray.icon(i.clone());
             }
             tray.build(app)?;
-            if env::var("ORACLE_DESKTOP_ORCHESTRATOR_URL").is_ok() {
-                let _ = start_gui(app.handle());
-            } else {
+            let deployment = env::var("ORACLE_DESKTOP_ORCHESTRATOR_URL")
+                .ok()
+                .map(|address| {
+                    validated_remote_url(&address).and_then(|address| {
+                        start_gui(
+                            app.handle(),
+                            address,
+                            env::var("ORACLE_DESKTOP_OPERATOR_TOKEN").ok(),
+                        )
+                    })
+                });
+            if !matches!(deployment, Some(Ok(()))) {
                 settings_window(app.handle())?;
             }
             Ok(())
@@ -769,12 +1192,11 @@ mod tests {
 
     const APP_PERMISSIONS: &[(&str, &str)] = &[
         ("allow-desktop-settings", "desktop_settings"),
-        ("allow-desktop-save-settings", "desktop_save_settings"),
-        (
-            "allow-desktop-configure-runtime",
-            "desktop_configure_runtime",
-        ),
-        ("allow-desktop-start-runtime", "desktop_start_runtime"),
+        ("allow-desktop-choose-folder", "desktop_choose_folder"),
+        ("allow-desktop-open-browser", "desktop_open_browser"),
+        ("allow-desktop-check-remote", "desktop_check_remote"),
+        ("allow-desktop-setup-events", "desktop_setup_events"),
+        ("allow-desktop-open-logs", "desktop_open_logs"),
         ("allow-desktop-stop-runtime", "desktop_stop_runtime"),
         ("allow-desktop-open-main", "desktop_open_main"),
         ("allow-download-begin", "download_begin"),
@@ -823,9 +1245,11 @@ mod tests {
             serde_json::json!([
                 "core:default",
                 "allow-desktop-settings",
-                "allow-desktop-save-settings",
-                "allow-desktop-configure-runtime",
-                "allow-desktop-start-runtime",
+                "allow-desktop-choose-folder",
+                "allow-desktop-open-browser",
+                "allow-desktop-check-remote",
+                "allow-desktop-setup-events",
+                "allow-desktop-open-logs",
                 "allow-desktop-stop-runtime",
                 "allow-desktop-open-main"
             ])
@@ -833,22 +1257,54 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_validation_requires_https_or_literal_loopback() {
+    fn endpoint_validation_accepts_http_and_https() {
         for endpoint in [
             "https://oracle.example",
+            "http://oracle.example:8110",
             "http://127.0.0.1:8110",
             "http://[::1]:8110",
         ] {
             assert!(validated_remote_url(endpoint).is_ok(), "{endpoint}");
         }
         for endpoint in [
-            "http://127.0.0.1.evil.example",
-            "http://oracle.example",
+            "file:///etc/passwd",
+            "ftp://oracle.example",
             "https://user:secret@oracle.example",
-            "https://oracle.example/?token=secret",
+            "http://oracle.example/?token=secret",
+            "http://oracle.example/#section",
         ] {
             assert!(validated_remote_url(endpoint).is_err(), "{endpoint}");
         }
+    }
+
+    #[test]
+    fn desktop_preserves_remote_http_api_prefix() {
+        let address = "http://100.64.0.22/oracle-builder/api/";
+        assert_eq!(
+            validated_remote_url(address).unwrap(),
+            "http://100.64.0.22/oracle-builder/api"
+        );
+        assert_eq!(web_url(address).unwrap().as_str(), address);
+    }
+
+    #[test]
+    fn one_folder_supplies_local_paths_and_preserves_legacy_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut settings = DesktopSettings::default();
+        local_paths(&mut settings, workspace.path()).unwrap();
+        assert_eq!(Path::new(&settings.workspace_root), workspace.path());
+        assert_eq!(
+            Path::new(&settings.runtime_dir),
+            workspace.path().join(".oracle-runtime")
+        );
+
+        let legacy_runtime = tempfile::tempdir().unwrap();
+        settings.runtime_dir = legacy_runtime.path().to_str().unwrap().into();
+        local_paths(&mut settings, workspace.path()).unwrap();
+        assert_eq!(Path::new(&settings.runtime_dir), legacy_runtime.path());
+        assert!(!configured(&settings).unwrap());
+        std::fs::write(legacy_runtime.path().join("desktop-runtime.json"), "{}").unwrap();
+        assert!(configured(&settings).unwrap());
     }
 
     #[test]

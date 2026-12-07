@@ -546,6 +546,16 @@ def create_app(
     @app.get("/health/live")
     def live() -> dict[str, str]: return {"status": "ok"}
 
+    @app.get("/health/desktop-access")
+    def desktop_access(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "service": "oracle-orchestrator",
+            "operator_token_required": bool(configured_role_tokens),
+            "can_operate": not configured_role_tokens
+            or _ROLE_RANK.get(request.state.api_role, 0) >= _ROLE_RANK["operator"],
+        }
+
     @app.get("/health/ready")
     def ready() -> dict[str, Any]:
         pools = orchestrator.worker_pools()
