@@ -7,15 +7,21 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test:catalog-browser": "vitest run tests/training-catalog.browser.test.ts"
   },
   "devDependencies": {
-    "@sveltejs/adapter-node": "^5.3.1",
-    "@sveltejs/kit": "^2.48.0",
+    "@sveltejs/adapter-node": "^5.5.8",
+    "@sveltejs/kit": "^2.70.4",
     "@sveltejs/vite-plugin-svelte": "^6.2.0",
+    "jsdom": "^29.1.1",
     "svelte": "^5.43.8",
     "svelte-check": "^4.3.4",
     "typescript": "^5.9.3",
-    "vite": "^7.1.7"
+    "vite": "^7.3.7",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0"
   }
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api, type RecordValue } from '$lib/api';
+	import { confirmAction } from '$lib/confirm';
 	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
 
 	export let onfailure: (message: string) => void = () => {};
@@ -15,6 +16,7 @@
 	let initialized = false;
 	let refreshError = '';
 	let updatedAt = '';
+	let lifecycleAction = '';
 
 	const records = (value: unknown): RecordValue[] => Array.isArray(value) ? value as RecordValue[] : [];
 	const text = (value: unknown, fallback = '—') => value === undefined || value === null || value === '' ? fallback : String(value);
@@ -59,6 +61,30 @@
 		} finally { loading = false; }
 	}
 
+	async function lifecycle(deployment: RecordValue, action: 'start' | 'stop') {
+		const id = String(deployment.deployment_id ?? '');
+		if (!id || lifecycleAction) return;
+		if (action === 'stop' && !await confirmAction(`Stop ${text(deployment.name)}? Active work may need recovery before it can run again.`)) return;
+		lifecycleAction = `${action}:${id}`;
+		try {
+			if (action === 'start') await api.startWorkerDeployment(id);
+			else await api.stopWorkerDeployment(id);
+			await load();
+		} catch (error) {
+			const message = error instanceof Error ? error.message : `Could not ${action} worker deployment.`;
+			refreshError = message;
+			onfailure(message);
+		} finally { lifecycleAction = ''; }
+	}
+
+	async function reconcile() {
+		if (lifecycleAction) return;
+		lifecycleAction = 'reconcile';
+		try { await api.reconcileWorkerDeployments(); await load(); }
+		catch (error) { refreshError = error instanceof Error ? error.message : 'Could not reconcile worker deployments.'; onfailure(refreshError); }
+		finally { lifecycleAction = ''; }
+	}
+
 	onMount(() => {
 		void load();
 		return subscribeOperationalRefresh(() => { if (!loading) void load(); });
@@ -67,7 +93,7 @@
 
 <section class="operations-intro panel">
 	<div><p class="eyebrow">DEMO OPERATIONS</p><h2>One screen for the control-plane essentials.</h2><p>Deployments, worker heartbeats, queue pressure, artifact durability, and bounded service logs all come from the Orchestrator.</p></div>
-	<div class="row-actions"><span class="status {status}">{refreshError ? 'refresh interrupted' : status.replace('-', ' ')}</span><div class="refresh-meta">{updatedAt ? `Updated ${updatedAt}` : 'Checking the control plane…'}</div><button class="secondary small" disabled={loading} on:click={load}>{loading ? 'Refreshing…' : 'Refresh'}</button></div>
+	<div class="row-actions"><span class="status {status}">{refreshError ? 'refresh interrupted' : status.replace('-', ' ')}</span><div class="refresh-meta">{updatedAt ? `Updated ${updatedAt}` : 'Checking the control plane…'}</div><button class="secondary small" disabled={loading || Boolean(lifecycleAction)} on:click={load}>{loading ? 'Refreshing…' : 'Refresh'}</button><button class="secondary small" disabled={loading || Boolean(lifecycleAction)} on:click={reconcile}>{lifecycleAction === 'reconcile' ? 'Reconciling…' : 'Reconcile workers'}</button></div>
 </section>
 
 <section class="operation-stats" aria-label="Demo operations summary">
@@ -77,7 +103,7 @@
 	<article><span>Replica failures</span><strong>{failedReplicas.length}</strong><small>{failedReplicas.length ? 'Retry or inspect replica state' : 'No failed replicas'}</small></article>
 </section>
 
-<section class="panel"><div class="panel-head"><div><p class="eyebrow">LIFECYCLE</p><h2>Worker deployments</h2><p>Desired state is persisted; actual state is reconciled by the configured local-process provider.</p></div></div>{#if deployments.length}<div class="table-scroll"><table><thead><tr><th>Deployment</th><th>Pool</th><th>Desired</th><th>Actual</th><th>Last reconciled</th><th>Actionable detail</th></tr></thead><tbody>{#each deployments as deployment}<tr><td><strong>{text(deployment.name)}</strong><small>{text(deployment.profile_id)}</small></td><td>{text(deployment.pool_id)}</td><td><span class="status">{text(deployment.desired_state)}</span></td><td><span class="status {text(deployment.state)}">{text(deployment.state)}</span></td><td>{text(deployment.last_reconciled_at)}</td><td>{text(deployment.error, '—')}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No managed worker deployment exists. Create one from the local demo profile.</p>{/if}</section>
+<section class="panel"><div class="panel-head"><div><p class="eyebrow">LIFECYCLE</p><h2>Worker deployments</h2><p>Desired state is persisted; actual process state and worker heartbeats are reconciled separately. Stop terminates a deployment; use queue pause/yield for checkpoint-aware work control.</p></div></div>{#if deployments.length}<div class="table-scroll"><table><thead><tr><th>Deployment</th><th>Pool</th><th>Desired</th><th>Actual</th><th>Last reconciled</th><th>Actionable detail</th><th>Control</th></tr></thead><tbody>{#each deployments as deployment}<tr><td><strong>{text(deployment.name)}</strong><small>{text(deployment.profile_id)}</small></td><td>{text(deployment.pool_id)}</td><td><span class="status">{text(deployment.desired_state)}</span></td><td><span class="status {text(deployment.state)}">{text(deployment.state)}</span></td><td>{text(deployment.last_reconciled_at)}</td><td>{text(deployment.error, '—')}</td><td><div class="row-actions">{#if deployment.desired_state === 'running'}<button class="secondary small" disabled={Boolean(lifecycleAction)} on:click={() => lifecycle(deployment, 'stop')}>{lifecycleAction === `stop:${deployment.deployment_id}` ? 'Stopping…' : 'Stop'}</button>{:else}<button class="secondary small" disabled={Boolean(lifecycleAction)} on:click={() => lifecycle(deployment, 'start')}>{lifecycleAction === `start:${deployment.deployment_id}` ? 'Starting…' : 'Start'}</button>{/if}</div></td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No managed worker deployment exists. Create one with an operator-configured profile through the CLI or deployment API.</p>{/if}</section>
 
 <section class="panel"><div class="panel-head"><div><p class="eyebrow">HEARTBEATS</p><h2>Registered workers</h2><p>Workers update their durable heartbeat while they poll or hold a lease.</p></div></div>{#if workers.length}<div class="table-scroll"><table><thead><tr><th>Worker</th><th>State</th><th>Last seen</th><th>Active lease</th></tr></thead><tbody>{#each workers as worker}<tr><td><strong>{text(worker.name)}</strong><small>{text(worker.worker_id)}</small></td><td><span class="status {text(worker.state)}">{text(worker.state)}</span></td><td>{text(worker.last_seen_at)}</td><td>{leases.some((lease) => activeLease(lease) && String(lease.worker_id) === String(worker.worker_id)) ? 'Yes' : 'No'}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No worker has registered yet.</p>{/if}</section>
 

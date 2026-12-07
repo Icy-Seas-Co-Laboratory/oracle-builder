@@ -16,8 +16,14 @@ dependencies = [
 
 [tool.setuptools]
 package-dir = {oracle_data_contracts = "."}
+include-package-data = false
 packages = [
   "oracle_data_contracts",
   "oracle_data_contracts.datasets",
   "oracle_data_contracts.artifacts",
 ]
+
+[tool.setuptools.exclude-package-data]
+oracle_data_contracts = ["__pycache__/*", "**/__pycache__/*", "*.pyc", "**/*.pyc", "*.pyo", "**/*.pyo"]
+"oracle_data_contracts.datasets" = ["__pycache__/*", "**/__pycache__/*", "*.pyc", "**/*.pyc", "*.pyo", "**/*.pyo"]
+"oracle_data_contracts.artifacts" = ["__pycache__/*", "**/__pycache__/*", "*.pyc", "**/*.pyc", "*.pyo", "**/*.pyo"]

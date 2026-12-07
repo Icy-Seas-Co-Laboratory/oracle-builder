@@ -127,7 +127,8 @@ def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event,
     # session that would escape worker cancellation.
     environment['ORACLE_SUPERVISED_EXECUTION'] = '1'
     process = subprocess.Popen([sys.executable, '-m', 'oracle_builder.worker.executor_child', str(request_path)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, env=environment)
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, env=environment,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     events = queue.Queue(maxsize=256)
     def collect():
         with (scratch / 'executor.log').open('w') as log:

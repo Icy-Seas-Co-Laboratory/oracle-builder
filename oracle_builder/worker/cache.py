@@ -12,7 +12,6 @@ from pathlib import Path
 import shutil
 import time
 from contextlib import contextmanager
-import fcntl
 from typing import Any, Callable, Mapping
 
 from oracle_data_contracts.artifacts import (
@@ -21,6 +20,7 @@ from oracle_data_contracts.artifacts import (
     copy_verified_directory,
     directory_content_digest,
 )
+from oracle_builder._file_lock import acquire_exclusive_file_lock, release_file_lock
 
 
 class ArtifactCacheError(RuntimeError):
@@ -69,15 +69,21 @@ class WorkerArtifactCache:
         path = self.entries / f".{key}.lock"
         handle = path.open("a+")
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            acquired = acquire_exclusive_file_lock(handle, blocking=blocking)
+        except Exception:
+            handle.close()
+            raise
+        if acquired:
             return handle
-        except BlockingIOError:
-            handle.close(); return None
+        handle.close()
+        return None
 
     @staticmethod
     def _unlock(handle) -> None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+        try:
+            release_file_lock(handle)
+        finally:
+            handle.close()
 
     def materialize(
         self, ref: ArtifactRef, delivery: Mapping[str, Any],

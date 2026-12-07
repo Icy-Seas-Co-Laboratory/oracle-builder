@@ -1,0 +1,49 @@
+[[permission]]
+identifier = "allow-desktop-settings"
+description = "Read Oracle Builder desktop settings from the bundled settings window."
+commands.allow = ["desktop_settings"]
+
+[[permission]]
+identifier = "allow-desktop-save-settings"
+description = "Save Oracle Builder desktop settings from the bundled settings window."
+commands.allow = ["desktop_save_settings"]
+
+[[permission]]
+identifier = "allow-desktop-configure-runtime"
+description = "Configure the managed Oracle Builder runtime from the bundled settings window."
+commands.allow = ["desktop_configure_runtime"]
+
+[[permission]]
+identifier = "allow-desktop-start-runtime"
+description = "Start the managed Oracle Builder runtime from the bundled settings window."
+commands.allow = ["desktop_start_runtime"]
+
+[[permission]]
+identifier = "allow-desktop-stop-runtime"
+description = "Stop the managed Oracle Builder runtime from the bundled settings window."
+commands.allow = ["desktop_stop_runtime"]
+
+[[permission]]
+identifier = "allow-desktop-open-main"
+description = "Open the private Oracle Builder scientific workspace from the bundled settings window."
+commands.allow = ["desktop_open_main"]
+
+[[permission]]
+identifier = "allow-download-begin"
+description = "Choose one destination and begin a bounded native download."
+commands.allow = ["download_begin"]
+
+[[permission]]
+identifier = "allow-download-write"
+description = "Append one bounded raw chunk to an owned native download."
+commands.allow = ["download_write"]
+
+[[permission]]
+identifier = "allow-download-finish"
+description = "Atomically publish one completed owned native download."
+commands.allow = ["download_finish"]
+
+[[permission]]
+identifier = "allow-download-abort"
+description = "Discard one owned native download temporary."
+commands.allow = ["download_abort"]

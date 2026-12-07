@@ -1,0 +1,51 @@
+name: Oracle Builder desktop signing policy
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/desktop-signing-policy.yml'
+      - '.github/workflows/sign-desktop-windows.yml'
+      - '.github/workflows/sign-desktop-linux.yml'
+      - 'scripts/sign_windows_desktop.py'
+      - 'scripts/sign_macos_desktop.py'
+      - 'scripts/*desktop*'
+      - 'deploy/desktop/**'
+      - 'tests/test_windows_signing.py'
+      - 'tests/test_macos_signing.py'
+      - 'tests/test_linux_attestation.py'
+      - 'tests/test_desktop_runtime_builder.py'
+      - 'docs/desktop-windows-signing.md'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop-signing-policy.yml'
+      - '.github/workflows/sign-desktop-windows.yml'
+      - '.github/workflows/sign-desktop-linux.yml'
+      - 'scripts/sign_windows_desktop.py'
+      - 'scripts/sign_macos_desktop.py'
+      - 'scripts/*desktop*'
+      - 'deploy/desktop/**'
+      - 'tests/test_windows_signing.py'
+      - 'tests/test_macos_signing.py'
+      - 'tests/test_linux_attestation.py'
+      - 'tests/test_desktop_runtime_builder.py'
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: { python-version: '3.12' }
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with: { version: '0.13.13' }
+      - name: Run locked portable signing-policy tests
+        run: uv run --no-project --python 3.12 --with pytest==9.1.1 pytest --noconftest -q tests/test_macos_signing.py tests/test_windows_signing.py tests/test_linux_attestation.py tests/test_desktop_runtime_builder.py
