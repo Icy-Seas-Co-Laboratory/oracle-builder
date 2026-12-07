@@ -37,7 +37,7 @@ def test_safe_relative_rejects_escaping_windows_forms(value: str) -> None:
 
 
 def test_safe_relative_accepts_nested_file() -> None:
-    assert str(MODULE.safe_relative("python-runtime/python.exe", "test")) == "python-runtime/python.exe"
+    assert MODULE.safe_relative("python-runtime/python.exe", "test") == Path("python-runtime") / "python.exe"
 
 
 def test_release_runner_refuses_local_execution(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,15 +104,18 @@ def test_signature_metadata_uses_supported_timestamper_property(monkeypatch: pyt
 
     def fake_run(command: list[str]) -> str:
         captured.append(command)
-        scripts.append(Path(command[4]).read_text(encoding="utf-8"))
+        scripts.append(Path(command[5]).read_text(encoding="utf-8"))
         return '{"status":"Valid","subject":"Example Corp","thumbprint":"' + "A" * 40 + '","timestamp_subject":"SSL.com","has_rfc3161_timestamp":true}'
 
     monkeypatch.setattr(MODULE, "run", fake_run)
     metadata = MODULE.signature(candidate)
     powershell = scripts[0]
-    assert captured[0][3] == "-File"
-    assert captured[0][5] == str(candidate)
+    assert captured[0][0] == "pwsh"
+    assert captured[0][4] == "-File"
+    assert captured[0][6] == str(candidate)
     assert "param([Parameter(Mandatory=$true)][string]$Target)" in powershell
+    assert "$ErrorActionPreference='Stop'" in powershell
+    assert "Import-Module Microsoft.PowerShell.Security -ErrorAction Stop" in powershell
     assert "-LiteralPath $Target" in powershell
     assert "$null -ne $s.TimeStamperCertificate" in powershell
     assert "SignerInfo" not in powershell

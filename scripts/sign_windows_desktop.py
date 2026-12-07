@@ -71,6 +71,9 @@ def signtool() -> Path:
 def signature(path: Path) -> dict[str, str | bool]:
     script = (
         "param([Parameter(Mandatory=$true)][string]$Target)\n"
+        "$ErrorActionPreference='Stop'\n"
+        "Set-StrictMode -Version Latest\n"
+        "Import-Module Microsoft.PowerShell.Security -ErrorAction Stop\n"
         "$s=Get-AuthenticodeSignature -LiteralPath $Target; "
         "$timestamp=$null -ne $s.TimeStamperCertificate; "
         "[pscustomobject]@{status=[string]$s.Status;subject=if($s.SignerCertificate){[string]$s.SignerCertificate.Subject}else{''};"
@@ -81,7 +84,7 @@ def signature(path: Path) -> dict[str, str | bool]:
     with tempfile.TemporaryDirectory(prefix="desktop-signature-") as temporary:
         script_path = Path(temporary) / "inspect-signature.ps1"
         script_path.write_text(script, encoding="utf-8")
-        parsed = json.loads(run(["powershell", "-NoProfile", "-NonInteractive", "-File", str(script_path), str(path)]))
+        parsed = json.loads(run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script_path), str(path)]))
     return {key: (bool(parsed[key]) if key == "has_rfc3161_timestamp" else str(parsed[key])) for key in parsed}
 
 

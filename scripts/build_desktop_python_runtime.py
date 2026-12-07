@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -53,6 +54,31 @@ def managed_prefix(uv: str, version: str) -> Path:
     if not matches:
         raise ValueError(f"uv did not provide a managed Python {version}")
     return sorted(matches, key=lambda item: item[0])[-1][1]
+
+
+def prune_macos_test_data(prefix: Path, *, platform: str | None = None) -> list[str]:
+    """Exclude only joblib's unused legacy archive fixtures from macOS apps."""
+
+    if (platform or sys.platform) != "darwin":
+        return []
+    root = prefix.resolve(strict=True)
+    relative = Path("lib/python3.12/site-packages/joblib/test/data")
+    current = root
+    for component in relative.parts:
+        current = current / component
+        if current.is_symlink():
+            raise RuntimeError(f"refusing symlink in excluded test-data path: {current}")
+    if not current.exists():
+        return []
+    if not current.is_dir():
+        raise RuntimeError(f"excluded test-data path is not a directory: {current}")
+    target = current.resolve(strict=True)
+    try:
+        target.relative_to(root)
+    except ValueError as error:
+        raise RuntimeError("excluded test-data path escapes the private runtime") from error
+    shutil.rmtree(target)
+    return [relative.as_posix()]
 
 
 def main() -> None:
@@ -103,7 +129,10 @@ def main() -> None:
         with tempfile.TemporaryDirectory(prefix="oracle-desktop-import-") as empty:
             check = subprocess.run([str(python), "-c", "import oracle_builder; print(oracle_builder.__file__)"], cwd=empty, env=environment, check=True, text=True, capture_output=True)
         packages = run([str(python), '-I', '-c', "import importlib.metadata,json; print(json.dumps(sorted(f'{d.metadata[\"Name\"]}=={d.version}' for d in importlib.metadata.distributions())))"], capture=True)
+        excluded_test_data = prune_macos_test_data(staging)
         manifest = {"schema": 1, "python": str(python.relative_to(staging)), "python_version": run([str(python), "--version"], capture=True).stdout.strip(), "accelerator": args.accelerator, "lock_sha256": digest(source/'uv.lock'), "installed_packages": json.loads(packages.stdout), "oracle_builder_wheel": {"name": packaged_wheel.name, "sha256": digest(packaged_wheel)}, "import_check": 'oracle_builder from isolated private runtime', "source_checkout_required_at_runtime": False}
+        if excluded_test_data:
+            manifest["excluded_test_data"] = excluded_test_data
         (staging / "runtime-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if destination.exists():
             (destination / ".gitkeep").unlink(missing_ok=True)

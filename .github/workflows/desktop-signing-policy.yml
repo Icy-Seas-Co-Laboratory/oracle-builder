@@ -46,4 +46,4 @@ jobs:
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
         with: { version: '0.13.13' }
       - name: Run locked portable signing-policy tests
-        run: uv run --no-project --python 3.12 --with pytest==9.1.1 pytest --noconftest -q tests/test_macos_signing.py tests/test_windows_signing.py tests/test_linux_attestation.py
+        run: uv run --no-project --python 3.12 --with pytest==9.1.1 pytest --noconftest -q tests/test_macos_signing.py tests/test_windows_signing.py tests/test_linux_attestation.py tests/test_desktop_runtime_builder.py
