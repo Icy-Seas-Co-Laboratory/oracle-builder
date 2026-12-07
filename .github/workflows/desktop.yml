@@ -5,6 +5,10 @@ on:
     paths: ["apps/desktop/**", "webgui/**", "oracle_builder/**", "oracle_data_contracts/**", "pyproject.toml", "uv.lock", "tests/test_desktop_runtime.py", "scripts/*desktop*", ".github/workflows/desktop.yml"]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   package:
     defaults:
@@ -34,6 +38,9 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '24.23.0' }
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
       - name: Linux desktop prerequisites
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libtbb12
@@ -71,6 +78,24 @@ jobs:
         env:
           ORACLE_DESKTOP_NODE: ${{ runner.os == 'Windows' && 'apps/desktop/resources/node.exe' || 'apps/desktop/resources/node' }}
         run: npm ci --prefix apps/desktop && npm run build --prefix apps/desktop
+      - name: Smoke installed Oracle Builder NSIS package
+        if: runner.os == 'Windows'
+        shell: bash
+        run: >
+          python scripts/test_windows_desktop_install.py
+          --installer-directory apps/desktop/src-tauri/target/release/bundle/nsis
+          --app-id org.icyseas.oracle-builder
+          --app-exe oracle-builder-desktop.exe
+          --expected-window-title "Oracle Builder Desktop Settings"
+          --node-relative resources/node.exe
+          --python-relative resources/python-runtime/python.exe
+          --python-import oracle_builder
+          --python-import oracle_builder.orchestration.service
+          --python-import oracle_builder.worker.cache
+          --python-import oracle_builder.training.distribution
+          --python-import oracle_builder.posthoc.shared_cache
+          --python-import oracle_data_contracts
+          --log-directory .desktop-install-smoke/oracle
       - uses: actions/upload-artifact@v4
         with:
           name: oracle-builder-desktop-${{ matrix.node_target }}
@@ -82,4 +107,14 @@ jobs:
             apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm
             apps/desktop/src-tauri/target/release/bundle/msi/*.msi
             apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            .desktop-install-smoke/oracle/**
           if-no-files-found: error
+      - name: Upload failed installed-app diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-builder-${{ matrix.node_target }}-acceptance-diagnostics-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            .desktop-install-smoke/oracle/**
