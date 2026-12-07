@@ -1,0 +1,17 @@
+[Unit]
+Description=Oracle Builder desktop runtime
+After=network.target
+
+[Service]
+Type=simple
+# Replace each placeholder during installation.  Keep this user service scoped
+# to the account that owns the runtime data directory.
+WorkingDirectory=__WORKSPACE_ROOT__
+ExecStart=__PYTHON__ -m oracle_builder.desktop.runtime run --runtime-dir __RUNTIME_DIR__
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

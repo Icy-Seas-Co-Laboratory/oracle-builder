@@ -1,0 +1,6 @@
+body { font: 15px system-ui; margin: 28px; max-width: 620px; color: #17202a; }
+label { display: block; margin-top: 14px; font-weight: 600; }
+input { box-sizing: border-box; width: 100%; padding: 8px; margin-top: 4px; }
+button { margin: 16px 8px 0 0; padding: 8px 12px; }
+#result { white-space: pre-wrap; margin-top: 18px; color: #375a7f; }
+.hint { color: #5c6770; font-size: 13px; }

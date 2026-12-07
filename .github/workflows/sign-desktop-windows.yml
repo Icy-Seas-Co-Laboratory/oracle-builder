@@ -1,0 +1,163 @@
+name: Sign Oracle Builder Windows desktop artifact
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+# GitHub concurrency is repository-scoped. Coordinate manually with Pelagia
+# because both repositories use the same eSigner HSM.
+concurrency:
+  group: windows-esigner-hsm
+  cancel-in-progress: false
+
+jobs:
+  environment-preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      environment-name: ${{ steps.policy.outputs.environment-name }}
+    steps:
+      - name: Verify protected desktop-release environment exists
+        id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          environment_json="$RUNNER_TEMP/desktop-release-environment.json"
+          policies_json="$RUNNER_TEMP/desktop-release-branch-policies.json"
+          gh api -H "X-GitHub-Api-Version: 2026-03-10" "/repos/$GITHUB_REPOSITORY/environments/desktop-release" > "$environment_json"
+          gh api -H "X-GitHub-Api-Version: 2026-03-10" "/repos/$GITHUB_REPOSITORY/environments/desktop-release/deployment-branch-policies?per_page=100" > "$policies_json"
+          python - "$environment_json" "$policies_json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          environment = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          policies = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          default_branch = os.environ["DEFAULT_BRANCH"]
+          if os.environ["CURRENT_REF"] != f"refs/heads/{default_branch}":
+              raise SystemExit("Windows signing must be dispatched from the repository default branch.")
+          if environment.get("name") != "desktop-release":
+              raise SystemExit("The desktop-release environment is missing.")
+          branch_policy = environment.get("deployment_branch_policy")
+          if not isinstance(branch_policy, dict) or branch_policy.get("protected_branches") is not False or branch_policy.get("custom_branch_policies") is not True:
+              raise SystemExit("desktop-release must use a custom default-branch deployment policy.")
+          entries = policies.get("branch_policies")
+          if not isinstance(entries, list) or policies.get("total_count") != 1 or len(entries) != 1:
+              raise SystemExit("desktop-release must have exactly one deployment branch policy.")
+          if entries[0].get("name") != default_branch or entries[0].get("type") not in (None, "branch"):
+              raise SystemExit("desktop-release deployment policy must name only the default branch.")
+          PY
+          echo "environment-name=desktop-release" >> "$GITHUB_OUTPUT"
+
+  signed-windows:
+    needs: environment-preflight
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: windows-2025
+    environment: ${{ needs.environment-preflight.outputs.environment-name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: { python-version: '3.12' }
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with: { version: '0.13.13' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '24.23.0' }
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with: { toolchain: '1.100.1' }
+      - name: Stage web, Node, and private Python release resources
+        run: |
+          npm ci --prefix webgui
+          npm run build --prefix webgui
+          python scripts/prepare_desktop_node.py --target win-x64 --destination apps/desktop/resources
+          python scripts/build_desktop_python_runtime.py --destination apps/desktop/resources/python-runtime --accelerator cpu
+      - name: Build and check unsigned application without bundling
+        env: { ORACLE_DESKTOP_NODE: apps/desktop/resources/node.exe }
+        run: npm ci --prefix apps/desktop && npm run build --prefix apps/desktop -- --no-bundle
+      - name: Configure SSL.com eSigner CKA and certificate store
+        shell: pwsh
+        env:
+          ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME }}
+          ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD }}
+          ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
+          ESIGNER_MODE: ${{ vars.ESIGNER_MODE }}
+          ESIGNER_CKA_ZIP_SHA256: ${{ vars.ESIGNER_CKA_ZIP_SHA256 }}
+          WINDOWS_SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($name in "ESIGNER_USERNAME", "ESIGNER_PASSWORD", "ESIGNER_TOTP_SECRET", "ESIGNER_CKA_ZIP_SHA256", "WINDOWS_SIGNING_PUBLISHER") { if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "$name is required." } }
+          if ($env:ESIGNER_MODE -cne "PROD") { throw "Only eSigner PROD is allowed for signed distributions." }
+          if ($env:WINDOWS_SIGNING_PUBLISHER -match "[\r\n]") { throw "WINDOWS_SIGNING_PUBLISHER must not contain CR/LF." }
+          if ($env:ESIGNER_CKA_ZIP_SHA256 -notmatch "^[A-Fa-f0-9]{64}$") { throw "ESIGNER_CKA_ZIP_SHA256 must be SHA-256." }
+          $work = Join-Path $env:RUNNER_TEMP "oracle-builder-esigner"; $install = Join-Path $work "cka"; $zip = Join-Path $work "eSignerCKA.zip"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/SSLcom/eSignerCKA/releases/download/v1.0.6/SSL.COM-eSigner-CKA_1.0.6.zip" -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ine $env:ESIGNER_CKA_ZIP_SHA256) { throw "eSigner CKA archive digest mismatch." }
+          Expand-Archive -LiteralPath $zip -DestinationPath $work -Force
+          $installer = @(Get-ChildItem -Path $work -Filter "*.exe" -File -Recurse); if ($installer.Count -ne 1) { throw "Expected exactly one eSigner CKA installer; found $($installer.Count)." }
+          $process = Start-Process -FilePath $installer[0].FullName -ArgumentList @("/CURRENTUSER", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DIR=$install") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "eSigner CKA installation failed with exit code $($process.ExitCode)." }
+          $tool = Join-Path $install "eSignerCKATool.exe"; if (!(Test-Path -LiteralPath $tool)) { throw "eSigner CKA tool is missing." }
+          "ESIGNER_CKA_TOOL=$tool" >> $env:GITHUB_ENV; "ESIGNER_CKA_WORK=$work" >> $env:GITHUB_ENV
+          $key = Join-Path $install "master.key"
+          & $tool config -mode product -user $env:ESIGNER_USERNAME -pass $env:ESIGNER_PASSWORD -totp $env:ESIGNER_TOTP_SECRET -key $key -r; if ($LASTEXITCODE -ne 0) { throw "eSigner config failed." }
+          & $tool unload; if ($LASTEXITCODE -ne 0) { throw "eSigner initial unload failed." }
+          & $tool load; if ($LASTEXITCODE -ne 0) { throw "eSigner load failed." }
+          $certificates = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert); if ($certificates.Count -ne 1) { throw "Expected exactly one eSigner code-signing certificate; found $($certificates.Count)." }
+          "WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT=$($certificates[0].Thumbprint)" >> $env:GITHUB_ENV
+          "WINDOWS_SIGNING_PUBLISHER=$env:WINDOWS_SIGNING_PUBLISHER" >> $env:GITHUB_ENV
+          "ESIGNER_MODE_EFFECTIVE=PROD" >> $env:GITHUB_ENV
+      - name: Pre-sign unsigned bundled payload executables
+        run: python scripts/sign_windows_desktop.py --mode presign-payload --payload-root apps/desktop/resources --certificate-thumbprint "$WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" --expected-publisher "$WINDOWS_SIGNING_PUBLISHER" --proof desktop-signing-evidence/oracle-payload.json
+      - name: Configure Tauri signing for main executable and embedded uninstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"; $path = "apps/desktop/src-tauri/tauri.conf.json"; $config = Get-Content -Raw $path | ConvertFrom-Json -AsHashtable
+          if ($null -eq $config.bundle.windows) { $config.bundle.windows = @{} }
+          $config.bundle.windows.certificateThumbprint = $env:WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT; $config.bundle.windows.digestAlgorithm = "sha256"; $config.bundle.windows.timestampUrl = "http://ts.ssl.com"; $config.bundle.windows.tsp = $true
+          $config | ConvertTo-Json -Depth 100 | Set-Content -NoNewline $path
+      - name: Bundle signed NSIS installer from validated binary
+        env: { ORACLE_DESKTOP_NODE: apps/desktop/resources/node.exe }
+        run: node scripts/desktop_tauri_build.mjs apps/desktop bundle --bundles nsis
+      - name: Verify signed staged executable inventory
+        run: python scripts/sign_windows_desktop.py --mode verify-release --presign-proof desktop-signing-evidence/oracle-payload.json --payload-root apps/desktop/resources --main-exe apps/desktop/src-tauri/target/release/oracle-builder-desktop.exe --installer-directory apps/desktop/src-tauri/target/release/bundle/nsis --certificate-thumbprint "$WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" --expected-publisher "$WINDOWS_SIGNING_PUBLISHER" --proof desktop-signing-evidence/oracle-release.json
+      - name: Unload eSigner and remove signing session before candidate execution
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:ESIGNER_CKA_TOOL) { & $env:ESIGNER_CKA_TOOL unload; if ($LASTEXITCODE -ne 0) { throw "eSigner unload failed." } }
+          if ($env:ESIGNER_CKA_WORK) { Remove-Item -LiteralPath $env:ESIGNER_CKA_WORK -Recurse -Force -ErrorAction SilentlyContinue }
+          Remove-Item Env:ESIGNER_USERNAME,Env:ESIGNER_PASSWORD,Env:ESIGNER_TOTP_SECRET -ErrorAction SilentlyContinue
+      - name: Verify installed signed executable inventory before launch
+        run: python scripts/sign_windows_desktop.py --mode verify-installed --release-proof desktop-signing-evidence/oracle-release.json --installer-directory apps/desktop/src-tauri/target/release/bundle/nsis --install-root "$RUNNER_TEMP/oracle-signed-$GITHUB_RUN_ID" --app-exe oracle-builder-desktop.exe --certificate-thumbprint "$WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" --expected-publisher "$WINDOWS_SIGNING_PUBLISHER" --proof desktop-signing-evidence/oracle-installed.json
+      - name: Smoke signed installed NSIS package
+        run: python scripts/test_windows_desktop_install.py --installer-directory apps/desktop/src-tauri/target/release/bundle/nsis --app-id org.icyseas.oracle-builder --app-exe oracle-builder-desktop.exe --expected-window-title "Oracle Builder Desktop Settings" --node-relative resources/node.exe --python-relative resources/python-runtime/python.exe --python-import oracle_builder --python-import oracle_builder.orchestration.service --python-import oracle_builder.worker.cache --python-import oracle_builder.training.distribution --python-import oracle_builder.posthoc.shared_cache --python-import oracle_data_contracts --log-directory desktop-install-smoke-evidence/oracle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oracle-builder-signed-windows-${{ github.sha }}
+          retention-days: 14
+          path: |
+            apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop-signing-evidence/*.json
+            desktop-install-smoke-evidence/oracle/**
+          if-no-files-found: error
+      - name: Upload signing failure diagnostics without candidate installers
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oracle-builder-signing-failure-windows-${{ github.sha }}
+          retention-days: 14
+          path: |
+            desktop-signing-evidence/*.json
+            desktop-install-smoke-evidence/oracle/**
+          if-no-files-found: warn

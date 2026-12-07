@@ -268,6 +268,16 @@ CREATE TABLE IF NOT EXISTS worker_pools (
   registration_token_sha256 TEXT NOT NULL, max_workers INTEGER,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+-- Runtime lifecycle fencing is global because stopping the core affects every
+-- pool. It is independent of user-managed pool pause state and persists across
+-- a supervisor crash until an explicit runtime start reopens it.
+CREATE TABLE IF NOT EXISTS runtime_admission_gate (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  open INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO runtime_admission_gate(singleton,open,updated_at)
+VALUES(1,1,CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS registered_workers (
   worker_id TEXT PRIMARY KEY, pool_id TEXT NOT NULL REFERENCES worker_pools(pool_id) ON DELETE CASCADE,
   name TEXT NOT NULL, endpoint TEXT, capabilities_json TEXT NOT NULL,

@@ -24,6 +24,7 @@ dependencies = [
   "PyYAML",
   "fastapi>=0.141.1",
   "rich>=13",
+  "psutil>=7,<8",
 ]
 
 [project.scripts]
@@ -32,6 +33,7 @@ oracle-orchestrator = "oracle_builder.orchestration.cli:main"
 oracle-inference-runtime = "oracle_builder.inference.server_v2:main"
 oracle = "oracle_builder.orchestration.client_cli:main"
 oracle-mcp = "oracle_builder.mcp.server:main"
+oracle-desktop-runtime = "oracle_builder.desktop.runtime:main"
 
 [tool.setuptools]
 py-modules = [
@@ -43,6 +45,9 @@ py-modules = [
 
 [tool.setuptools.packages.find]
 include = ["oracle_builder*", "oracle_data_contracts*", "oracle_tools*"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["__pycache__/*", "**/__pycache__/*", "*.pyc", "**/*.pyc", "*.pyo", "**/*.pyo"]
 
 [project.optional-dependencies]
 mcp = [

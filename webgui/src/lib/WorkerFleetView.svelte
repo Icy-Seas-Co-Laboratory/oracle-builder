@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
 	import { api, type RecordValue } from '$lib/api';
+	import { confirmAction } from '$lib/confirm';
 	import QueueActionIcon from '$lib/QueueActionIcon.svelte';
 
 	export let onchanged: (message: string) => void = () => {};
@@ -84,7 +85,7 @@
 	}
 	async function controlRun(run: RecordValue, action: 'pause' | 'resume' | 'stop_now') {
 		if (queueAction || !run.latest_job_id) return;
-		if (action === 'stop_now' && !window.confirm(['publishing', 'publication_pending', 'publication_paused'].includes(String(run.latest_job_status))
+		if (action === 'stop_now' && !await confirmAction(['publishing', 'publication_pending', 'publication_paused'].includes(String(run.latest_job_status))
 			? `Stop ${text(run.name)}? The retained output archive will be discarded.` : run.status === 'verifying'
 			? `Stop verification for ${text(run.name)}?`
 			: `Stop ${text(run.name)}? Training progress in the current work unit may be lost.`)) return;
@@ -103,7 +104,7 @@
 	async function restartFailedRun(run: RecordValue) {
 		if (queueAction || !run.can_restart || !run.latest_job_id) return;
 		const finalization = run.restart_phase === 'finalize';
-		if (!window.confirm(finalization
+		if (!await confirmAction(finalization
 			? `Retry finalization for ${text(run.name)} from the committed training checkpoint? Training epochs will not run again.`
 			: `Restart ${text(run.name)} from committed epoch ${text(run.restart_epoch, '0')}? The failed unit will run again.`)) return;
 		queueAction = true; queueActionMessage = '';
@@ -118,7 +119,7 @@
 	}
 	async function restartPublication(run: RecordValue) {
 		if (queueAction || !canRestartPublication(run)) return;
-		if (!window.confirm(`Restart ${text(run.name)}? The retained output archive will be discarded and this unit will run again from its committed checkpoint.`)) return;
+		if (!await confirmAction(`Restart ${text(run.name)}? The retained output archive will be discarded and this unit will run again from its committed checkpoint.`)) return;
 		queueAction = true; queueActionMessage = '';
 		try {
 			await api.issueJobCommand(String(run.latest_job_id), { action: 'restart', reason: 'Requested from Queue after publication failure', command_id: crypto.randomUUID() });
@@ -128,7 +129,7 @@
 		finally { queueAction = false; await load(); }
 	}
 	async function removeRun(run: RecordValue) {
-		if (queueAction || !canRemoveRun(run) || !window.confirm(`Remove ${text(run.name)} from the queue? Its execution history will be retained.`)) return;
+		if (queueAction || !canRemoveRun(run) || !await confirmAction(`Remove ${text(run.name)} from the queue? Its execution history will be retained.`)) return;
 		queueAction = true; queueActionMessage = '';
 		try {
 			const id = String(run.queued_run_id);

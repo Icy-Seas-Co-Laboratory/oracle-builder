@@ -10,6 +10,8 @@
 	import WorkerFleetView from '$lib/WorkerFleetView.svelte';
 	import LiveDashboardView from '$lib/LiveDashboardView.svelte';
 	import OperationsView from '$lib/OperationsView.svelte';
+	import DesktopDownloadShelf from '$lib/DesktopDownloadShelf.svelte';
+	import { installDesktopDownloadInterception } from '$lib/desktop-download';
 
 	type Page = 'models' | 'comparison' | 'datasets' | 'construction' | 'queue' | 'workers' | 'dashboard' | 'operations';
 	let datasets: RecordValue[] = [];
@@ -21,7 +23,7 @@
 	let comparisonIds: string[] = [];
 	let queuedDefinition: { id: string; revision: number } | null = null;
 	let queuedDatasetId = '';
-	let constructionView: { confirmLeave: () => boolean } | undefined;
+	let constructionView: { confirmLeave: () => Promise<boolean> } | undefined;
 	let loading = true;
 	let notice = '';
 	let failure = '';
@@ -85,18 +87,18 @@
 		}
 		finally { if (!silent) loading = false; }
 	}
-	function syncPageFromLocation() {
+	async function syncPageFromLocation() {
 		if (typeof window === 'undefined') return;
 		const page = window.location.hash.slice(1) as Page;
 		if (!pageMeta.some((item) => item.id === page)) return;
-		if (page !== activePage && activePage === 'construction' && !constructionView?.confirmLeave()) {
+		if (page !== activePage && activePage === 'construction' && !(await constructionView?.confirmLeave())) {
 			window.history.replaceState(null, '', '#construction');
 			return;
 		}
 		activePage = page;
 	}
-	function navigate(page: Page) {
-		if (page !== activePage && activePage === 'construction' && !constructionView?.confirmLeave()) return;
+	async function navigate(page: Page) {
+		if (page !== activePage && activePage === 'construction' && !(await constructionView?.confirmLeave())) return;
 		activePage = page;
 		if (typeof window !== 'undefined') window.history.replaceState(null, '', `#${page}`);
 	}
@@ -120,6 +122,7 @@
 	function openServerLogs() { serverLogsOpen = true; void loadServerLogs(); }
 
 	onMount(() => {
+		const removeDesktopDownloadInterception = installDesktopDownloadInterception();
 		syncPageFromLocation();
 		coordinator = new OperationalRefreshCoordinator(
 			(signal, reason) => refresh(!(reason === 'initial' || reason === 'manual'), signal, reason),
@@ -129,6 +132,7 @@
 		window.addEventListener('hashchange', syncPageFromLocation);
 		window.addEventListener('popstate', syncPageFromLocation);
 		return () => {
+			removeDesktopDownloadInterception();
 			coordinator?.stop(); coordinator = undefined;
 			window.removeEventListener('hashchange', syncPageFromLocation);
 			window.removeEventListener('popstate', syncPageFromLocation);
@@ -162,5 +166,7 @@
 		</main>
 	</div>
 </div>
+
+<DesktopDownloadShelf />
 
 {#if serverLogsOpen}<div class="server-logs-backdrop" role="presentation" on:click={(event) => event.target === event.currentTarget && (serverLogsOpen = false)}><div class="server-logs-modal" role="dialog" aria-modal="true" aria-labelledby="server-logs-title" tabindex="-1"><header><div><p class="eyebrow">CONTROL PLANE HEALTH</p><h2 id="server-logs-title">Oracle Builder service logs</h2><p>Bounded operational logs from the Orchestrator and Web GUI.</p></div><div><button class="secondary small" disabled={serverLogsLoading} on:click={loadServerLogs}>{serverLogsLoading ? 'Refreshing…' : 'Refresh'}</button><button class="icon-button" aria-label="Close server logs" on:click={() => serverLogsOpen = false}>×</button></div></header>{#if serverLogsLoading && !serverLogs.length}<p class="empty">Loading service logs…</p>{:else if serverLogsError}<p class="server-logs-error">{serverLogsError}</p>{:else}<div class="server-log-grid">{#each serverLogs as log}<article><header><div><h3>{String(log.name ?? log.service ?? 'Service')}</h3><small>{log.available ? `${String(log.line_count ?? 0)} recent lines · ${String(log.updated_at ?? 'timestamp unavailable')}` : 'Unavailable'}</small></div><span class:available={Boolean(log.available)}>{log.available ? 'Available' : 'Unavailable'}</span></header>{#if log.available}<pre>{String(log.text ?? '') || 'No log output yet.'}</pre>{:else}<p>{String(log.message ?? 'No log file was found for this service.')}</p>{/if}</article>{/each}</div>{/if}</div></div>{/if}

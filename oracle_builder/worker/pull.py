@@ -44,6 +44,7 @@ def _run_batch_calibrator(command: list[str], *, timeout: float) -> subprocess.C
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, start_new_session=not supervised,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
         output, _ = process.communicate(timeout=timeout)

@@ -1,0 +1,12 @@
+{
+  "name": "oracle-builder-desktop",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "node ../../scripts/desktop_tauri_build.mjs apps/desktop build",
+    "check": "cargo check --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": { "@tauri-apps/cli": "2.13.0" }
+}

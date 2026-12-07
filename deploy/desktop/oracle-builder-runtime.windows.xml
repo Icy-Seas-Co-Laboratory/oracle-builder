@@ -1,0 +1,8 @@
+<!-- Import only after replacing placeholders. Windows local GPU training remains WSL2-only. -->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>\\OracleBuilderRuntime</URI></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings>
+  <Actions Context="Author"><Exec><Command>__PYTHON__</Command><Arguments>-m oracle_builder.desktop.runtime run --runtime-dir __RUNTIME_DIR__</Arguments><WorkingDirectory>__WORKSPACE_ROOT__</WorkingDirectory></Exec></Actions>
+</Task>

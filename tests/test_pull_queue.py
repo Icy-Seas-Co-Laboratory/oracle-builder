@@ -458,6 +458,44 @@ def test_verification_success_is_retained_if_pool_disabled_before_autostart(queu
     assert len(orch.jobs()) == 1
 
 
+def test_runtime_admission_close_prevents_a_new_worker_claim_without_pausing_pool(queue_setup):
+    orch, pool, worker, _queue = queue_setup
+
+    closed = orch.set_runtime_admission(open=False)
+
+    assert not closed["open"]
+    assert orch.worker_pool(pool["pool_id"])["enabled"]
+    assert orch.authenticate_worker(
+        worker_id=worker["worker_id"],
+        worker_token=worker["worker_token"],
+    )["worker_id"] == worker["worker_id"]
+    with pytest.raises(ValueError, match="Runtime admission is closed"):
+        orch.acquire_next_worker_lease(
+            worker_id=worker["worker_id"],
+            worker_token=worker["worker_token"],
+        )
+
+    other_pool = orch.create_worker_pool(name="created-after-fence", allowed_actions=["train"])
+    other_worker = orch.register_worker(
+        pool_id=other_pool["pool_id"],
+        name="other-worker",
+        registration_token=other_pool["registration_token"],
+        capabilities={"actions": ["train"]},
+    )
+    with pytest.raises(ValueError, match="Runtime admission is closed"):
+        orch.acquire_next_worker_lease(
+            worker_id=other_worker["worker_id"],
+            worker_token=other_worker["worker_token"],
+        )
+
+    reopened = orch.set_runtime_admission(open=True)
+    assert reopened["open"]
+    assert orch.acquire_next_worker_lease(
+        worker_id=worker["worker_id"],
+        worker_token=worker["worker_token"],
+    ) is None
+
+
 @pytest.mark.parametrize('start', [False, True])
 def test_worker_environment_change_invalidates_verified_batch(queue_setup, start):
     orch, pool, worker, queue = queue_setup

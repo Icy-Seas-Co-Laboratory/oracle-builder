@@ -28,6 +28,23 @@ def test_hashed_role_tokens_gate_mutations_but_not_anonymous_reads(tmp_path):
     assert created.status_code == 201
 
 
+def test_runtime_admission_mutation_requires_operator_token(tmp_path):
+    token = "operator-secret"
+    orchestrator = _orchestrator(tmp_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(create_app(
+        orchestrator,
+        role_tokens={"operator": sha256(token.encode()).hexdigest()},
+    )) as client:
+        path = "/v1/runtime-admission"
+        assert client.post(path, json={"open": False}).status_code == 401
+        response = client.post(path, headers=headers, json={"open": False})
+
+    assert response.status_code == 200
+    assert response.json()["open"] is False
+    assert orchestrator.runtime_admission()["open"] is False
+
+
 def test_analyst_is_allowed_only_for_analytical_post_requests(tmp_path):
     analyst = "analyst-secret"
     digest = sha256(analyst.encode()).hexdigest()

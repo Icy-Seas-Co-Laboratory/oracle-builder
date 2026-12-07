@@ -56,3 +56,22 @@ def test_inference_request_seals_path_free_work_and_lifecycle_api(tmp_path):
         assert started.json()["inference_run"]["status"] == "queued"
         # Action routes are registered before the bare id route.
         assert client.get(f"/v1/inference-runs/{run['inference_run_id']}:download").status_code == 422
+
+
+def test_closed_runtime_admission_prevents_new_inference_start(tmp_path):
+    orch, model_id, pool_id = _ready_orchestrator(tmp_path)
+    with TestClient(create_app(orch)) as client:
+        created = client.post("/v1/inference-runs", json={
+            "name": "fenced inference",
+            "model_artifact_id": model_id,
+            "dataset_id": "dataset-1",
+            "worker_pool_id": pool_id,
+        })
+        run = created.json()["inference_run"]
+        orch.set_runtime_admission(open=False)
+
+        started = client.post(f"/v1/inference-runs/{run['inference_run_id']}:start")
+
+    assert started.status_code == 422
+    assert "Runtime admission is closed" in started.text
+    assert orch.inference_run(run["inference_run_id"])["status"] == "ready"

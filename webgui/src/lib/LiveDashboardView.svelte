@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { api, type RecordValue } from '$lib/api';
+	import { confirmAction } from '$lib/confirm';
 	import { formatNumber } from '$lib/number-format';
 	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
 	import PairedMetricPlot from '$lib/PairedMetricPlot.svelte';
@@ -269,7 +270,7 @@
 	async function restartFailed(job: RecordValue) {
 		if (commandAction || !canRestartFailed(job)) return;
 		const finalization = restartPhase(job) === 'finalize';
-		if (!window.confirm(finalization
+		if (!await confirmAction(finalization
 			? `Retry finalization for ${jobName(job)} from the committed training checkpoint? Training epochs will not run again.`
 			: `Restart ${jobName(job)} from committed epoch ${text(focusedExecutionRun.completed_epoch, '0')}?`)) return;
 		commandAction = 'manual_restart'; commandMessage = '';
@@ -284,7 +285,7 @@
 	}
 	async function issueCommand(action: 'pause' | 'yield' | 'stop_now' | 'restart' | 'resume') {
 		if (!focusedJob || commandAction) return;
-		if (['stop_now', 'restart'].includes(action) && !window.confirm(
+		if (['stop_now', 'restart'].includes(action) && !await confirmAction(
 			['publishing', 'publication_pending', 'publication_paused'].includes(String(focusedJob.status))
 				? `${action === 'restart' ? 'Restart' : 'Stop'} ${jobName(focusedJob)}? The retained output archive will be discarded. Restart runs this unit again from its committed checkpoint.`
 				: `${action === 'restart' ? 'Restart' : 'Stop'} ${jobName(focusedJob)}? Progress in the current unit may be lost.`

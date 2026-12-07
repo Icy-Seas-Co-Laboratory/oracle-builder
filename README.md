@@ -95,6 +95,12 @@ The SvelteKit orchestration interface lives in [`webgui/`](webgui/). It talks
 to the `oracle-orchestrator` service through a same-origin proxy; see its
 [setup guide](webgui/README.md) and the [Orchestrator API](docs/orchestrator-api.md).
 
+The [Oracle Builder desktop beta operator guide](docs/desktop-operator-guide.md)
+covers the implemented Tauri shell, remote connections, secure local background
+runtime, worker controls, and current qualification limits. The accompanying
+[implementation plan](docs/desktop-application-plan.md) records the remaining
+platform and release acceptance work.
+
 Start the local orchestration and web GUI stack together with:
 
 ```bash

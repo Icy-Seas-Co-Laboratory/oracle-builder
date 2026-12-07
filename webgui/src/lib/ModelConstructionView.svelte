@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api, type RecordValue } from '$lib/api';
+	import { confirmAction } from '$lib/confirm';
 	import ConfigField from '$lib/config/ConfigField.svelte';
 	import StageAdvancedOptions from '$lib/StageAdvancedOptions.svelte';
 	import TrainingControls from '$lib/TrainingControls.svelte';
@@ -132,10 +133,10 @@
 			if (!selected && !Object.keys(config).length) config = copy(schemaDefaults);
 		} catch { schemaFields = []; }
 	}
-	function confirmDiscard() { return !isDirty || window.confirm('Discard unsaved definition changes? Save this revision before continuing to keep them.'); }
-	export function confirmLeave() { return confirmDiscard(); }
-	function startNew() { if (!confirmDiscard()) return; selected = null; creating = true; name = `Untitled ${optionLabel(taskChoice || 'classification')} definition`; appliedTemplateId = ''; config = copy(record(templates.find((item) => String(item.template_id) === templateId)?.config)); report = null; persistedFingerprint = ''; }
-	async function open(id: string) { if (String(selected?.definition_id ?? '') !== id && !confirmDiscard()) return; try { selected = record(await api.modelDefinition(id)); creating = false; name = String(selected.name ?? 'Untitled V2 definition'); config = copy(record(selected.config)); report = null; markPersisted(); } catch (error) { onfailure(error instanceof Error ? error.message : 'Could not open model definition.'); } }
+	async function confirmDiscard() { return !isDirty || await confirmAction('Discard unsaved definition changes? Save this revision before continuing to keep them.'); }
+	export async function confirmLeave() { return confirmDiscard(); }
+	async function startNew() { if (!await confirmDiscard()) return; selected = null; creating = true; name = `Untitled ${optionLabel(taskChoice || 'classification')} definition`; appliedTemplateId = ''; config = copy(record(templates.find((item) => String(item.template_id) === templateId)?.config)); report = null; persistedFingerprint = ''; }
+	async function open(id: string) { if (String(selected?.definition_id ?? '') !== id && !await confirmDiscard()) return; try { selected = record(await api.modelDefinition(id)); creating = false; name = String(selected.name ?? 'Untitled V2 definition'); config = copy(record(selected.config)); report = null; markPersisted(); } catch (error) { onfailure(error instanceof Error ? error.message : 'Could not open model definition.'); } }
 	async function create(): Promise<boolean> { if (!templateId) { onfailure('Choose a maintained V2 template first.'); return false; } saving = true; try { selected = record(await api.createModelDefinition({ name, template_id: templateId, config })); await load(); if (selected.definition_id) await open(String(selected.definition_id)); onnotice('Created a versioned V2 model definition from the maintained template.'); return true; } catch (error) { onfailure(error instanceof Error ? error.message : 'Could not create model definition.'); return false; } finally { saving = false; } }
 	async function save(): Promise<boolean> { if (!selected?.definition_id) return create(); saving = true; try { selected = record(await api.updateModelDefinition(String(selected.definition_id), { name, config, expected_revision: Number(selected.revision) })); await load(); if (selected.definition_id) await open(String(selected.definition_id)); onnotice('Saved a new immutable definition revision.'); return true; } catch (error) { onfailure(error instanceof Error ? error.message : 'Could not save model definition.'); return false; } finally { saving = false; } }
 	async function openQueueWorkflow() {
@@ -146,7 +147,7 @@
 	async function duplicate(definition: RecordValue) { if (!definition.definition_id) return; saving = true; try { const result = await api.duplicateModelDefinition(String(definition.definition_id), { revision: Number(definition.revision), lineage_kind: 'sensitivity' }); selected = record(result); creating = false; await load(); if (selected.definition_id) await open(String(selected.definition_id)); onnotice('Created the next version from the pinned definition revision.'); } catch (error) { onfailure(error instanceof Error ? error.message : 'Could not duplicate model definition.'); } finally { saving = false; } }
 	async function remove(definition: RecordValue) {
 		const id = String(definition.definition_id ?? ''); if (!id || saving) return;
-		if (!window.confirm(`Delete “${text(definition.name)}”? Definitions that are pinned by a queued or historical run are protected.`)) return;
+		if (!await confirmAction(`Delete “${text(definition.name)}”? Definitions that are pinned by a queued or historical run are protected.`)) return;
 		saving = true;
 		try { await api.deleteModelDefinition(id); if (selected?.definition_id === id) { selected = null; creating = false; config = {}; } await load(); onnotice('Unused model definition deleted.'); }
 		catch (error) { onfailure(error instanceof Error ? error.message : 'Could not delete model definition.'); }
