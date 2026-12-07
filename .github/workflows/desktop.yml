@@ -1,16 +1,57 @@
-name: Oracle Builder desktop
+name: Oracle Builder desktop builds and releases
 
 on:
+  release:
+    types: [published]
   pull_request:
     paths: ["apps/desktop/**", "webgui/**", "oracle_builder/**", "oracle_data_contracts/**", "pyproject.toml", "uv.lock", "tests/test_desktop_runtime.py", "scripts/*desktop*", ".github/workflows/desktop.yml"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing published release to backfill (blank builds CI artifacts only)
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ inputs.release_tag || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      source_sha: ${{ steps.context.outputs.source_sha }}
+      release_tag: ${{ steps.context.outputs.release_tag }}
+      release_id: ${{ steps.context.outputs.release_id }}
+      version: ${{ steps.context.outputs.version }}
+      publish: ${{ steps.context.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/desktop_release_context.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: { python-version: '3.12' }
+      - name: Resolve immutable release source and publication eligibility
+        id: context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: >
+          python scripts/desktop_release_context.py prepare
+          --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+          --branch "$DEFAULT_BRANCH" --source-sha "$GITHUB_SHA"
+          --event "$GITHUB_EVENT_NAME" --workflow-ref "$GITHUB_REF"
+          --output "$GITHUB_OUTPUT"
+
   package:
+    needs: prepare
     defaults:
       run:
         shell: bash
@@ -28,17 +69,31 @@ jobs:
             node_target: win-x64
             accelerator: cpu
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+      - name: Check out release tooling from the workflow commit
+        if: needs.prepare.outputs.publish == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          persist-credentials: false
+          sparse-checkout: scripts/desktop_release_assets.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with: { python-version: '3.12' }
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
         with:
           version: '0.13.13'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '24.23.0' }
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with: { toolchain: '1.100.1' }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: apps/desktop/src-tauri -> target
       - name: Linux desktop prerequisites
@@ -73,11 +128,30 @@ jobs:
           PYTHON=apps/desktop/resources/python-runtime/bin/python
           if [ "$RUNNER_OS" = "Windows" ]; then PYTHON=apps/desktop/resources/python-runtime/python.exe; fi
           python scripts/test_packaged_desktop_runtime.py --python "$PYTHON"
+      - name: Set installer version from the release tag
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          config = Path(os.environ['RUNNER_TEMP']) / 'oracle-release-config.json'
+          config.write_text(json.dumps({'version': os.environ['RELEASE_VERSION']}))
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'TAURI_RELEASE_CONFIG={config}\n')
+          PYTHON
       - name: Build desktop application
         shell: bash
         env:
           ORACLE_DESKTOP_NODE: ${{ runner.os == 'Windows' && 'apps/desktop/resources/node.exe' || 'apps/desktop/resources/node' }}
-        run: npm ci --prefix apps/desktop && npm run build --prefix apps/desktop
+        run: |
+          npm ci --prefix apps/desktop
+          if [[ -n "${TAURI_RELEASE_CONFIG:-}" ]]; then
+            npm run build --prefix apps/desktop -- --config "$TAURI_RELEASE_CONFIG"
+          else
+            npm run build --prefix apps/desktop
+          fi
       - name: Smoke installed Oracle Builder NSIS package
         if: runner.os == 'Windows'
         shell: bash
@@ -96,7 +170,30 @@ jobs:
           --python-import oracle_builder.posthoc.shared_cache
           --python-import oracle_data_contracts
           --log-directory .desktop-install-smoke/oracle
-      - uses: actions/upload-artifact@v4
+      - name: Stage unsigned release bundles and provenance
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          PLATFORM: ${{ runner.os == 'Windows' && 'windows' || runner.os == 'macOS' && 'macos' || 'linux' }}
+        run: >
+          python .release-tools/scripts/desktop_release_assets.py stage
+          --bundle-root apps/desktop/src-tauri/target/release/bundle
+          --output .desktop-release --application oracle-builder
+          --platform "$PLATFORM" --architecture "$RUNNER_ARCH"
+          --accelerator ${{ matrix.accelerator }}
+          --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID"
+      - name: Upload release candidates
+        if: needs.prepare.outputs.publish == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oracle-builder-release-${{ matrix.node_target }}
+          path: .desktop-release/*
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: needs.prepare.outputs.publish != 'true'
         with:
           name: oracle-builder-desktop-${{ matrix.node_target }}
           retention-days: 14
@@ -112,7 +209,7 @@ jobs:
           if-no-files-found: error
       - name: Upload failed installed-app diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: oracle-builder-${{ matrix.node_target }}-acceptance-diagnostics-${{ github.sha }}
           retention-days: 14
@@ -120,3 +217,53 @@ jobs:
           include-hidden-files: true
           path: |
             .desktop-install-smoke/oracle/**
+
+  publish:
+    needs: [prepare, package]
+    if: >-
+      needs.prepare.outputs.publish == 'true' &&
+      (github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: oracle-desktop-release-upload-${{ needs.prepare.outputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/desktop_release_context.py
+            scripts/desktop_release_assets.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: { python-version: '3.12' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: oracle-builder-release-*
+          merge-multiple: true
+          path: distribution
+      - name: Verify every platform, artifact hash and source identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          python scripts/desktop_release_context.py verify \
+            --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
+            --branch "$DEFAULT_BRANCH" --source-sha "$SOURCE_SHA" --release-id "$RELEASE_ID"
+          python scripts/desktop_release_assets.py verify \
+            --directory distribution --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID"
+      - name: Attach unsigned installers, manifests and checksums to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        # Never overwrite an existing asset or mix unsigned files into signed workflows.
+        run: gh release upload "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY"
