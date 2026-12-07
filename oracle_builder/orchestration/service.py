@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import csv
 import errno
-import fcntl
 import hmac
 import hashlib
 import io
@@ -60,6 +59,7 @@ from oracle_builder.orchestration.lifecycle import (
 from oracle_builder.orchestration.storage import ArtifactStore, LocalArtifactStore
 from oracle_builder.orchestration.work_units import LocalPathWorkUnitAdapter, build_work_unit
 from oracle_data_contracts.artifacts import ArtifactRef
+from oracle_builder._file_lock import acquire_exclusive_file_lock, release_file_lock
 
 
 def _maintained_config_root() -> Path:
@@ -3256,11 +3256,11 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
     def _worker_output_file_lock(path: Path):
         descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         with os.fdopen(descriptor, "rb+") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            acquire_exclusive_file_lock(handle)
             try:
                 yield
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                release_file_lock(handle)
 
     # Resumable worker-output publication --------------------------------
     # Do not share the browser upload-session tables here.  The worker

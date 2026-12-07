@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
-const source = new URL('../src/lib/desktop-download.ts', import.meta.url).pathname;
+const source = fileURLToPath(new URL('../src/lib/desktop-download.ts', import.meta.url));
 const compiled = await build({ entryPoints: [source], bundle: true, format: 'esm', platform: 'browser', write: false, target: 'es2022' });
 const download = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
 

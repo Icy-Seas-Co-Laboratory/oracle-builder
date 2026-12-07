@@ -11,6 +11,7 @@ import warnings
 from typing import Any, Iterator, Mapping
 
 from .cache import open_embedding_cache
+from oracle_builder._file_lock import acquire_exclusive_file_lock, release_file_lock
 
 
 SPLITS = ('train', 'validation', 'test')
@@ -46,15 +47,13 @@ def reusable_representation_cache(
     if cache_root is None:
         yield
         return
-    import fcntl
-
     root = Path(cache_root)
     root.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
     cached = root / key
     local = Path(run_dir) / 'intermediates' / 'representations'
     with (root / f'{key}.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        acquire_exclusive_file_lock(lock)
         warm = _complete(cached)
         consumer_path = Path(run_dir) / 'artifact.json'
         consumer = json.loads(consumer_path.read_text()) if consumer_path.is_file() else {}
@@ -76,7 +75,7 @@ def reusable_representation_cache(
             manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
         if warm:
             # Complete immutable caches allow parallel downstream fits.
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            release_file_lock(lock)
             yield
             return
         try:

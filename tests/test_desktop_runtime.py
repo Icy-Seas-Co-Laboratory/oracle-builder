@@ -13,6 +13,18 @@ import pytest
 from oracle_builder.desktop import runtime
 
 
+def test_private_runtime_imports_all_cross_platform_lock_consumers():
+    from oracle_builder.orchestration.service import Orchestrator
+    from oracle_builder.posthoc.shared_cache import reusable_representation_cache
+    from oracle_builder.training.distribution import gpu_lease_scope
+    from oracle_builder.worker.cache import WorkerArtifactCache
+
+    assert callable(Orchestrator._worker_output_file_lock)
+    assert callable(reusable_representation_cache)
+    assert callable(gpu_lease_scope)
+    assert callable(WorkerArtifactCache._lock)
+
+
 def test_configure_persists_private_runtime_configuration(tmp_path, capsys):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -464,6 +476,64 @@ supervisor._release_lock()
     finally:
         first.terminate()
         first.wait(timeout=10)
+
+
+def test_output_publication_lock_excludes_concurrent_processes(tmp_path):
+    """Exercise the installed backend, including the real Windows CRT lock."""
+    lock = tmp_path / "publication.lock"
+    first_attempt = tmp_path / "first-attempt"
+    first_entered = tmp_path / "first-entered"
+    second_attempt = tmp_path / "second-attempt"
+    second_entered = tmp_path / "second-entered"
+    release = tmp_path / "release"
+    script = """
+import sys, time
+from pathlib import Path
+from oracle_builder.orchestration.service import Orchestrator
+lock, attempt, entered, release = map(Path, sys.argv[1:])
+attempt.write_text('attempted', encoding='utf-8')
+with Orchestrator._worker_output_file_lock(lock):
+    entered.write_text('entered', encoding='utf-8')
+    if str(release) != '.':
+        deadline = time.monotonic() + 15
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('publication lock release was not signalled')
+            time.sleep(0.05)
+"""
+    first = subprocess.Popen([
+        sys.executable, "-c", script, str(lock), str(first_attempt),
+        str(first_entered), str(release),
+    ])
+    second = None
+    try:
+        deadline = time.monotonic() + 10
+        while not first_entered.exists():
+            assert first.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        second = subprocess.Popen([
+            sys.executable, "-c", script, str(lock), str(second_attempt),
+            str(second_entered), ".",
+        ])
+        deadline = time.monotonic() + 10
+        while not second_attempt.exists():
+            assert second.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        time.sleep(0.25)
+        assert not second_entered.exists()
+        release.write_text("release", encoding="utf-8")
+        first.wait(timeout=10)
+        second.wait(timeout=10)
+        assert first.returncode == 0
+        assert second.returncode == 0
+        assert second_entered.read_text(encoding="utf-8") == "entered"
+    finally:
+        for process in (second, first):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
 
 
 def test_adopted_process_rechecks_immutable_birth_before_every_action(monkeypatch):

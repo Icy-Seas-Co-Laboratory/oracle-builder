@@ -77,8 +77,11 @@ runtime in remote and local modes. Remote mode leaves those services stopped;
 a smaller remote-only installer remains future work.
 
 Build on each target operating system with its native Rust/Tauri prerequisites,
-Node 24, Python and uv. After `npm ci --prefix webgui` and
-`npm ci --prefix apps/desktop`:
+Node 24, Python and uv 0.13.13 or newer. The private-runtime builder defaults to
+the managed portable CPython 3.12.16 security release; older uv catalogs that do
+not contain this build fail rather than falling back to 3.12.10. Release CI pins
+uv 0.13.13, and the managed runtime does not replace the system Python. After
+`npm ci --prefix webgui` and `npm ci --prefix apps/desktop`:
 
 ```bash
 python scripts/prepare_desktop_node.py --target darwin-arm64 --destination apps/desktop/resources

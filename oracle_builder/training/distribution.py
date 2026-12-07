@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
-import fcntl
 import os
 from subprocess import DEVNULL, run
 from dataclasses import asdict, dataclass
@@ -11,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import tensorflow as tf
+
+from oracle_builder._file_lock import acquire_exclusive_file_lock, release_file_lock
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,7 @@ def gpu_lease_scope():
             handle = _GPU_LEASES.pop(path, None)
             if handle is not None:
                 try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    release_file_lock(handle)
                 finally:
                     handle.close()
 
@@ -97,8 +98,11 @@ def _reserve_gpu(index: int, settings: dict[str, Any]) -> str | None:
     path = directory / f"gpu-{index}.lock"
     handle = path.open("a+")
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        acquired = acquire_exclusive_file_lock(handle, blocking=False)
+    except Exception:
+        handle.close()
+        raise
+    if not acquired:
         handle.close()
         return None
     handle.seek(0)

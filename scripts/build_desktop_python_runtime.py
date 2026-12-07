@@ -59,7 +59,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build a portable Oracle Builder desktop Python runtime.")
     parser.add_argument("--destination", required=True, help="Empty private runtime directory.")
     parser.add_argument("--accelerator", choices=("cpu", "metal", "cuda"), default="cpu")
-    parser.add_argument("--python-version", default="3.12.10")
+    parser.add_argument("--python-version", default="3.12.16")
     parser.add_argument("--uv", default="uv")
     args = parser.parse_args()
     source = Path.cwd().resolve()
