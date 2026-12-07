@@ -43,6 +43,8 @@ Run the same command for the matching `.deb` or `.rpm`. `gh attestation verify`
 uses `--deny-self-hosted-runners`; there is no `--deny-self-hosted` option.
 Do not treat a successful hash check alone as a provenance verification.
 
-For offline bundle retrieval, add `--bundle attestation.json` to the same
-command. Prefer the online form when possible: it also confirms the repository
-currently associated with the requested name.
+To verify using the retained bundle, add `--bundle attestation.json` to the
+same command. Fully offline verification also requires trusted-root material;
+follow [GitHub's offline verification procedure](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline).
+The online form also confirms the repository currently associated with the
+requested name.
