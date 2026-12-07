@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-settings",
+  "windows": ["settings"],
+  "permissions": [
+    "core:default",
+    "allow-desktop-settings",
+    "allow-desktop-save-settings",
+    "allow-desktop-configure-runtime",
+    "allow-desktop-start-runtime",
+    "allow-desktop-stop-runtime",
+    "allow-desktop-open-main"
+  ]
+}

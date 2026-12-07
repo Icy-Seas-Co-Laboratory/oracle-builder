@@ -274,6 +274,11 @@ class WorkerPoolRequest(BaseModel):
     max_workers: int | None = Field(default=None, ge=1)
 
 
+class RuntimeAdmissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    open: bool
+
+
 class WorkerDeploymentRequest(BaseModel):
     """Profile reference only; paths, secrets, images and commands are server configuration."""
     model_config = ConfigDict(extra="forbid")
@@ -612,6 +617,17 @@ def create_app(
     @app.get("/v1/worker-pools/{pool_id}")
     def worker_pool(pool_id: str) -> dict[str, Any]:
         return required(orchestrator.worker_pool(pool_id), "Worker pool")
+
+    @app.get("/v1/runtime-admission")
+    def runtime_admission() -> dict[str, Any]:
+        return orchestrator.runtime_admission()
+
+    @app.post("/v1/runtime-admission")
+    def set_runtime_admission(body: RuntimeAdmissionRequest) -> dict[str, Any]:
+        try:
+            return orchestrator.set_runtime_admission(open=body.open)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/v1/workers")
     def registered_workers(pool_id: str | None = Query(default=None)) -> dict[str, Any]:

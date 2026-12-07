@@ -1,0 +1,8 @@
+/src-tauri/target/
+/src-tauri/gen/
+/node_modules/
+/resources/node
+/resources/node.exe
+/resources/NODE-LICENSE.txt
+/resources/NODE-NOTICE.txt
+/resources/python-runtime/

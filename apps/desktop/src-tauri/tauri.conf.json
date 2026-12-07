@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Oracle Builder",
+  "version": "0.3.0",
+  "identifier": "org.icyseas.oracle-builder",
+  "build": {
+    "beforeBuildCommand": "npm --prefix ../../webgui run build && python ../../scripts/check_desktop_resources.py",
+    "frontendDist": "../../../webgui/build/client"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "resources": {
+      "../../../webgui/build": "webgui/build",
+      "../../../webgui/desktop-entry.mjs": "webgui/desktop-entry.mjs",
+      "../resources": "resources"
+    },
+    "category": "DeveloperTool",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "shortDescription": "Scientific model training control plane",
+    "macOS": {
+      "minimumSystemVersion": "14.0",
+      "infoPlist": "Info.plist"
+    }
+  }
+}

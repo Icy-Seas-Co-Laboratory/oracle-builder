@@ -140,6 +140,7 @@ class LocalProcessWorkerProvider:
         process = self._process_factory(
             self.command_for(spec), shell=False, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         managed = _ManagedWorker(spec=spec, process=process, started_at=datetime.now(UTC).isoformat())
         self._workers[spec.worker_id] = managed
@@ -306,6 +307,7 @@ class PullWorkerProcessProvider:
         process = self._process_factory(
             self.command_for(spec), shell=False, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         managed = _ManagedPullWorker(spec, process, datetime.now(UTC).isoformat())
         self._workers[spec.worker_id] = managed

@@ -1,0 +1,72 @@
+name: Oracle Builder desktop
+
+on:
+  pull_request:
+    paths: ["apps/desktop/**", "webgui/**", "oracle_builder/**", "oracle_data_contracts/**", "pyproject.toml", "uv.lock", "tests/test_desktop_runtime.py", "scripts/*desktop*", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            node_target: darwin-arm64
+            accelerator: metal
+          - os: ubuntu-24.04
+            node_target: linux-x64
+            accelerator: cpu
+          - os: windows-2025
+            node_target: win-x64
+            accelerator: cpu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.23.0' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux desktop prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Check web GUI and native download interception
+        run: |
+          npm ci --prefix webgui
+          npm run check --prefix webgui
+          node --test webgui/tests/desktop-download.unit.mjs webgui/tests/training-catalog.test.mjs
+          npm run test:catalog-browser --prefix webgui
+      - name: Build web GUI
+        run: npm run build --prefix webgui
+      - name: Native desktop unit tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+      - name: Stage Node runtime and notices
+        shell: bash
+        run: python scripts/prepare_desktop_node.py --target ${{ matrix.node_target }} --destination apps/desktop/resources
+      - name: Production desktop gateway integration
+        shell: bash
+        env:
+          ORACLE_TEST_NODE: ${{ runner.os == 'Windows' && 'apps/desktop/resources/node.exe' || 'apps/desktop/resources/node' }}
+        run: node --test webgui/tests/desktop-gateway.integration.mjs
+      - name: Stage private Python runtime
+        shell: bash
+        run: python scripts/build_desktop_python_runtime.py --destination apps/desktop/resources/python-runtime --accelerator ${{ matrix.accelerator }}
+      - name: Smoke staged Python runtime outside checkout
+        shell: bash
+        env:
+          TF_CPP_MIN_LOG_LEVEL: "2"
+        run: |
+          PYTHON=apps/desktop/resources/python-runtime/bin/python
+          if [ "$RUNNER_OS" = "Windows" ]; then PYTHON=apps/desktop/resources/python-runtime/python.exe; fi
+          python scripts/test_packaged_desktop_runtime.py --python "$PYTHON"
+      - name: Build desktop application
+        shell: bash
+        env:
+          ORACLE_DESKTOP_NODE: ${{ runner.os == 'Windows' && 'apps/desktop/resources/node.exe' || 'apps/desktop/resources/node' }}
+        run: npm ci --prefix apps/desktop && npm run build --prefix apps/desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oracle-builder-desktop-${{ matrix.node_target }}
+          path: apps/desktop/src-tauri/target/release/bundle

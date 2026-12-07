@@ -22,6 +22,7 @@ import uuid
 import threading
 import tarfile
 import zipfile
+from importlib import resources
 from contextlib import contextmanager
 from functools import wraps
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,33 @@ from oracle_builder.orchestration.lifecycle import (
 from oracle_builder.orchestration.storage import ArtifactStore, LocalArtifactStore
 from oracle_builder.orchestration.work_units import LocalPathWorkUnitAdapter, build_work_unit
 from oracle_data_contracts.artifacts import ArtifactRef
+
+
+def _maintained_config_root() -> Path:
+    """Locate the immutable authoring templates for source and wheel installs.
+
+    Source checkouts intentionally keep ``configs`` at the repository root so
+    maintainers have one authoritative copy. ``build_py`` copies only the
+    assets used by the supported setup/template APIs into the installed
+    package, where this fallback keeps desktop wheels independent of a source
+    checkout.
+    """
+    source_root = Path(__file__).resolve().parents[2] / "configs"
+    if (source_root / "classification_defaults").is_dir() and (
+        source_root / "model_definition_templates"
+    ).is_dir():
+        return source_root
+
+    packaged = resources.files("oracle_builder").joinpath("_maintained_configs")
+    packaged_root = Path(str(packaged))
+    if (packaged_root / "classification_defaults").is_dir() and (
+        packaged_root / "model_definition_templates"
+    ).is_dir():
+        return packaged_root
+    raise FileNotFoundError(
+        "Oracle Builder maintained configuration assets are unavailable; "
+        "reinstall a complete Oracle Builder wheel."
+    )
 
 
 def _now() -> str:
@@ -642,7 +670,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         concrete supported variant.  This deliberately avoids treating the
         old EfficientNet V1 recipe as an EfficientNetV2 baseline.
         """
-        root = Path(__file__).resolve().parents[2] / "configs"
+        root = _maintained_config_root()
         classification = root / "classification_defaults"
         paths = {
             "simple_cnn": classification / "simple_cnn.toml",
@@ -739,7 +767,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         # Templates ship with Oracle Builder rather than with an arbitrary
         # project workspace.  Definitions persist the template digest, so a
         # later package/template change cannot rewrite prior science.
-        return Path(__file__).resolve().parents[2] / "configs" / "classification_defaults"
+        return _maintained_config_root() / "classification_defaults"
 
     @property
     def _first_class_template_root(self) -> Path:
@@ -750,7 +778,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         first-class workflows live separately so their template names describe
         the scientific task rather than being confused with a family preset.
         """
-        return Path(__file__).resolve().parents[2] / "configs" / "model_definition_templates"
+        return _maintained_config_root() / "model_definition_templates"
 
     @staticmethod
     def _config_digest(config: dict[str, Any]) -> str:
@@ -2125,6 +2153,34 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 pool.pop("registration_token_sha256", None)
         return [pool for pool in result if pool is not None]
 
+    def runtime_admission(self) -> dict[str, Any]:
+        with self._connection() as db:
+            row = db.execute("SELECT open,updated_at FROM runtime_admission_gate WHERE singleton=1").fetchone()
+        if row is None:
+            raise RuntimeError("Runtime admission gate is unavailable")
+        return {"open": bool(row["open"]), "updated_at": row["updated_at"]}
+
+    def set_runtime_admission(self, *, open: bool) -> dict[str, Any]:
+        """Atomically fence all new runtime work without changing pool pauses."""
+        if not isinstance(open, bool):
+            raise ValueError("open must be boolean")
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "UPDATE runtime_admission_gate SET open=?,updated_at=? WHERE singleton=1",
+                (int(open), _now()),
+            )
+            row = db.execute("SELECT open,updated_at FROM runtime_admission_gate WHERE singleton=1").fetchone()
+        if row is None:
+            raise RuntimeError("Runtime admission gate is unavailable")
+        return {"open": bool(row["open"]), "updated_at": row["updated_at"]}
+
+    @staticmethod
+    def _require_runtime_admission_open(db: sqlite3.Connection) -> None:
+        gate = db.execute("SELECT open FROM runtime_admission_gate WHERE singleton=1").fetchone()
+        if gate is None or not gate["open"]:
+            raise ValueError("Runtime admission is closed")
+
     def register_worker(
         self,
         *,
@@ -2202,7 +2258,14 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             raise ValueError("Lease TTL must be between 5 and 3600 seconds")
         return (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
 
-    def _authenticate_registered_worker(self, db: sqlite3.Connection, worker_id: str, worker_token: str) -> sqlite3.Row:
+    def _authenticate_registered_worker(
+        self,
+        db: sqlite3.Connection,
+        worker_id: str,
+        worker_token: str,
+        *,
+        require_runtime_admission: bool = False,
+    ) -> sqlite3.Row:
         worker = db.execute("SELECT * FROM registered_workers WHERE worker_id=?", (worker_id,)).fetchone()
         if worker is None:
             raise KeyError(worker_id)
@@ -2213,6 +2276,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         pool = db.execute("SELECT enabled FROM worker_pools WHERE pool_id=?", (worker["pool_id"],)).fetchone()
         if pool is None or not pool["enabled"]:
             raise ValueError("Worker pool is disabled")
+        if require_runtime_admission:
+            self._require_runtime_admission_open(db)
         return worker
 
     def authenticate_worker(self, *, worker_id: str, worker_token: str) -> dict[str, Any]:
@@ -2398,7 +2463,12 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             raise ValueError("work_unit_id must be a UUID") from exc
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            worker = self._authenticate_registered_worker(db, worker_id, worker_token)
+            worker = self._authenticate_registered_worker(
+                db,
+                worker_id,
+                worker_token,
+                require_runtime_admission=True,
+            )
             job = db.execute("SELECT job_id,action,work_unit_json,worker_pool_id,status FROM jobs WHERE job_id=?", (work_unit_id,)).fetchone()
             if job is None or job["work_unit_json"] is None:
                 raise KeyError("Sealed work unit was not found")
@@ -2449,7 +2519,12 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         """
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            worker = self._authenticate_registered_worker(db, worker_id, worker_token)
+            worker = self._authenticate_registered_worker(
+                db,
+                worker_id,
+                worker_token,
+                require_runtime_admission=True,
+            )
             self._expire_worker_leases_in_connection(db, _now())
             if capabilities is not None:
                 if not isinstance(capabilities, dict):
@@ -2635,6 +2710,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         now = _now()
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._require_runtime_admission_open(db)
             row = db.execute("SELECT * FROM inference_runs WHERE inference_run_id=?", (inference_run_id,)).fetchone()
             if row is None: raise KeyError(inference_run_id)
             if row["status"] != "ready": raise ValueError("Only ready inference runs can be started")

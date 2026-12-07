@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { api, type RecordValue } from '$lib/api';
 	import { formatNumber } from '$lib/number-format';
 	import SslResults from '$lib/SslResults.svelte';
@@ -12,6 +13,9 @@
 	let detail: RecordValue | null = null;
 	let loading = true;
 	let tab: EvidenceTab = 'overview';
+	let preview: RecordValue | null = null;
+	let previewDialog: HTMLDialogElement | undefined;
+	let previewOpener: HTMLElement | undefined;
 
 	const asRecord = (value: unknown) => value && typeof value === 'object' ? value as RecordValue : null;
 	const asRecords = (value: unknown) => Array.isArray(value) ? value as RecordValue[] : [];
@@ -39,6 +43,31 @@
 		try { const [result, artifactDetail] = await Promise.all([api.artifactEvidence(artifactId), api.artifactDetail(artifactId).catch(() => null)]); evidence = result; detail = artifactDetail; }
 		catch (error) { onfailure(error instanceof Error ? error.message : 'Could not load artifact evidence.'); onclose(); }
 		finally { loading = false; }
+	}
+
+	function openPreview(item: RecordValue, event: MouseEvent) {
+		preview = item;
+		previewOpener = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined;
+		void tick().then(() => {
+			if (previewDialog && !previewDialog.open) previewDialog.showModal();
+		});
+	}
+
+	function restorePreviewFocus() {
+		const opener = previewOpener;
+		previewOpener = undefined;
+		requestAnimationFrame(() => opener?.focus());
+	}
+
+	function closePreview() {
+		if (previewDialog?.open) previewDialog.close();
+		preview = null;
+		restorePreviewFocus();
+	}
+
+	function previewClosed() {
+		preview = null;
+		restorePreviewFocus();
 	}
 
 	load();
@@ -76,9 +105,20 @@
 				{:else if tab === 'samples'}
 					<section><div class="section-heading"><div><h3>Lowest-performing samples</h3><p>Sample metrics sorted by Dice score; use these records to target review.</p></div></div>{#if worstSamples().length}<div class="table-scroll"><table><thead><tr><th>Sample UUID</th><th>Split</th><th>Dice</th><th>IoU</th><th>Precision</th><th>Recall</th><th>Pixel accuracy</th></tr></thead><tbody>{#each worstSamples() as row}<tr><td><code>{display(row.uuid)}</code></td><td>{display(row.split)}</td><td>{formatMetric(row.dice)}</td><td>{formatMetric(row.iou)}</td><td>{formatMetric(row.precision)}</td><td>{formatMetric(row.recall)}</td><td>{formatMetric(row.pixel_accuracy)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">This artifact does not include standard segmentation sample metrics.</p>{/if}</section>
 				{:else}
-					<section><div class="section-heading"><div><h3>Artifact visualizations</h3><p>Figures, overlays, and activation products are served directly from the sealed artifact.</p></div></div>{#if media().length}<div class="evidence-gallery">{#each media() as item}<figure><a href={String(item.url)} target="_blank" rel="noreferrer"><img src={String(item.url)} alt={display(item.name)} loading="lazy" /></a><figcaption><span class="media-kind">{display(item.kind)}</span><strong>{display(item.name)}</strong><small>{display(item.path)}</small></figcaption></figure>{/each}</div>{:else}<div class="evidence-empty"><span>◇</span><h3>No visual evidence included</h3><p>The artifact has no standard figure, overlay, activation, saliency, or Grad-CAM image files. Oracle Builder will show them here when a run records them.</p></div>{/if}</section>
+					<section><div class="section-heading"><div><h3>Artifact visualizations</h3><p>Figures, overlays, and activation products are served directly from the sealed artifact.</p></div></div>{#if media().length}<div class="evidence-gallery">{#each media() as item}<figure><button class="evidence-image-button" type="button" aria-haspopup="dialog" aria-label={`Open ${display(item.name)} full size`} on:click={(event) => openPreview(item, event)}><img src={String(item.url)} alt={display(item.name)} loading="lazy" /></button><figcaption><span class="media-kind">{display(item.kind)}</span><strong>{display(item.name)}</strong><small>{display(item.path)}</small></figcaption></figure>{/each}</div>{:else}<div class="evidence-empty"><span>◇</span><h3>No visual evidence included</h3><p>The artifact has no standard figure, overlay, activation, saliency, or Grad-CAM image files. Oracle Builder will show them here when a run records them.</p></div>{/if}</section>
 				{/if}
 			</div>
 		{/if}
 	</div>
 </div>
+
+{#if preview}
+	<dialog class="evidence-preview" bind:this={previewDialog} aria-labelledby="evidence-preview-title" on:cancel|preventDefault={closePreview} on:close={previewClosed}>
+		<header class="evidence-preview-head">
+			<div><p class="eyebrow">ARTIFACT FIGURE</p><h2 id="evidence-preview-title">{display(preview.name)}</h2></div>
+			<button class="icon-button" type="button" aria-label="Close figure preview" on:click={closePreview}>×</button>
+		</header>
+		<div class="evidence-preview-body"><img src={String(preview.url)} alt={display(preview.name)} /></div>
+		<footer class="evidence-preview-actions"><button type="button" class="secondary small" on:click={closePreview}>Close</button></footer>
+	</dialog>
+{/if}
