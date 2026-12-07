@@ -2,8 +2,10 @@
 """Sign a private macOS desktop runtime without ``codesign --deep``.
 
 Every Mach-O leaf is signed explicitly before the outer application bundle.
-Only the Node and Python process executables receive the JIT entitlement; the
-Tauri host and dynamically loaded scientific libraries receive no exceptions.
+Only fixed, manifest-backed process executables receive JIT entitlements. Node
+and ordinary Python hosts use MAP_JIT. Pelagia Server's Python hosts receive an
+additional LLVM compatibility exception only when its pinned Numba/llvmlite
+runtime is present. The Tauri host and loaded libraries receive no exceptions.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import tempfile
 
 
 DEFAULT_APP_IDENTIFIER = "org.icyseas.oracle-builder"
+PELAGIA_SERVER_APP_IDENTIFIER = "org.icyseas.pelagia.server"
 MACH_O_MAGICS = {
     bytes.fromhex(value)
     for value in (
@@ -45,6 +48,14 @@ ORACLE_REQUIRED_JIT_HOSTS = {
     *(PYTHON_RUNTIME_PREFIXES[0] / launcher for launcher in PYTHON_LAUNCHERS),
 }
 EXPECTED_JIT_ENTITLEMENTS = {"com.apple.security.cs.allow-jit": True}
+EXPECTED_PYTHON_LLVM_ENTITLEMENTS = {
+    "com.apple.security.cs.allow-jit": True,
+    "com.apple.security.cs.allow-unsigned-executable-memory": True,
+}
+SERVER_LLVM_LIBRARY = Path(
+    "lib/python{major}.{minor}/site-packages/llvmlite/binding/libllvmlite.dylib"
+)
+SERVER_NUMBA_PACKAGE = Path("lib/python{major}.{minor}/site-packages/numba/__init__.py")
 IDENTITY_PATTERN = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"')
 
 
@@ -165,6 +176,97 @@ def jit_hosts(app: Path) -> set[Path]:
     return hosts
 
 
+def _python_hosts(hosts: set[Path]) -> set[Path]:
+    return {
+        host
+        for host in hosts
+        if any(host.parent == prefix / "bin" for prefix in PYTHON_RUNTIME_PREFIXES)
+    }
+
+
+def _server_runtime_root(app: Path) -> Path:
+    runtime = app / PYTHON_RUNTIME_PREFIXES[1]
+    try:
+        app_root = app.resolve(strict=True)
+        if runtime.is_symlink():
+            raise RuntimeError("Pelagia Server's private runtime must not be a symbolic link")
+        runtime_root = runtime.resolve(strict=True)
+    except OSError as error:
+        raise RuntimeError("Pelagia Server's private runtime is missing") from error
+    if not runtime_root.is_relative_to(app_root):
+        raise RuntimeError("Pelagia Server's private runtime escapes the application bundle")
+    return runtime_root
+
+
+def _server_llvm_python_hosts(app: Path, hosts: set[Path]) -> set[Path]:
+    """Validate the exact packaged runtime that needs LLVM's non-MAP_JIT path."""
+
+    server_prefix = PYTHON_RUNTIME_PREFIXES[1]
+    python_hosts = _python_hosts(hosts)
+    if not python_hosts or any(host.parent != server_prefix / "bin" for host in python_hosts):
+        raise RuntimeError("Pelagia Server has an unexpected private Python host layout")
+
+    manifest = app / server_prefix / "runtime-manifest.json"
+    try:
+        metadata = json.loads(manifest.read_bytes())
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"invalid Pelagia Server runtime manifest: {manifest}") from error
+    if not isinstance(metadata, dict):
+        raise RuntimeError(f"invalid Pelagia Server runtime manifest: {manifest}")
+    packages = metadata.get("installed_packages")
+    if metadata.get("schema") != 1 or not isinstance(packages, list) or not all(
+        isinstance(package, str) for package in packages
+    ):
+        raise RuntimeError(f"invalid Pelagia Server runtime manifest: {manifest}")
+
+    pinned: dict[str, list[str]] = {"numba": [], "llvmlite": []}
+    for package in packages:
+        match = re.fullmatch(r"(?i)(numba|llvmlite)==([^\s=]+)", package)
+        if match:
+            pinned[match.group(1).lower()].append(match.group(2))
+    if any(len(versions) != 1 for versions in pinned.values()):
+        raise RuntimeError(
+            "Pelagia Server's LLVM exception requires exactly one pinned numba and llvmlite"
+        )
+
+    version = metadata.get("python_version")
+    match = re.fullmatch(r"Python (\d+)\.(\d+)\.\d+", version) if isinstance(version, str) else None
+    if not match:
+        raise RuntimeError("Pelagia Server runtime manifest has an invalid Python version")
+    values = {"major": match.group(1), "minor": match.group(2)}
+    runtime = app / server_prefix
+    runtime_root = _server_runtime_root(app)
+    llvm_library = runtime / Path(str(SERVER_LLVM_LIBRARY).format(**values))
+    numba_package = runtime / Path(str(SERVER_NUMBA_PACKAGE).format(**values))
+    if not is_mach_o(llvm_library):
+        raise RuntimeError("Pelagia Server's declared llvmlite runtime library is missing")
+    if numba_package.is_symlink() or not numba_package.is_file():
+        raise RuntimeError("Pelagia Server's declared numba runtime package is missing")
+    try:
+        resolved_library = llvm_library.resolve(strict=True)
+        resolved_numba = numba_package.resolve(strict=True)
+    except OSError as error:
+        raise RuntimeError("Pelagia Server's declared scientific runtime is missing") from error
+    if not resolved_library.is_relative_to(runtime_root):
+        raise RuntimeError("Pelagia Server's llvmlite runtime library escapes the private runtime")
+    if not resolved_numba.is_relative_to(runtime_root):
+        raise RuntimeError("Pelagia Server's numba runtime package escapes the private runtime")
+    return python_hosts
+
+
+def entitlement_policy(app: Path, app_identifier: str) -> dict[Path, dict[str, object]]:
+    """Return exact entitlements per process host, failing closed on Server metadata."""
+
+    if app_identifier == PELAGIA_SERVER_APP_IDENTIFIER:
+        _server_runtime_root(app)
+    hosts = jit_hosts(app)
+    policy = {host: dict(EXPECTED_JIT_ENTITLEMENTS) for host in hosts}
+    if app_identifier == PELAGIA_SERVER_APP_IDENTIFIER:
+        for host in _server_llvm_python_hosts(app, hosts):
+            policy[host] = dict(EXPECTED_PYTHON_LLVM_ENTITLEMENTS)
+    return policy
+
+
 def entitlements(path: Path) -> dict[str, object]:
     result = run("codesign", "-d", "--entitlements", ":-", path)
     output = result.stdout + result.stderr
@@ -201,20 +303,30 @@ def signing_certificate_fingerprint(path: Path) -> str:
 
 
 def sign_app(
-    app: Path, fingerprint: str, entitlements_path: Path, app_identifier: str
+    app: Path,
+    fingerprint: str,
+    entitlements_path: Path,
+    python_entitlements_path: Path,
+    app_identifier: str,
 ) -> int:
     leaves = mach_o_files(app)
     executable = str(app_bundle_metadata(app).get("CFBundleExecutable", ""))
     main = app / "Contents/MacOS" / executable
     if main not in leaves:
         raise RuntimeError("the native application executable is missing")
-    entitlement_hosts = jit_hosts(app)
+    policy = entitlement_policy(app, app_identifier)
     if app_identifier == DEFAULT_APP_IDENTIFIER:
-        missing = sorted(str(path) for path in ORACLE_REQUIRED_JIT_HOSTS - entitlement_hosts)
+        missing = sorted(str(path) for path in ORACLE_REQUIRED_JIT_HOSTS - policy.keys())
         if missing:
             raise RuntimeError(f"private runtime is missing JIT hosts: {', '.join(missing)}")
     if plistlib.loads(entitlements_path.read_bytes()) != EXPECTED_JIT_ENTITLEMENTS:
         raise RuntimeError("the JIT entitlement file contains an unexpected exception")
+    if (
+        EXPECTED_PYTHON_LLVM_ENTITLEMENTS in policy.values()
+        and plistlib.loads(python_entitlements_path.read_bytes())
+        != EXPECTED_PYTHON_LLVM_ENTITLEMENTS
+    ):
+        raise RuntimeError("the Python LLVM entitlement file contains an unexpected exception")
 
     inner = [path for path in leaves if path != main]
     print(f"Signing {len(inner)} embedded Mach-O files with hardened runtime")
@@ -231,8 +343,11 @@ def sign_app(
             "--identifier",
             embedded_identifier(app, path, app_identifier),
         ]
-        if relative in entitlement_hosts:
+        expected = policy.get(relative)
+        if expected == EXPECTED_JIT_ENTITLEMENTS:
             arguments.extend(("--entitlements", entitlements_path))
+        elif expected == EXPECTED_PYTHON_LLVM_ENTITLEMENTS:
+            arguments.extend(("--entitlements", python_entitlements_path))
         arguments.append(path)
         run(*arguments)
         if index % 50 == 0:
@@ -256,7 +371,8 @@ def verify_app(app: Path, expected_fingerprint: str, expected_name: str) -> int:
     leaves = mach_o_files(app)
     if not leaves:
         raise RuntimeError("the application contains no Mach-O code")
-    entitlement_hosts = jit_hosts(app)
+    app_identifier = str(app_bundle_metadata(app).get("CFBundleIdentifier", ""))
+    policy = entitlement_policy(app, app_identifier)
     run("codesign", "--verify", "--strict", "--deep", app)
     team_identifier: str | None = None
     for path in [*leaves, app]:
@@ -277,11 +393,7 @@ def verify_app(app: Path, expected_fingerprint: str, expected_name: str) -> int:
         if not authorities or authorities[0] != expected_name:
             raise RuntimeError(f"unexpected signing authority on {path}")
 
-        expected = (
-            EXPECTED_JIT_ENTITLEMENTS
-            if path != app and path.relative_to(app) in entitlement_hosts
-            else {}
-        )
+        expected = policy.get(path.relative_to(app), {}) if path != app else {}
         actual = entitlements(path)
         if actual != expected:
             raise RuntimeError(f"unexpected entitlements on {path}: {sorted(actual)}")
@@ -297,6 +409,17 @@ def verify_app(app: Path, expected_fingerprint: str, expected_name: str) -> int:
         "hardened runtime, timestamps, and exact entitlement allowlist"
     )
     return len(leaves)
+
+
+def run_server_scientific_smoke(app: Path) -> None:
+    """Run the signed Server runtime probe before any Apple submission."""
+
+    script = Path(__file__).with_name("test_signed_macos_scientific_runtime.py")
+    if not script.is_file():
+        raise RuntimeError("the Pelagia Server signed scientific-runtime probe is missing")
+    result = run(sys.executable, script, "--app", app)
+    output = result.stdout.decode(errors="replace").strip()
+    print(f"Verified signed Pelagia Server scientific runtime: {output}")
 
 
 def path_is_within(path: Path, directory: Path) -> bool:
@@ -626,6 +749,10 @@ def parse_args() -> argparse.Namespace:
     default_entitlements = (
         Path(__file__).resolve().parents[1] / "deploy/desktop/macos-jit.entitlements.plist"
     )
+    default_python_entitlements = (
+        Path(__file__).resolve().parents[1]
+        / "deploy/desktop/macos-python-llvm.entitlements.plist"
+    )
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True, help="existing Tauri .app bundle to sign")
     parser.add_argument(
@@ -639,6 +766,9 @@ def parse_args() -> argparse.Namespace:
         help="Developer ID Application name or SHA-1 fingerprint (default: APPLE_SIGNING_IDENTITY)",
     )
     parser.add_argument("--entitlements", type=Path, default=default_entitlements)
+    parser.add_argument(
+        "--python-entitlements", type=Path, default=default_python_entitlements
+    )
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--dmg-output", type=Path, help="rebuild and sign a DMG after app verification")
     parser.add_argument(
@@ -681,8 +811,16 @@ def main() -> int:
     fingerprint, name = resolve_developer_id(args.identity)
     print(f"Using {name} ({fingerprint})")
     if not args.verify_only:
-        sign_app(app, fingerprint, args.entitlements.resolve(), args.app_identifier)
+        sign_app(
+            app,
+            fingerprint,
+            args.entitlements.resolve(),
+            args.python_entitlements.resolve(),
+            args.app_identifier,
+        )
     verify_app(app, fingerprint, name)
+    if not args.verify_only and args.app_identifier == PELAGIA_SERVER_APP_IDENTIFIER:
+        run_server_scientific_smoke(app)
     if args.dmg_output:
         package_dmg(
             app,

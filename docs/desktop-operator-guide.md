@@ -129,6 +129,12 @@ actually verified. The signed output must stay outside Tauri's generated
 `bundle/dmg` and `bundle/share` support trees; the example `dist/` directory is
 the release staging boundary.
 
+The shared helper also recognizes Pelagia Server's different bundle identifier
+and can apply its dedicated, manifest-gated LLVM compatibility plist. That path
+does not apply to Oracle Builder: its runtime manifest declares neither Numba
+nor llvmlite, so Oracle's Node and Python hosts retain the exact `allow-jit`-only
+policy described above.
+
 Before notarization, run the packaged-runtime smoke against the signed app and
 launch a fresh private runtime. Re-run the signer with `--verify-only`; this is
 also the check that runtime imports did not write bytecode into the sealed app.
@@ -228,9 +234,17 @@ Implemented and exercised locally:
   `allow-jit`; all other entitlements are empty. Signed Node, the 39 packaged
   runtime tests, CPU TensorFlow training, a fresh private-service start/stop,
   and native host launch passed. Strict verification still passed afterward.
-  The mounted DMG app CDHash matched the source app; the DMG SHA-256 is
-  `0a075b6e4094c5bc1758940755b5e1c3d215f81742c7576086ff58a8534a26fb`.
-  Apple notarization and clean-host Gatekeeper acceptance remain outstanding.
+  The macOS assembly excludes only joblib's unused legacy `test/data` archive
+  fixtures and records that exclusion in the runtime manifest. Apple accepted
+  the app and DMG submissions with zero log issues. Both tickets validate;
+  local Gatekeeper reports `Notarized Developer ID` for the source app, DMG,
+  and mounted payload. The mounted app CDHash is
+  `fa4c09bb68a7490ba0312aa882f0a14cd9934c2a` and matches the accepted app.
+  The final stapled DMG SHA-256 is
+  `172b453d8970d1dfbdb998e54701b62aac86ad5ce2216cb97fb47a9cbd55bf0c`.
+  App submission `9973cc74-3410-47f3-a014-8842f7bf02cf` and DMG submission
+  `4c7f84b4-2478-4335-a053-2a1991477704` are retained in the evidence record.
+  Clean-host Gatekeeper acceptance remains outstanding.
 - The current packaged native Save protocol passed chooser cancellation and a successful save to a path containing spaces and Unicode. The saved archive was 2,113,692 bytes with 30 entries, including the sealed manifest; its 2 MiB payload matched the source checksum, and the workspace stayed responsive. Nine frontend adapter regressions pass. Acceptance fixed SvelteKit click-listener ordering and permitted the required binary IPC sources in the authenticated private gateway's HTTP CSP; the staged gateway regression failed before the CSP fix and passed afterward.
 - Training-catalog selection now updates revision identity and download/training targets together. A compiled-Svelte DOM regression and the packaged macOS WebView verified selection of a second family. Its frozen PNG SQLite was saved through the native dialog, selected and uploaded by Pelagia Client, and reimported by Pelagia Server with 0 new / 3 reused ROIs. The saved and received 618,496 bytes matched the frozen source SHA-256 `9372f2fd655a346472815f25938d18922fdbeeb4b53424bced6d52285e98ccba`.
 - A throttled loopback fixture verified native cancellation after 64 KiB had
@@ -251,12 +265,11 @@ leaving it unknown, and the Docker test inspects the preflight command rather
 than the later run command. The implicated implementation and tests are unchanged
 by the desktop patch. These results remain validation limits, not waived failures.
 
-Not yet release-qualified: notarized macOS and signed Windows installers,
-packaged launch on Windows and Linux, Linux desktop/tray variants, fresh-host
+Not yet release-qualified: a signed Windows installer, packaged launch on
+Windows and Linux, Linux desktop/tray variants, fresh-host macOS acceptance,
 CPU/Metal/CUDA model execution, full WebView visual/accessibility verification,
 and service restart/recovery under real scientific workloads. In particular,
 the figure-preview interaction has not been exercised with a real artifact
 figure in a packaged WebView. Windows and Linux builds/launches, Windows
-signing, macOS notarization, and a full scientific training/publication
-workflow remain open.
+signing, and a full scientific training/publication workflow remain open.
 Windows local GPU training remains WSL2-only until separately qualified.

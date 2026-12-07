@@ -30,6 +30,130 @@ def test_jit_entitlements_are_exactly_least_privilege():
     }
 
 
+def test_python_llvm_entitlements_are_exactly_scoped():
+    path = ROOT / "deploy/desktop/macos-python-llvm.entitlements.plist"
+    assert plistlib.loads(path.read_bytes()) == SIGNING.EXPECTED_PYTHON_LLVM_ENTITLEMENTS
+    assert SIGNING.EXPECTED_PYTHON_LLVM_ENTITLEMENTS == {
+        "com.apple.security.cs.allow-jit": True,
+        "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    }
+
+
+def server_runtime(tmp_path, *, packages=None, python_version="Python 3.12.16"):
+    resources = tmp_path / "Contents/Resources/resources"
+    (resources / "bin").mkdir(parents=True)
+    for launcher in ("python", "python3.12"):
+        (resources / "bin" / launcher).write_bytes(bytes.fromhex("feedfacf"))
+    library = resources / "lib/python3.12/site-packages/llvmlite/binding/libllvmlite.dylib"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(bytes.fromhex("feedfacf"))
+    numba = resources / "lib/python3.12/site-packages/numba/__init__.py"
+    numba.parent.mkdir(parents=True)
+    numba.write_text("# fixture\n")
+    manifest = {
+        "schema": 1,
+        "python": "bin/python",
+        "python_version": python_version,
+        "installed_packages": (
+            ["llvmlite==0.49.0", "numba==0.67.0"] if packages is None else packages
+        ),
+    }
+    (resources / "runtime-manifest.json").write_text(json.dumps(manifest))
+    return resources, library
+
+
+def test_server_llvm_exception_applies_only_to_manifest_backed_python_hosts(tmp_path):
+    resources, library = server_runtime(tmp_path)
+    (resources / "node").write_bytes(bytes.fromhex("feedfacf"))
+    policy = SIGNING.entitlement_policy(
+        tmp_path, SIGNING.PELAGIA_SERVER_APP_IDENTIFIER
+    )
+    assert policy[SIGNING.NODE_RELATIVE_PATH] == SIGNING.EXPECTED_JIT_ENTITLEMENTS
+    assert policy[Path("Contents/Resources/resources/bin/python")] == (
+        SIGNING.EXPECTED_PYTHON_LLVM_ENTITLEMENTS
+    )
+    assert policy[Path("Contents/Resources/resources/bin/python3.12")] == (
+        SIGNING.EXPECTED_PYTHON_LLVM_ENTITLEMENTS
+    )
+    assert library.relative_to(tmp_path) not in policy
+
+
+def test_oracle_python_and_node_remain_map_jit_only(tmp_path):
+    resources = tmp_path / "Contents/Resources/resources"
+    runtime = resources / "python-runtime"
+    (runtime / "bin").mkdir(parents=True)
+    for path in (
+        resources / "node",
+        runtime / "bin/python",
+        runtime / "bin/python3",
+        runtime / "bin/python3.12",
+    ):
+        path.write_bytes(bytes.fromhex("feedfacf"))
+    (runtime / "runtime-manifest.json").write_text(
+        json.dumps({"schema": 1, "python": "bin/python"})
+    )
+    policy = SIGNING.entitlement_policy(tmp_path, SIGNING.DEFAULT_APP_IDENTIFIER)
+    assert set(policy) == SIGNING.ORACLE_REQUIRED_JIT_HOSTS
+    assert all(value == SIGNING.EXPECTED_JIT_ENTITLEMENTS for value in policy.values())
+
+
+@pytest.mark.parametrize(
+    "packages",
+    [
+        ["llvmlite==0.49.0"],
+        ["numba==0.67.0"],
+        ["llvmlite==0.49.0", "numba>=0.67.0"],
+        ["llvmlite==0.49.0", "numba==0.67.0", "numba==0.67.0"],
+        {"llvmlite": "0.49.0", "numba": "0.67.0"},
+    ],
+)
+def test_server_llvm_exception_rejects_absent_or_malformed_dependencies(
+    tmp_path, packages
+):
+    server_runtime(tmp_path, packages=packages)
+    with pytest.raises(RuntimeError, match="manifest|requires exactly"):
+        SIGNING.entitlement_policy(tmp_path, SIGNING.PELAGIA_SERVER_APP_IDENTIFIER)
+
+
+def test_server_llvm_exception_requires_real_packaged_library(tmp_path):
+    _resources, library = server_runtime(tmp_path)
+    library.write_text("not Mach-O")
+    with pytest.raises(RuntimeError, match="llvmlite runtime library is missing"):
+        SIGNING.entitlement_policy(tmp_path, SIGNING.PELAGIA_SERVER_APP_IDENTIFIER)
+
+
+@pytest.mark.parametrize("package", ["llvmlite", "numba"])
+def test_server_llvm_exception_rejects_parent_symlink_escape(tmp_path, package):
+    app = tmp_path / "Server.app"
+    resources, library = server_runtime(app)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if package == "llvmlite":
+        library.unlink()
+        library.parent.rmdir()
+        (outside / library.name).write_bytes(bytes.fromhex("feedfacf"))
+        library.parent.symlink_to(outside, target_is_directory=True)
+    else:
+        package_dir = resources / "lib/python3.12/site-packages/numba"
+        (package_dir / "__init__.py").unlink()
+        package_dir.rmdir()
+        (outside / "__init__.py").write_text("# escaped fixture\n")
+        package_dir.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="escapes the private runtime"):
+        SIGNING.entitlement_policy(app, SIGNING.PELAGIA_SERVER_APP_IDENTIFIER)
+
+
+def test_server_llvm_exception_rejects_symlinked_runtime(tmp_path):
+    source = tmp_path / "source"
+    resources, _library = server_runtime(source)
+    app = tmp_path / "Server.app"
+    runtime = app / "Contents/Resources/resources"
+    runtime.parent.mkdir(parents=True)
+    runtime.symlink_to(resources, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="must not be a symbolic link"):
+        SIGNING.entitlement_policy(app, SIGNING.PELAGIA_SERVER_APP_IDENTIFIER)
+
+
 def test_jit_entitlements_apply_only_to_fixed_manifest_backed_hosts(tmp_path):
     resources = tmp_path / "Contents/Resources/resources"
     runtime = resources / "python-runtime"
@@ -351,3 +475,41 @@ def test_verify_only_rejects_mutation_and_never_signs(monkeypatch, tmp_path):
     monkeypatch.setattr(SIGNING, "verify_app", lambda *_args: verified.append(True))
     assert SIGNING.main() == 0
     assert verified == [True]
+
+
+def test_server_smoke_runs_after_verification_before_notary_packaging(monkeypatch, tmp_path):
+    app = tmp_path / "Server.app"
+    (app / "Contents").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": SIGNING.PELAGIA_SERVER_APP_IDENTIFIER})
+    )
+    arguments = Namespace(
+        app=app,
+        app_identifier=SIGNING.PELAGIA_SERVER_APP_IDENTIFIER,
+        identity="identity",
+        entitlements=tmp_path / "jit.plist",
+        python_entitlements=tmp_path / "llvm.plist",
+        verify_only=False,
+        dmg_output=tmp_path / "Server.dmg",
+        notarize=True,
+        notary_keychain_profile="profile",
+        notary_api_key_path=None,
+        notary_api_key_id=None,
+        notary_api_issuer=None,
+    )
+    calls = []
+    monkeypatch.setattr(SIGNING, "parse_args", lambda: arguments)
+    monkeypatch.setattr(SIGNING.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        SIGNING,
+        "resolve_developer_id",
+        lambda _selector: ("fingerprint", "Developer ID Application: Test"),
+    )
+    monkeypatch.setattr(SIGNING, "sign_app", lambda *_args: calls.append("sign"))
+    monkeypatch.setattr(SIGNING, "verify_app", lambda *_args: calls.append("verify"))
+    monkeypatch.setattr(
+        SIGNING, "run_server_scientific_smoke", lambda *_args: calls.append("smoke")
+    )
+    monkeypatch.setattr(SIGNING, "package_dmg", lambda *_args: calls.append("package"))
+    assert SIGNING.main() == 0
+    assert calls == ["sign", "verify", "smoke", "package"]

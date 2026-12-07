@@ -13,6 +13,7 @@ on:
       - 'tests/test_windows_signing.py'
       - 'tests/test_macos_signing.py'
       - 'tests/test_linux_attestation.py'
+      - 'tests/test_desktop_runtime_builder.py'
       - 'docs/desktop-windows-signing.md'
   push:
     branches: [main]
@@ -27,6 +28,7 @@ on:
       - 'tests/test_windows_signing.py'
       - 'tests/test_macos_signing.py'
       - 'tests/test_linux_attestation.py'
+      - 'tests/test_desktop_runtime_builder.py'
 
 permissions:
   contents: read
