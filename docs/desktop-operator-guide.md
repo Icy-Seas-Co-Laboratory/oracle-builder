@@ -162,7 +162,11 @@ model tests; one floating-point probability sum differs from one by
 1.1920929e-7 at the default assertion boundary; and an allow-list test's full
 suite temporary directory is under the repository's default workspace root.
 The remaining two reproducible failures are worker-provider expectation tests.
-These results are recorded as validation limits, not waived failures.
+Both fail identically at original baseline `76163d493695` and desktop review
+`e7088352ccf3`: reconciliation recovers a desired-running worker instead of
+leaving it unknown, and the Docker test inspects the preflight command rather
+than the later run command. The implicated implementation and tests are unchanged
+by the desktop patch. These results remain validation limits, not waived failures.
 
 Not yet release-qualified: signed/notarized installers, launch of a packaged
 bundle on all three operating systems, Linux desktop/tray variants, fresh-host
