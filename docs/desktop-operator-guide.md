@@ -287,16 +287,22 @@ remain in the matrix. macOS uses the current ARM64/Metal profile; Windows and
 Linux use x86_64/CPU profiles. This does not qualify scientific or GPU behavior
 on untested hosts.
 
-After all three targets pass, a separate publisher verifies the source commit,
+After all three builds and the protected macOS signing job pass, a separate
+publisher verifies the source commit,
 run/release identity, accelerator profiles, three canonical manifests and all
 installer hashes. It attaches six installers, the manifests and
-`SHA256SUMS-unsigned.txt`. Asset names follow
-`oracle-builder-vVERSION-PLATFORM-ARCH-unsigned.EXT`; existing assets are never
-overwritten. The upload directory contains only canonical verified files.
+`SHA256SUMS.txt`. Windows/Linux asset names end in `-unsigned.EXT`;
+macOS DMGs end in `-signed-notarized.dmg` and retain their notarization evidence.
+Existing assets are never overwritten. The upload directory contains only canonical verified files.
 
-These automatic bundles have no distribution signing or Apple notarization.
-The existing protected Windows signing, Linux attestation and macOS signing
-procedures remain separate; their credentials are not used by this workflow.
+Windows/Linux automatic bundles remain unsigned. macOS releases use a separate
+`macos-release` environment: a temporary keychain imports the Developer ID
+identity, then the existing helper signs nested code, notarizes/staples the app,
+builds the final DMG, notarizes/staples it and verifies Gatekeeper and the mounted
+payload. Signed runtime checks and seal verification run before upload. The
+publisher requires the verified notarization evidence; there is no unsigned
+macOS release fallback. Protected Windows signing and Linux attestation remain
+separate procedures.
 Source archives appear immediately, while bundles arrive only after successful
 builds. GitHub macOS ARM runner capacity can delay jobs. Retry failed jobs after
 checking the diagnostics; an interrupted upload may require inspection of
@@ -321,3 +327,28 @@ The v0.4.0 preparation passed 134 focused desktop/release/signing tests (one
 Windows-only skip), GUI type checking/build, 10 JavaScript tests, one catalog
 browser test and workflow linting. Hosted build completion is tracked separately
 from this local validation.
+
+### Apple credentials for automatic macOS releases
+
+The `macos-release` GitHub environment accepts release tags (`v*`) and the
+default branch for manual backfills. Only the signing job uses this environment;
+build jobs do not receive Apple credentials. Configure these same names used
+by Courier:
+
+- `APPLE_CERTIFICATE`: base64-encoded Developer ID Application PKCS#12 identity,
+  including its private key.
+- `APPLE_CERTIFICATE_PASSWORD`: that PKCS#12 password.
+- `APPLE_API_PRIVATE_KEY`: base64-encoded App Store Connect `.p8` key.
+- `APPLE_API_KEY`: the API key ID.
+- `APPLE_API_ISSUER`: the API issuer ID.
+
+The environment has been configured using the existing local signing identity
+and notarization material. No secret values belong in the repository or logs.
+The signing job removes the temporary keychain, certificate and API-key files
+on success or failure. A missing credential or failed Apple verification blocks
+publication. Existing published tags use the manual backfill above to run the
+updated workflow without moving the tag.
+
+The signing integration passed 137 focused desktop/release/signing tests with
+one Windows-only skip, plus workflow linting. Signing and notarization outcomes
+are established by the hosted job and its evidence, not by local policy tests.

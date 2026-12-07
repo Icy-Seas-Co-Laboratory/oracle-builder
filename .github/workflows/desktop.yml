@@ -170,8 +170,8 @@ jobs:
           --python-import oracle_builder.posthoc.shared_cache
           --python-import oracle_data_contracts
           --log-directory .desktop-install-smoke/oracle
-      - name: Stage unsigned release bundles and provenance
-        if: needs.prepare.outputs.publish == 'true'
+      - name: Stage unsigned Windows and Linux release bundles and provenance
+        if: needs.prepare.outputs.publish == 'true' && runner.os != 'macOS'
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
@@ -184,7 +184,7 @@ jobs:
           --accelerator ${{ matrix.accelerator }}
           --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID"
       - name: Upload release candidates
-        if: needs.prepare.outputs.publish == 'true'
+        if: needs.prepare.outputs.publish == 'true' && runner.os != 'macOS'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: oracle-builder-release-${{ matrix.node_target }}
@@ -192,6 +192,42 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
+      - name: Archive the macOS application for isolated signing
+        if: needs.prepare.outputs.publish == 'true' && runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(apps/desktop/src-tauri/target/release/bundle/macos/*.app)
+          if [[ ${#apps[@]} -ne 1 ]]; then
+            echo "expected exactly one macOS application bundle" >&2
+            exit 1
+          fi
+          signing_bundle=.macos-signing-input/bundle
+          mkdir -p "$signing_bundle/macos" "$signing_bundle/dmg"
+          ditto "${apps[0]}" "$signing_bundle/macos/${apps[0]##*/}"
+          for support in bundle_dmg.sh icon.icns; do
+            source="apps/desktop/src-tauri/target/release/bundle/dmg/$support"
+            if [[ ! -f "$source" || -L "$source" ]]; then
+              echo "missing real Tauri DMG support file: $support" >&2
+              exit 1
+            fi
+            ditto "$source" "$signing_bundle/dmg/$support"
+          done
+          if [[ ! -d apps/desktop/src-tauri/target/release/bundle/share || -L apps/desktop/src-tauri/target/release/bundle/share ]]; then
+            echo "missing real Tauri DMG support directory: share" >&2
+            exit 1
+          fi
+          ditto apps/desktop/src-tauri/target/release/bundle/share "$signing_bundle/share"
+          ditto -c -k --sequesterRsrc --keepParent "$signing_bundle" .macos-signing-input/oracle-builder-signing-bundle.zip
+      - name: Upload the macOS signing input
+        if: needs.prepare.outputs.publish == 'true' && runner.os == 'macOS'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oracle-builder-macos-signing-input
+          path: .macos-signing-input/oracle-builder-signing-bundle.zip
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: needs.prepare.outputs.publish != 'true'
         with:
@@ -218,8 +254,177 @@ jobs:
           path: |
             .desktop-install-smoke/oracle/**
 
-  publish:
+  sign-macos:
     needs: [prepare, package]
+    if: >-
+      needs.prepare.outputs.publish == 'true' &&
+      (github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+    runs-on: macos-15
+    timeout-minutes: 120
+    environment: macos-release
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            deploy/desktop/macos-jit.entitlements.plist
+            deploy/desktop/macos-python-llvm.entitlements.plist
+            scripts/desktop_release_assets.py
+            scripts/sign_macos_desktop.py
+            scripts/test_packaged_desktop_runtime.py
+            tests/test_desktop_runtime.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: { python-version: '3.12' }
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: oracle-builder-macos-signing-input
+          path: .macos-signing-input
+      - name: Cache signed-runtime test tooling before credentials are available
+        run: uv pip install --target "$RUNNER_TEMP/oracle-runtime-test-tooling" "pytest>=8,<9"
+      - name: Extract and validate the macOS application bundle
+        run: |
+          set -euo pipefail
+          mkdir .macos-signing-work
+          ditto -x -k .macos-signing-input/oracle-builder-signing-bundle.zip .macos-signing-work
+          shopt -s nullglob
+          apps=(.macos-signing-work/bundle/macos/*.app)
+          if [[ ${#apps[@]} -ne 1 || -L "${apps[0]}" || \
+                ! -f .macos-signing-work/bundle/dmg/bundle_dmg.sh || \
+                ! -f .macos-signing-work/bundle/dmg/icon.icns || \
+                ! -d .macos-signing-work/bundle/share ]]; then
+            echo "signing input must contain exactly one real application bundle" >&2
+            exit 1
+          fi
+          printf 'SIGNED_APP_PATH=%s\n' "${apps[0]}" >> "$GITHUB_ENV"
+      - name: Import Apple signing and notarization credentials
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${APPLE_CERTIFICATE:?APPLE_CERTIFICATE is required}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?APPLE_CERTIFICATE_PASSWORD is required}"
+          : "${APPLE_API_ISSUER:?APPLE_API_ISSUER is required}"
+          : "${APPLE_API_KEY:?APPLE_API_KEY is required}"
+          : "${APPLE_API_PRIVATE_KEY:?APPLE_API_PRIVATE_KEY is required}"
+          certificate_path="$RUNNER_TEMP/oracle-builder-developer-id.p12"
+          keychain_path="$RUNNER_TEMP/oracle-builder-signing.keychain-db"
+          api_key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+          printf 'NOTARY_API_KEY_PATH=%s\n' "$api_key_path" >> "$GITHUB_ENV"
+          printf 'SIGNING_KEYCHAIN_PATH=%s\n' "$keychain_path" >> "$GITHUB_ENV"
+          printf 'SIGNING_CERTIFICATE_PATH=%s\n' "$certificate_path" >> "$GITHUB_ENV"
+          keychain_password="$(openssl rand -base64 32)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$APPLE_CERTIFICATE" | openssl base64 -d -A -out "$certificate_path"
+          printf '%s' "$APPLE_API_PRIVATE_KEY" | openssl base64 -d -A -out "$api_key_path"
+          chmod 600 "$certificate_path" "$api_key_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$certificate_path" -k "$keychain_path" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$certificate_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain_path"
+          security list-keychains -d user -s "$keychain_path"
+          identity_line="$(security find-identity -v -p codesigning "$keychain_path" | awk '/Developer ID Application/ {print; exit}')"
+          signing_identity="$(awk '{print $2}' <<< "$identity_line")"
+          signing_authority="${identity_line#*\"}"
+          signing_authority="${signing_authority%\"*}"
+          if [[ -z "$signing_identity" || "$signing_authority" != "Developer ID Application:"* ]]; then
+            echo "no Developer ID Application identity was imported" >&2
+            exit 1
+          fi
+          printf 'APPLE_SIGNING_IDENTITY=%s\n' "$signing_identity" >> "$GITHUB_ENV"
+          printf 'APPLE_SIGNING_AUTHORITY=%s\n' "$signing_authority" >> "$GITHUB_ENV"
+      - name: Sign, notarize, staple and verify the macOS distribution
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir .macos-signed-output
+          python scripts/sign_macos_desktop.py \
+            --app "$SIGNED_APP_PATH" \
+            --identity "$APPLE_SIGNING_IDENTITY" \
+            --dmg-output .macos-signed-output/oracle-builder.dmg \
+            --notary-api-key-path "$NOTARY_API_KEY_PATH" \
+            --notary-api-key-id "$APPLE_API_KEY" \
+            --notary-api-issuer "$APPLE_API_ISSUER" \
+            --notarize
+      - name: Remove Apple credentials and the temporary signing keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -n "${SIGNING_KEYCHAIN_PATH:-}" && -f "$SIGNING_KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$SIGNING_KEYCHAIN_PATH" || rm -f "$SIGNING_KEYCHAIN_PATH"
+          fi
+          if [[ -n "${NOTARY_API_KEY_PATH:-}" ]]; then
+            rm -f "$NOTARY_API_KEY_PATH"
+          fi
+          if [[ -n "${SIGNING_CERTIFICATE_PATH:-}" ]]; then
+            rm -f "$SIGNING_CERTIFICATE_PATH"
+          fi
+      - name: Smoke and re-verify the signed private runtime
+        env:
+          TF_CPP_MIN_LOG_LEVEL: "2"
+          UV_OFFLINE: "1"
+        run: |
+          set -euo pipefail
+          python scripts/test_packaged_desktop_runtime.py \
+            --python "$SIGNED_APP_PATH/Contents/Resources/resources/python-runtime/bin/python"
+          python - "$SIGNED_APP_PATH" "$APPLE_SIGNING_IDENTITY" "$APPLE_SIGNING_AUTHORITY" <<'PYTHON'
+          import importlib.util
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          script = Path("scripts/sign_macos_desktop.py")
+          spec = importlib.util.spec_from_file_location("oracle_macos_signing", script)
+          if spec is None or spec.loader is None:
+              raise SystemExit("could not load the macOS signing verifier")
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          app = Path(sys.argv[1]).resolve()
+          module.verify_app(app, sys.argv[2], sys.argv[3])
+          subprocess.run(["xcrun", "stapler", "validate", str(app)], check=True)
+          subprocess.run(["spctl", "--assess", "--type", "execute", "--verbose=4", str(app)], check=True)
+          PYTHON
+      - name: Stage signed macOS release bundle and notarization proof
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: >
+          python scripts/desktop_release_assets.py stage-signed-macos
+          --dmg .macos-signed-output/oracle-builder.dmg
+          --notary-evidence .macos-signed-output/oracle-builder.dmg.notary.json
+          --output .desktop-release --application oracle-builder --architecture ARM64
+          --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID"
+      - name: Upload the verified signed macOS release candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oracle-builder-release-darwin-arm64
+          path: .desktop-release/*
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [prepare, package, sign-macos]
     if: >-
       needs.prepare.outputs.publish == 'true' &&
       (github.event_name == 'release' ||
@@ -261,9 +466,9 @@ jobs:
             --branch "$DEFAULT_BRANCH" --source-sha "$SOURCE_SHA" --release-id "$RELEASE_ID"
           python scripts/desktop_release_assets.py verify \
             --directory distribution --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID"
-      - name: Attach unsigned installers, manifests and checksums to the published release
+      - name: Attach verified installers, manifests and checksums to the published release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-        # Never overwrite an existing asset or mix unsigned files into signed workflows.
+        # Never overwrite an existing asset or publish an unsigned macOS fallback.
         run: gh release upload "$RELEASE_TAG" distribution/* --repo "$GITHUB_REPOSITORY"
