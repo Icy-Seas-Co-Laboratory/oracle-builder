@@ -97,6 +97,78 @@ assembly. Release resource preflight verifies that Node runs and Python imports
 Oracle from inside the private prefix. Its explicit development bypass is not
 accepted in CI.
 
+### Signed macOS beta
+
+Outside the Mac App Store, use a valid **Developer ID Application** identity.
+Build without Tauri's generic signing pass, then use the Oracle signer so the
+private Node, CPython, TensorFlow, NumPy, and other native leaves are signed
+explicitly before the outer app. The identity can be its exact keychain name or
+SHA-1 fingerprint; `APPLE_SIGNING_IDENTITY` is used when `--identity` is
+omitted. Never put an exported certificate, its password, or a notarization key
+in the repository.
+
+```bash
+npm run build --prefix apps/desktop -- --no-sign
+export APPLE_SIGNING_IDENTITY="Developer ID Application: …"
+mkdir -p dist/desktop-signed/macos
+python scripts/sign_macos_desktop.py \
+  --app "apps/desktop/src-tauri/target/release/bundle/macos/Oracle Builder.app" \
+  --dmg-output "dist/desktop-signed/macos/Oracle Builder_0.3.0_aarch64.dmg"
+```
+
+The signer does not use `codesign --deep`. It discovers and signs every Mach-O
+leaf with hardened runtime and a secure timestamp, grants only
+`com.apple.security.cs.allow-jit` to the Node and Python process executables,
+then signs and verifies the app. The Tauri host and native libraries have no
+entitlements. In particular, release artifacts must not contain
+`get-task-allow`, disabled library validation or executable-page protection,
+DYLD-environment access, or unsigned-executable-memory permission. The command
+then rebuilds the read-only DMG from that verified app and signs the DMG. Do not
+run Tauri bundling again afterward: it would replace the app or DMG that was
+actually verified. The signed output must stay outside Tauri's generated
+`bundle/dmg` and `bundle/share` support trees; the example `dist/` directory is
+the release staging boundary.
+
+Before notarization, run the packaged-runtime smoke against the signed app and
+launch a fresh private runtime. Re-run the signer with `--verify-only`; this is
+also the check that runtime imports did not write bytecode into the sealed app.
+The smoke redirects Keras, Matplotlib, and other caches outside the bundle.
+
+```bash
+python scripts/test_packaged_desktop_runtime.py \
+  --python "apps/desktop/src-tauri/target/release/bundle/macos/Oracle Builder.app/Contents/Resources/resources/python-runtime/bin/python"
+python scripts/sign_macos_desktop.py \
+  --app "apps/desktop/src-tauri/target/release/bundle/macos/Oracle Builder.app" \
+  --verify-only
+```
+
+Begin notarization only after app signing and runtime acceptance checks.
+Use an App Store Connect API key or an Apple-ID app-specific password through a
+CI secret store, or a local `notarytool` keychain profile. The command archives
+and submits the signed app first, reviews its accepted notary log, and staples
+and assesses the app. Only then does it build and sign the DMG from that exact
+stapled app. It submits and staples the DMG without rebuilding it, mounts it,
+and requires offline ticket validation and Gatekeeper acceptance for both the
+embedded app and the outer DMG. A pre-notarization `spctl` result of
+`Unnotarized Developer ID` is expected; any invalid-signature or rejected-code
+result is not. See Apple's
+[notarization requirements](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution),
+[nested-code signing guidance](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/),
+and [JIT entitlement reference](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-jit),
+plus [Tauri's macOS signing guide](https://v2.tauri.app/distribute/sign/macos/).
+
+The signing command performs that submission only when `--notarize` is
+explicit. Use either `--notary-keychain-profile PROFILE`, or all three API-key
+arguments: `--notary-api-key-path`, `--notary-api-key-id`, and
+`--notary-api-issuer`. The equivalent environment variables are
+`APPLE_NOTARY_KEYCHAIN_PROFILE`, or Tauri's `APPLE_API_KEY_PATH`,
+`APPLE_API_KEY`, and `APPLE_API_ISSUER`. The two authentication methods are
+mutually exclusive. The private `.p8` contents are never command output or a
+repository input. After Apple reports `Accepted`, the command staples and
+validates both artifacts and writes a sibling `.dmg.notary.json` record with
+the two submission IDs, accepted logs, CDHash, and pre/post-staple hashes. It
+contains no authentication material.
+
 Release CI stages an official, checksum-verified Node executable and its license
 files with `scripts/prepare_desktop_node.py`, then bundles the production GUI,
 Node, and isolated portable Python runtime as Tauri resources. The GUI proxy is loopback
@@ -150,7 +222,15 @@ Implemented and exercised locally:
 - The bundled CPU TensorFlow 2.18.1/Keras runtime trained a tiny model and produced finite predictions; loss fell from 5.294918 to 0.017579. This does not qualify a complete scientific training/publication workflow or any GPU.
 - Focused runtime/admission/security tests passed (76 tests); focused packaged-assets/orchestration tests passed (109 tests).
 - Two final production gateway checks passed using staged Node copied outside the checkout, including large streamed upload and response behavior, bootstrap/session/origin checks, credential/hop-header stripping, redirect refusal, and occupied-IPv6-port refusal.
-- A current macOS application bundle and DMG were built successfully (approximately 1.63 GiB and 424.99 MiB, respectively). This demonstrates local assembly only; it is not signing, notarization, or cross-platform launch qualification.
+- The current 1.7 GiB macOS app and 419 MiB DMG have Developer ID Application
+  signatures, hardened runtime, and secure timestamps. All 412 Mach-O leaves
+  share the release Team ID. Only the Node and three Python process hosts have
+  `allow-jit`; all other entitlements are empty. Signed Node, the 39 packaged
+  runtime tests, CPU TensorFlow training, a fresh private-service start/stop,
+  and native host launch passed. Strict verification still passed afterward.
+  The mounted DMG app CDHash matched the source app; the DMG SHA-256 is
+  `0a075b6e4094c5bc1758940755b5e1c3d215f81742c7576086ff58a8534a26fb`.
+  Apple notarization and clean-host Gatekeeper acceptance remain outstanding.
 - The current packaged native Save protocol passed chooser cancellation and a successful save to a path containing spaces and Unicode. The saved archive was 2,113,692 bytes with 30 entries, including the sealed manifest; its 2 MiB payload matched the source checksum, and the workspace stayed responsive. Nine frontend adapter regressions pass. Acceptance fixed SvelteKit click-listener ordering and permitted the required binary IPC sources in the authenticated private gateway's HTTP CSP; the staged gateway regression failed before the CSP fix and passed afterward.
 - Training-catalog selection now updates revision identity and download/training targets together. A compiled-Svelte DOM regression and the packaged macOS WebView verified selection of a second family. Its frozen PNG SQLite was saved through the native dialog, selected and uploaded by Pelagia Client, and reimported by Pelagia Server with 0 new / 3 reused ROIs. The saved and received 618,496 bytes matched the frozen source SHA-256 `9372f2fd655a346472815f25938d18922fdbeeb4b53424bced6d52285e98ccba`.
 - A throttled loopback fixture verified native cancellation after 64 KiB had
@@ -171,11 +251,12 @@ leaving it unknown, and the Docker test inspects the preflight command rather
 than the later run command. The implicated implementation and tests are unchanged
 by the desktop patch. These results remain validation limits, not waived failures.
 
-Not yet release-qualified: signed/notarized installers, launch of a packaged
-bundle on all three operating systems, Linux desktop/tray variants, fresh-host
+Not yet release-qualified: notarized macOS and signed Windows installers,
+packaged launch on Windows and Linux, Linux desktop/tray variants, fresh-host
 CPU/Metal/CUDA model execution, full WebView visual/accessibility verification,
 and service restart/recovery under real scientific workloads. In particular,
 the figure-preview interaction has not been exercised with a real artifact
-figure in a packaged WebView. Windows and Linux builds/launches, platform
-signing, and a full scientific training/publication workflow remain open.
+figure in a packaged WebView. Windows and Linux builds/launches, Windows
+signing, macOS notarization, and a full scientific training/publication
+workflow remain open.
 Windows local GPU training remains WSL2-only until separately qualified.

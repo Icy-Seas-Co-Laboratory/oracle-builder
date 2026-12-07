@@ -100,6 +100,7 @@ jobs:
         with:
           name: oracle-builder-desktop-${{ matrix.node_target }}
           retention-days: 14
+          include-hidden-files: true
           path: |
             apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
             apps/desktop/src-tauri/target/release/bundle/deb/*.deb
@@ -116,5 +117,6 @@ jobs:
           name: oracle-builder-${{ matrix.node_target }}-acceptance-diagnostics-${{ github.sha }}
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true
           path: |
             .desktop-install-smoke/oracle/**
