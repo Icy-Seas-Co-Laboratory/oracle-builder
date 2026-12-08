@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/web-paths';
 import type { RecordValue } from '$lib/api';
 
 export type CatalogQuery = {
@@ -9,7 +10,7 @@ export type CatalogQuery = {
 };
 
 async function call<T>(path: string, options: RequestInit = {}): Promise<T> {
-	const response = await fetch(`/api${path}`, {
+	const response = await fetch(apiPath(path), {
 		...options,
 		headers: { 'content-type': 'application/json', ...options.headers }
 	});

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { previewPath } from '$lib/web-paths';
 	import { tick } from 'svelte';
 	import { api, type RecordValue } from '$lib/api';
 	import { formatNumber } from '$lib/number-format';
@@ -118,7 +119,7 @@
 			<div><p class="eyebrow">ARTIFACT FIGURE</p><h2 id="evidence-preview-title">{display(preview.name)}</h2></div>
 			<button class="icon-button" type="button" aria-label="Close figure preview" on:click={closePreview}>×</button>
 		</header>
-		<div class="evidence-preview-body"><img src={String(preview.url)} alt={display(preview.name)} /></div>
+		<div class="evidence-preview-body"><img src={previewPath(String(preview.url))} alt={display(preview.name)} /></div>
 		<footer class="evidence-preview-actions"><button type="button" class="secondary small" on:click={closePreview}>Close</button></footer>
 	</dialog>
 {/if}

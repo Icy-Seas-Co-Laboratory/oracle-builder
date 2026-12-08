@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { previewPath } from '$lib/web-paths';
 	import { api, type RecordValue } from '$lib/api';
 	import EmptyState from '$lib/EmptyState.svelte';
 
@@ -22,7 +23,7 @@
 	const summary = () => record(detail?.info) ?? record(detail?.dataset) ?? detail;
 	const counts = () => record(detail?.counts) ?? record(summary()?.counts) ?? record(summary()?.statistics) ?? {};
 	const splits = () => record(summary()?.splits) ?? record(summary()?.split_counts) ?? {};
-	const previewUrl = (sample: RecordValue) => String(sample.preview_url ?? sample.image_url ?? sample.url ?? '');
+	const previewUrl = (sample: RecordValue) => previewPath(String(sample.preview_url ?? sample.image_url ?? sample.url ?? ''));
 	const previewLabel = (sample: RecordValue) => display(sample.label ?? sample.class_name ?? sample.target ?? sample.uuid);
 
 	async function load(id: string) {

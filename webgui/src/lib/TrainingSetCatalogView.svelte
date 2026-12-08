@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { previewPath } from '$lib/web-paths';
 	import { onMount } from 'svelte';
 	import { api, type RecordValue } from '$lib/api';
 	import EmptyState from '$lib/EmptyState.svelte';
@@ -43,7 +44,7 @@
 	const distribution = (): RecordValue[] => { const max = balance().max || 1; return [...classes()].sort((a, b) => number(b.item_count) - number(a.item_count)).slice(0, 8).map((item) => ({ ...asRecord(item), width: Math.max(3, (number(item.item_count) / max) * 100) })); };
 	const sampleSplit = () => display(detail?.split ?? asRecord(detail?.entry).split ?? selectedEntry?.split ?? asRecord(selectedEntry?.dataset_info).split ?? 'Recorded dataset sample');
 	const sampleStrategy = () => label ? `Filtered to ${label}` : 'Unfiltered catalog sample';
-	const previewUrl = (sample: RecordValue) => String(sample.preview_url ?? sample.image_url ?? '');
+	const previewUrl = (sample: RecordValue) => previewPath(String(sample.preview_url ?? sample.image_url ?? ''));
 	const matches = (entry: RecordValue) => [entry.name, entry.training_set_family, entry.training_set_version, entry.relative_path, catalogDatasetId(entry), ...asRecords(entry.classes).map((item) => item.name)].join(' ').toLowerCase().includes(query.toLowerCase());
 	function bundles(status: 'frozen' | 'unfrozen'): Bundle[] {
 		const grouped = new Map<string, Bundle>();

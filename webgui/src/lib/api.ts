@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/web-paths';
 export type RecordValue = Record<string, unknown>;
 export type ApiRequestOptions = Pick<RequestInit, 'signal'>;
 export type UploadProgress = { transferredBytes: number; totalBytes: number };
@@ -10,7 +11,7 @@ async function request<T>(path: string, options: RequestInit = {}, timeoutMs = 1
 	const controller = new AbortController();
 	const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
-        const response = await fetch(`/api${path}`, {
+        const response = await fetch(apiPath(path), {
             ...options,
             signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
             headers: { 'content-type': 'application/json', ...options.headers }
@@ -107,7 +108,7 @@ export const api = {
 	fileRoots: () => request<{ roots: RecordValue[] }>('/v1/files/roots'),
 	files: (root: string, path = '') => request<RecordValue>(`/v1/files?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`),
 	upload: async (kind: 'datasets' | 'configs' | 'models', file: File): Promise<RecordValue> => {
-		const response = await fetch(`/api/v1/uploads/${kind}/${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'content-type': file.type || 'application/octet-stream' }, body: file });
+		const response = await fetch(apiPath(`/v1/uploads/${kind}/${encodeURIComponent(file.name)}`), { method: 'POST', headers: { 'content-type': file.type || 'application/octet-stream' }, body: file });
 		if (!response.ok) {
 			const body = await response.json().catch(() => ({}));
 			throw new Error(String(body.detail ?? `${response.status} ${response.statusText}`));
@@ -145,7 +146,7 @@ export const api = {
 		try {
 			while (offset < file.size) {
 				const end = Math.min(offset + chunkSize, file.size);
-				const response = await fetch(`/api/v1/uploads/sessions/${encodeURIComponent(uploadId)}/part`, {
+				const response = await fetch(apiPath(`/v1/uploads/sessions/${encodeURIComponent(uploadId)}/part`), {
 					method: 'PUT',
 					headers: {
 						'content-type': file.type || 'application/octet-stream',
@@ -168,8 +169,8 @@ export const api = {
 			throw error;
 		}
 	},
-	datasetDownloadUrl: (id: string) => `/api/v1/datasets/${encodeURIComponent(id)}:download`,
-	artifactDownloadUrl: (id: string) => `/api/v1/artifacts/${encodeURIComponent(id)}:download`,
+	datasetDownloadUrl: (id: string) => apiPath(`/v1/datasets/${encodeURIComponent(id)}:download`),
+	artifactDownloadUrl: (id: string) => apiPath(`/v1/artifacts/${encodeURIComponent(id)}:download`),
 	// Batch inference is an Orchestrator-owned WorkUnit.  The browser never
 	// addresses a worker or chooses a worker-local model/data path.
 	inferenceRuns: () => request<{ inference_runs: RecordValue[] }>('/v1/inference-runs'),
@@ -177,7 +178,7 @@ export const api = {
 	createInferenceRun: (body: RecordValue) => request<RecordValue>('/v1/inference-runs', { method: 'POST', body: JSON.stringify(body) }),
 	startInferenceRun: (id: string) => request<RecordValue>(`/v1/inference-runs/${encodeURIComponent(id)}:start`, { method: 'POST' }),
 	cancelInferenceRun: (id: string) => request<RecordValue>(`/v1/inference-runs/${encodeURIComponent(id)}:cancel`, { method: 'POST' }),
-	inferenceDownloadUrl: (id: string) => `/api/v1/inference-runs/${encodeURIComponent(id)}:download`,
+	inferenceDownloadUrl: (id: string) => apiPath(`/v1/inference-runs/${encodeURIComponent(id)}:download`),
 	posthocRuns: () => request<{ posthoc_runs: RecordValue[] }>('/v1/posthoc-runs'),
 	posthocRun: (id: string) => request<{ posthoc_run: RecordValue }>(`/v1/posthoc-runs/${encodeURIComponent(id)}`),
 	createPosthocRun: (body: RecordValue) => request<{ posthoc_run: RecordValue }>('/v1/posthoc-runs', { method: 'POST', body: JSON.stringify(body) }),

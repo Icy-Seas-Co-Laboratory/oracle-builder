@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { asset } from '$app/paths';
 	import { onMount } from 'svelte';
 	import TransientBanner from '$lib/TransientBanner.svelte';
 	import { api, type RecordValue } from '$lib/api';
@@ -144,7 +145,7 @@
 
 <div class="app-shell">
 	<aside class="app-sidebar">
-		<button class="brand" on:click={() => navigate('models')} aria-label="Oracle Builder home"><img class="brand-mark" src="/brand/oracle-builder-mark.webp" alt="" /><span><strong>Oracle Builder</strong><small>Scientific model workspace</small></span></button>
+		<button class="brand" on:click={() => navigate('models')} aria-label="Oracle Builder home"><img class="brand-mark" src={asset('/brand/oracle-builder-mark.webp')} alt="" /><span><strong>Oracle Builder</strong><small>Scientific model workspace</small></span></button>
 		<div class="sidebar-group"><nav class="workflow-nav" aria-label="Primary navigation">{#each navigationGroups as group}<p class="nav-label">{group.label}</p>{#each group.pages as pageId}{@const page = pageMeta.find((item) => item.id === pageId)!}<button class:active={activePage === page.id} on:click={() => navigate(page.id)}><span class="nav-step">{page.number}</span><span><strong>{page.title}</strong><small>{page.detail}</small></span>{#if page.id === 'models' && artifacts.length}<i>{artifacts.length}</i>{:else if page.id === 'queue' && activeJobCount}<i>{activeJobCount}</i>{/if}</button>{/each}{/each}</nav></div>
 		<div class="sidebar-context"><p class="nav-label">SYSTEM</p><dl><div><dt>Models</dt><dd>{artifacts.length}</dd></div><div><dt>Frozen data</dt><dd>{datasets.filter((dataset) => dataset.lifecycle === 'frozen').length}</dd></div><div><dt>Active jobs</dt><dd>{activeJobCount}</dd></div></dl></div>
 		<div class="sidebar-bottom"><div class="side-foot"><span class:offline={!serviceReady} class="pulse"></span>{loading ? 'Updating workspace…' : serviceReady ? 'Control plane connected' : 'Control plane unavailable'}<button class="server-logs-button" on:click={openServerLogs}>Service logs</button></div></div>

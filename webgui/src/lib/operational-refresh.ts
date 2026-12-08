@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/web-paths';
 /**
  * A single operational refresh loop for the workspace.  Server-sent events are
  * opportunistic: older orchestrators simply return an error and polling remains
@@ -86,7 +87,7 @@ export class OperationalRefreshCoordinator {
 	private connectEvents() {
 		if (this.stopped || this.eventSource || typeof EventSource === 'undefined') return;
 		try {
-			const source = new EventSource('/api/v1/events');
+			const source = new EventSource(apiPath('/v1/events'));
 			this.eventSource = source;
 			const refreshFromEvent = () => {
 				// A burst of events maps to one in-flight refresh. Subscribers are
