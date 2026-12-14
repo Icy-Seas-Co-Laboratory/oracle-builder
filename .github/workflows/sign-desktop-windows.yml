@@ -83,61 +83,50 @@ jobs:
       - name: Build and check unsigned application without bundling
         env: { ORACLE_DESKTOP_NODE: apps/desktop/resources/node.exe }
         run: npm ci --prefix apps/desktop && npm run build --prefix apps/desktop -- --no-bundle
-      - name: Configure SSL.com eSigner CKA and certificate store
+      - uses: Icy-Seas-Co-Laboratory/IcySeasCourier/.github/actions/setup-windows-signing@cb29ce57b984a481d5c949228f45e898009f6ef9
+      - name: Configure SSL.com CodeSignTool release identity
         shell: pwsh
+        env:
+          ESIGNER_MODE: ${{ vars.ESIGNER_MODE }}
+          WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT }}
+          WINDOWS_SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          if ($env:ESIGNER_MODE -cne "PROD") { throw "Only eSigner PROD is allowed for signed distributions." }
+          if ($env:WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT -notmatch '^[a-fA-F0-9]{40}$') {
+            throw "Set WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT to the production certificate's SHA-1 thumbprint."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_PUBLISHER) -or $env:WINDOWS_SIGNING_PUBLISHER -match "[\r\n]") {
+            throw "Set WINDOWS_SIGNING_PUBLISHER to the certificate's publisher."
+          }
+          "WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT=$env:WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" >> $env:GITHUB_ENV
+          "WINDOWS_SIGNING_PUBLISHER=$env:WINDOWS_SIGNING_PUBLISHER" >> $env:GITHUB_ENV
+          "ESIGNER_MODE_EFFECTIVE=PROD" >> $env:GITHUB_ENV
+      - name: Pre-sign unsigned bundled payload executables
         env:
           ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME }}
           ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD }}
           ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
-          ESIGNER_MODE: ${{ vars.ESIGNER_MODE }}
-          ESIGNER_CKA_ZIP_SHA256: ${{ vars.ESIGNER_CKA_ZIP_SHA256 }}
-          WINDOWS_SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          foreach ($name in "ESIGNER_USERNAME", "ESIGNER_PASSWORD", "ESIGNER_TOTP_SECRET", "ESIGNER_CKA_ZIP_SHA256", "WINDOWS_SIGNING_PUBLISHER") { if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "$name is required." } }
-          if ($env:ESIGNER_MODE -cne "PROD") { throw "Only eSigner PROD is allowed for signed distributions." }
-          if ($env:WINDOWS_SIGNING_PUBLISHER -match "[\r\n]") { throw "WINDOWS_SIGNING_PUBLISHER must not contain CR/LF." }
-          if ($env:ESIGNER_CKA_ZIP_SHA256 -notmatch "^[A-Fa-f0-9]{64}$") { throw "ESIGNER_CKA_ZIP_SHA256 must be SHA-256." }
-          $work = Join-Path $env:RUNNER_TEMP "oracle-builder-esigner"; $install = Join-Path $work "cka"; $zip = Join-Path $work "eSignerCKA.zip"
-          New-Item -ItemType Directory -Force -Path $work | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/SSLcom/eSignerCKA/releases/download/v1.0.6/SSL.COM-eSigner-CKA_1.0.6.zip" -OutFile $zip
-          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ine $env:ESIGNER_CKA_ZIP_SHA256) { throw "eSigner CKA archive digest mismatch." }
-          Expand-Archive -LiteralPath $zip -DestinationPath $work -Force
-          $installer = @(Get-ChildItem -Path $work -Filter "*.exe" -File -Recurse); if ($installer.Count -ne 1) { throw "Expected exactly one eSigner CKA installer; found $($installer.Count)." }
-          $process = Start-Process -FilePath $installer[0].FullName -ArgumentList @("/CURRENTUSER", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DIR=$install") -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "eSigner CKA installation failed with exit code $($process.ExitCode)." }
-          $tool = Join-Path $install "eSignerCKATool.exe"; if (!(Test-Path -LiteralPath $tool)) { throw "eSigner CKA tool is missing." }
-          "ESIGNER_CKA_TOOL=$tool" >> $env:GITHUB_ENV; "ESIGNER_CKA_WORK=$work" >> $env:GITHUB_ENV
-          $key = Join-Path $install "master.key"
-          & $tool config -mode product -user $env:ESIGNER_USERNAME -pass $env:ESIGNER_PASSWORD -totp $env:ESIGNER_TOTP_SECRET -key $key -r; if ($LASTEXITCODE -ne 0) { throw "eSigner config failed." }
-          & $tool unload; if ($LASTEXITCODE -ne 0) { throw "eSigner initial unload failed." }
-          & $tool load; if ($LASTEXITCODE -ne 0) { throw "eSigner load failed." }
-          $certificates = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert); if ($certificates.Count -ne 1) { throw "Expected exactly one eSigner code-signing certificate; found $($certificates.Count)." }
-          "WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT=$($certificates[0].Thumbprint)" >> $env:GITHUB_ENV
-          "WINDOWS_SIGNING_PUBLISHER=$env:WINDOWS_SIGNING_PUBLISHER" >> $env:GITHUB_ENV
-          "ESIGNER_MODE_EFFECTIVE=PROD" >> $env:GITHUB_ENV
-      - name: Pre-sign unsigned bundled payload executables
         run: python scripts/sign_windows_desktop.py --mode presign-payload --payload-root apps/desktop/resources --certificate-thumbprint "$WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" --expected-publisher "$WINDOWS_SIGNING_PUBLISHER" --proof desktop-signing-evidence/oracle-payload.json
       - name: Configure Tauri signing for main executable and embedded uninstaller
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"; $path = "apps/desktop/src-tauri/tauri.conf.json"; $config = Get-Content -Raw $path | ConvertFrom-Json -AsHashtable
+          $path = "apps/desktop/src-tauri/tauri.conf.json"
+          $config = Get-Content -Raw $path | ConvertFrom-Json -AsHashtable
           if ($null -eq $config.bundle.windows) { $config.bundle.windows = @{} }
-          $config.bundle.windows.certificateThumbprint = $env:WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT; $config.bundle.windows.digestAlgorithm = "sha256"; $config.bundle.windows.timestampUrl = "http://ts.ssl.com"; $config.bundle.windows.tsp = $true
+          $config.bundle.windows.signCommand = @{ cmd = "node"; args = @($env:WINDOWS_SIGNER, "%1") }
           $config | ConvertTo-Json -Depth 100 | Set-Content -NoNewline $path
+          $appDirectory = Split-Path -Parent (Resolve-Path -LiteralPath $path)
+          "WINDOWS_SIGN_CAPTURE_INPUT=$(Join-Path $appDirectory 'target/release/oracle-builder-desktop.exe')" >> $env:GITHUB_ENV
+          "WINDOWS_SIGN_CAPTURE_OUTPUT=$(Join-Path $env:RUNNER_TEMP 'signed-main.exe')" >> $env:GITHUB_ENV
       - name: Bundle signed NSIS installer from validated binary
-        env: { ORACLE_DESKTOP_NODE: apps/desktop/resources/node.exe }
+        env:
+          ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME }}
+          ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD }}
+          ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
+          ORACLE_DESKTOP_NODE: apps/desktop/resources/node.exe
         run: node scripts/desktop_tauri_build.mjs apps/desktop bundle --bundles nsis
       - name: Verify signed staged executable inventory
-        run: python scripts/sign_windows_desktop.py --mode verify-release --presign-proof desktop-signing-evidence/oracle-payload.json --payload-root apps/desktop/resources --main-exe apps/desktop/src-tauri/target/release/oracle-builder-desktop.exe --installer-directory apps/desktop/src-tauri/target/release/bundle/nsis --certificate-thumbprint "$WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" --expected-publisher "$WINDOWS_SIGNING_PUBLISHER" --proof desktop-signing-evidence/oracle-release.json
-      - name: Unload eSigner and remove signing session before candidate execution
-        if: always()
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ($env:ESIGNER_CKA_TOOL) { & $env:ESIGNER_CKA_TOOL unload; if ($LASTEXITCODE -ne 0) { throw "eSigner unload failed." } }
-          if ($env:ESIGNER_CKA_WORK) { Remove-Item -LiteralPath $env:ESIGNER_CKA_WORK -Recurse -Force -ErrorAction SilentlyContinue }
-          Remove-Item Env:ESIGNER_USERNAME,Env:ESIGNER_PASSWORD,Env:ESIGNER_TOTP_SECRET -ErrorAction SilentlyContinue
+        run: python scripts/sign_windows_desktop.py --mode verify-release --presign-proof desktop-signing-evidence/oracle-payload.json --payload-root apps/desktop/resources --main-exe "$WINDOWS_SIGN_CAPTURE_OUTPUT" --installer-directory apps/desktop/src-tauri/target/release/bundle/nsis --certificate-thumbprint "$WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" --expected-publisher "$WINDOWS_SIGNING_PUBLISHER" --proof desktop-signing-evidence/oracle-release.json
       - name: Verify installed signed executable inventory before launch
         run: python scripts/sign_windows_desktop.py --mode verify-installed --release-proof desktop-signing-evidence/oracle-release.json --installer-directory apps/desktop/src-tauri/target/release/bundle/nsis --install-root "$RUNNER_TEMP/oracle-signed-$GITHUB_RUN_ID" --app-exe oracle-builder-desktop.exe --certificate-thumbprint "$WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT" --expected-publisher "$WINDOWS_SIGNING_PUBLISHER" --proof desktop-signing-evidence/oracle-installed.json
       - name: Smoke signed installed NSIS package

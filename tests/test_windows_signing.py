@@ -64,16 +64,18 @@ def test_signing_workflow_preflights_protected_environment() -> None:
     assert "DESKTOP_RELEASE_POLICY_ATTESTATION" not in workflow
 
 
-def test_signing_workflow_builds_before_loading_hsm_and_only_bundles_while_loaded() -> None:
+def test_signing_workflow_builds_before_using_signing_credentials() -> None:
     workflow = Path(".github/workflows/sign-desktop-windows.yml").read_text(encoding="utf-8")
     build = workflow.index("Build and check unsigned application without bundling")
-    load = workflow.index("Configure SSL.com eSigner CKA and certificate store")
+    load = workflow.index("Configure SSL.com CodeSignTool release identity")
     bundle = workflow.index("Bundle signed NSIS installer from validated binary")
-    unload = workflow.index("Unload eSigner and remove signing session before candidate execution")
-    assert build < load < bundle < unload
+    verify = workflow.index("Verify signed staged executable inventory")
+    assert build < load < bundle < verify
     assert "--no-bundle" in workflow[build:load]
-    assert " bundle --bundles nsis" in workflow[bundle:unload]
-    assert " build --bundles nsis" not in workflow[load:unload]
+    assert " bundle --bundles nsis" in workflow[bundle:verify]
+    assert " build --bundles nsis" not in workflow[load:verify]
+    assert "ESIGNER_PASSWORD" not in workflow[:load] + workflow[verify:]
+    assert '--main-exe "$WINDOWS_SIGN_CAPTURE_OUTPUT"' in workflow[verify:]
     configs = list(Path("apps").glob("desktop*/src-tauri/tauri.conf.json"))
     assert configs
     for config in configs:

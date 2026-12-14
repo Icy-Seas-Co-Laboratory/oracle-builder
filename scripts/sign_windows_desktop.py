@@ -35,7 +35,7 @@ def require_release_runner() -> None:
 def normalized_thumbprint(value: str) -> str:
     result = value.replace(" ", "").upper()
     if len(result) != 40 or any(character not in "0123456789ABCDEF" for character in result):
-        fail("A SHA-1 CurrentUser certificate thumbprint is required.")
+        fail("A SHA-1 signing certificate thumbprint is required.")
     return result
 
 
@@ -162,7 +162,7 @@ def sign_unsigned_payload(path: Path, thumbprint: str, publisher: str, tool: Pat
     if before["status"] != "NotSigned":
         fail(f"Payload executable {path.name} has invalid or tampered signature status {before['status']!r}.")
     detached = break_hardlink(path)
-    run([str(tool), "sign", "/fd", "SHA256", "/tr", TIMESTAMP_URL, "/td", "SHA256", "/sha1", thumbprint, str(path)])
+    run(["node", os.environ["WINDOWS_SIGNER"], str(path)])
     after = expected_our_signature(path, thumbprint, publisher, tool)
     return {"relative_path": str(path.relative_to(root)), "action": "signed_unsigned_payload", "hardlink_broken": detached, "before": before, "after": after, "sha256": sha256(path)}
 

@@ -19,20 +19,14 @@ organization policy.
 | Secret | `ESIGNER_PASSWORD` | SSL.com eSigner account password |
 | Secret | `ESIGNER_TOTP_SECRET` | eSigner automation TOTP secret, not a one-time code |
 | Variable | `ESIGNER_MODE` | Exactly `PROD`; sandbox signing is not a distribution path |
-| Variable | `ESIGNER_CKA_ZIP_SHA256` | SHA-256 from SSL.com’s pinned v1.0.6 CKA release archive |
-| Variable | `WINDOWS_SIGNING_PUBLISHER` | Expected non-newline subject fragment for the release certificate |
+| Variable | `WINDOWS_SIGNING_CERTIFICATE_THUMBPRINT` | SHA-1 thumbprint of the production signing certificate |
+| Variable | `WINDOWS_SIGNING_PUBLISHER` | Expected subject fragment for the production certificate |
 
-The pinned CKA archive URL is an SSL.com-published GitHub release asset. GitHub
-does not supply an independently authenticated checksum for that asset, so the
-operator must obtain the SHA-256 out of band from SSL.com support or a signed
-provider communication before placing it in the protected environment. The
-workflow verifies that pinned value before extraction; it does not treat an
-arbitrary repository variable as provider authentication.
-
-The workflow installs eSigner CKA on the temporary runner, loads the certificate
-into the **CurrentUser** certificate store, and passes its thumbprint to Tauri
-and SignTool. Private key material remains hardware/cloud-backed; it is never
-exported, copied into the repository, written to an artifact, or printed.
+The pinned Courier signing action verifies the SSL.com CodeSignTool archive before
+extracting it. The workflow uses the account's single enrolled signing credential
+to request signatures and uses Windows SignTool and PowerShell to verify the
+publisher, thumbprint, and timestamp. Signing credentials are provided only to the
+payload-signing and bundling steps.
 Before any job references the environment, a read-only preflight uses the
 workflow token’s `Actions: read` permission to require that `desktop-release`
 already exists and has exactly one custom deployment branch policy naming the
@@ -40,7 +34,7 @@ default branch.
 This prevents a missing environment from being implicitly created by a signing
 job reference.
 Missing credentials, an invalid mode, archive-digest mismatch, an unexpected
-certificate count, missing SignTool, or a failed signature check stop the
+certificate, missing SignTool, or a failed signature check stop the
 release job. There is no unsigned fallback in this workflow.
 
 ## What is signed and verified
@@ -52,23 +46,18 @@ before signing, so an in-place mutation cannot alter a uv-managed cache. Invalid
 or tampered signatures fail closed.
 
 The complete frontend, resource validation, `beforeBuildCommand`, and Rust
-application build run first with `tauri build --no-bundle`, before the eSigner
-session is loaded. While the HSM is loaded, the workflow only signs the staged
-child executables, applies the signing configuration, and invokes Tauri’s
-bundle-only command for NSIS. The pinned Tauri 2.13.0 `bundle` command consumes
+application build run first with `tauri build --no-bundle`, before the workflow uses signing credentials. The workflow then signs the staged
+child executables and invokes Tauri’s bundle-only command for NSIS. The pinned Tauri 2.13.0 `bundle` command consumes
 the already-built application and does not rerun `beforeBuildCommand`; this
 application does not define a `beforeBundleCommand`.
 
-Tauri receives the certificate thumbprint, SHA-256 digest selection, SSL.com
-RFC 3161 timestamp URL, and `tsp=true` before it builds. This signs the main
-application executable and the NSIS embedded uninstaller while the installer is
-created; they are not post-signed after an unsigned copy has been embedded.
-After build, SignTool verifies the main EXE and installer against the exact
-selected certificate thumbprint, expected publisher, and RFC 3161 timestamp.
-It records SHA-256 digests, signer/timestamp metadata, effective `PROD` mode,
-source SHA, and an inventory hash in non-secret proof JSON. eSigner is unloaded
-and its temporary session/master-key directory is removed before the installer
-or application is executed. Release verification consumes the pre-sign proof
+Tauri invokes CodeSignTool while building the NSIS package. The signing helper
+retains the exact signed main executable because Tauri restores the unsigned
+build output after bundling. The installer includes the signed main executable
+and uninstaller. SignTool verifies the main executable and installer against the
+selected certificate thumbprint, expected publisher, and timestamp. The workflow
+records SHA-256 digests, signer and timestamp metadata, effective `PROD` mode,
+source SHA, and the inventory hash in proof JSON. Release verification consumes the pre-sign proof
 and requires every staged child path, hash, and own-signature/vendor-signature
 classification to remain unchanged. Before the installer is ever executed, its
 current hash and exact release-certificate signature must match that bound
@@ -88,8 +77,8 @@ by CI.
 ## Operator checklist
 
 1. Confirm the SSL.com certificate is issued, validated, and enrolled with
-   eSigner CKA; copy SSL.com’s v1.0.6 archive SHA-256 into the protected
-   environment variable.
+   eSigner. Set the certificate thumbprint and publisher in the protected
+   environment.
 2. Configure protected environment secrets rather than repository-level
    secrets, restrict deployment to the default branch, and add reviewer rules
    only when required by organization policy.
