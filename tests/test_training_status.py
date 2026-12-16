@@ -78,20 +78,17 @@ def test_status_retains_validation_metrics_and_metric_history_between_epochs():
     assert callback._history["loss"] == [1.0]
 
 
-def test_status_distinguishes_first_batch_loading_from_optimizer_execution():
+def test_status_tracks_epoch_progress_without_recording_batch_events():
     callback = RichTrainingStatusCallback(phase="Classification", epochs=1, display="off")
-    callback.set_params({"steps": 1})
+    callback.set_params({"steps": 100})
     callback.on_epoch_begin(0)
-    assert callback._batch_status == "Preparing first batch"
+    for batch in range(100):
+        callback.on_train_batch_end(batch, {"loss": 1})
 
-    callback.on_input_batch_loading(0)
-    assert callback._batch_status == "Loading batch 1 from input pipeline"
-
-    callback.on_train_batch_begin(0)
-    assert callback._batch_status == "Computing first optimizer update (initial shape may compile)"
-
-    callback.on_train_batch_end(0)
-    assert callback._batch_status == "Completed batch 1"
+    snapshot = callback._status_snapshot()
+    assert snapshot["progress"]["completed_batches"] == 100
+    assert [event["message"] for event in snapshot["events"]] == ["Training epoch started"]
+    assert snapshot["history"] == []
 
 
 def test_sparkline_and_direction_make_static_and_changing_metrics_visible():
@@ -101,16 +98,15 @@ def test_sparkline_and_direction_make_static_and_changing_metrics_visible():
     assert _trend([0.6, 0.5]) == "↘"
 
 
-def test_rich_board_prioritizes_live_and_completed_metrics_over_an_empty_metric_table():
+def test_rich_board_displays_completed_epoch_and_validation_metrics():
     callback = RichTrainingStatusCallback(phase="SSL", epochs=1, display="off")
-    callback._batch_metrics = {"loss": 1.2, "accuracy": 0.7}
     callback._latest_validation = {"val_loss": 1.3, "val_accuracy": 0.6}
-    callback._metrics = {"loss": 1.1, "val_loss": 1.3}
+    callback._last_completed_epoch_metrics = {"loss": 1.1, "val_loss": 1.3}
 
     board = callback._board()
     metrics = board.renderable.renderables[2]
 
-    assert len(metrics.rows) == 3
+    assert len(metrics.rows) == 2
     assert metrics.row_styles == ["", "on grey15"]
 
 
@@ -126,7 +122,7 @@ def test_status_exposes_post_epoch_analysis_progress():
     assert callback._external_summary() is None
 
 
-def test_status_writes_versioned_atomic_web_snapshot_with_transient_batch_metrics(tmp_path):
+def test_status_writes_versioned_atomic_web_snapshot_with_epoch_metrics_only(tmp_path):
     status_path = tmp_path / "training-status.json"
     callback = RichTrainingStatusCallback(
         phase="Classification",
@@ -148,13 +144,12 @@ def test_status_writes_versioned_atomic_web_snapshot_with_transient_batch_metric
     assert snapshot["progress"] == {
         "epoch": 1,
         "total_epochs": 2,
+        "completed_epochs": None,
         "completed_batches": 1,
         "total_batches": 4,
     }
-    assert snapshot["metrics"]["current_batch"] == {"loss": 1.2, "accuracy": 0.6}
-    assert snapshot["metrics"]["current_epoch_history"] == [
-        {"batch": 1, "elapsed_seconds": snapshot["metrics"]["current_epoch_history"][0]["elapsed_seconds"], "loss": 1.2, "accuracy": 0.6}
-    ]
+    assert "current_batch" not in snapshot["metrics"]
+    assert "current_epoch_history" not in snapshot["metrics"]
     assert snapshot["metrics"]["validation"] == {}
     assert snapshot["external_analysis"]["phase"] == "rich metrics: validation"
     callback.on_epoch_end(0, {"loss": 1.0, "val_loss": 1.1})
@@ -191,15 +186,17 @@ def test_status_publishes_the_sealed_dashboard_watchlist(tmp_path):
     }
 
 
-def test_status_keeps_a_bounded_current_epoch_metric_trace():
-    callback = RichTrainingStatusCallback(phase="Classification", display="off")
-    callback.set_params({"steps": 500})
+def test_resumed_epoch_preserves_its_number_and_timing():
+    callback = RichTrainingStatusCallback(phase="Classification", epochs=10, display="off")
+    callback.set_params({"steps": 5})
     callback.on_train_begin()
-    callback.on_epoch_begin(0)
-    for batch in range(361):
-        callback.on_train_batch_end(batch, {"loss": float(batch), "macro_f1": 0.4})
-
-    trace = callback._status_snapshot()["metrics"]["current_epoch_history"]
-    assert len(trace) <= 181
-    assert trace[-1]["batch"] == 361
-    assert trace[-1]["macro_f1"] == 0.4
+    callback.on_epoch_begin(7)
+    callback.on_train_batch_end(0, {"loss": 5.0})
+    callback.on_epoch_end(7, {"loss": 2.0})
+    callback.on_epoch_begin(8)
+    snapshot = callback._status_snapshot()
+    assert snapshot["progress"]["completed_epochs"] == 8
+    assert snapshot["timing"]["completed_epoch_count"] == 1
+    assert snapshot["history"] == [{"epoch": 8, "loss": 2.0,
+                                    "epoch_seconds": snapshot["timing"]["completed_epoch_seconds"]}]
+    assert snapshot["timing"]["mean_epoch_seconds"] == snapshot["timing"]["completed_epoch_seconds"]

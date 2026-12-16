@@ -1,9 +1,10 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
 	import { api, type RecordValue } from '$lib/api';
 	import { confirmAction } from '$lib/confirm';
 	import QueueActionIcon from '$lib/QueueActionIcon.svelte';
+	import WorkerDeployments from '$lib/WorkerDeployments.svelte';
 
 	export let onchanged: (message: string) => void = () => {};
 	export let onfailure: (message: string) => void = () => {};
@@ -27,6 +28,36 @@
 	let renamedRunName = '';
 	let renameRunBusy = false;
 	let renameRunError = '';
+	let movingRun: RecordValue | null = null;
+	let destinationPoolId = '';
+	let moveError = '';
+	let movePoolSelect: HTMLSelectElement;
+	$: movePools = movingRun ? pools.filter((pool) => isMoveDestination(pool, movingRun?.worker_pool_id)) : [];
+
+	function isMoveDestination(pool: RecordValue, sourcePoolId: unknown) {
+		return pool.pool_id !== sourcePoolId && Boolean(pool.enabled) && actions(pool.allowed_actions).includes('train');
+	}
+	async function beginMove(run: RecordValue) {
+		movingRun = run;
+		destinationPoolId = '';
+		moveError = '';
+		await tick();
+		movePoolSelect.focus();
+	}
+	async function moveRun() {
+		if (queueAction || !movingRun || !destinationPoolId) return;
+		queueAction = true;
+		moveError = '';
+		queueActionMessage = '';
+		try {
+			const result = await api.moveQueuedRun(String(movingRun.queued_run_id), destinationPoolId, String(movingRun.specification_id));
+			const pool = movePools.find((choice) => choice.pool_id === destinationPoolId);
+			queueActionMessage = `Moved ${text(result.name)} to ${text(pool?.name)}. ${result.start_authorized ? 'Training will start after verification passes.' : 'Start training after verification passes.'}`;
+			movingRun = null;
+			onchanged(queueActionMessage);
+		} catch (error) { moveError = error instanceof Error ? error.message : 'Could not move this run.'; }
+		finally { await load(); queueAction = false; }
+	}
 	const selectable = (run: RecordValue) => ['pending_verification', 'ready', 'needs_attention'].includes(String(run.status)) && !run.start_authorized;
 	const canStartRun = (run: RecordValue) => run.status === 'ready' && run.preflight_status === 'valid' && !run.start_authorized;
 	const activeJobStatuses = new Set(['queued', 'leased', 'acknowledged', 'running', 'uploading', 'publishing', 'publication_pending', 'publication_paused', 'cancel_requested', 'paused']);
@@ -35,7 +66,7 @@
 	const canStopRun = (run: RecordValue) => Boolean(run.latest_job_id) && ['queued', 'leased', 'acknowledged', 'running', 'uploading', 'publishing', 'publication_pending', 'publication_paused', 'paused'].includes(String(run.latest_job_status));
 	const canRestartPublication = (run: RecordValue) => Boolean(run.latest_job_id) && ['publishing', 'publication_pending', 'publication_paused'].includes(String(run.latest_job_status));
 	const canRemoveRun = (run: RecordValue) => !activeJobStatuses.has(String(run.latest_job_status)) && (Boolean(run.can_edit) || Boolean(run.can_clear));
-	const runStatus = (run: RecordValue) => run.status === 'queued' && ['failed', 'cancelled', 'dispatch_failed', 'artifact_invalid'].includes(String(run.latest_job_status)) ? 'Previous attempt failed' : ({ pending_verification: 'Awaiting verification', verifying: 'Verifying', ready: 'Verified · ready', needs_attention: 'Needs verification', queued: 'Waiting to train', indexed: 'Complete' }[String(run.status)] ?? String(run.status).replaceAll('_', ' '));
+	const runStatus = (run: RecordValue) => run.waiting_for_storage ? 'Waiting for storage' : run.status === 'queued' && ['failed', 'cancelled', 'dispatch_failed', 'artifact_invalid'].includes(String(run.latest_job_status)) ? 'Previous attempt failed' : ({ pending_verification: 'Awaiting verification', verifying: 'Verifying', ready: 'Verified · ready', needs_attention: 'Needs verification', queued: 'Waiting to train', indexed: 'Complete' }[String(run.status)] ?? String(run.status).replaceAll('_', ' '));
 	$: selectedRuns = queuedRuns.filter((run) => selectedRunIds.includes(String(run.queued_run_id)));
 	$: displayedQueuedRuns = [...queuedRuns].sort((left, right) => {
 		const priority = ['running', 'verifying', 'queued', 'waiting_for_resources', 'ready', 'pending_verification', 'needs_attention', 'failed', 'indexed'];
@@ -100,6 +131,33 @@
 			onchanged(queueActionMessage);
 		} catch (error) { onfailure(error instanceof Error ? error.message : 'Could not control this run.'); }
 		finally { queueAction = false; await load(); }
+	}
+	async function retryStorageBlockedRuns() {
+		if (queueAction) return;
+		queueAction = true;
+		queueActionMessage = '';
+		try {
+			const { jobs } = await api.storageRetryCandidates();
+			if (!jobs.length) {
+				queueActionMessage = 'No failed runs are eligible for a storage retry.';
+				return;
+			}
+			const batch = jobs.slice(0, 100);
+			const names = batch.map((job) => `${job.name} (epoch ${job.completed_epoch})`).join(', ');
+			if (!await confirmAction(`Retry ${batch.length} storage-blocked runs from their committed checkpoints? ${names}`)) return;
+			const { results } = await api.retryStorageBlockedJobs(batch.map((job) => job.job_id));
+			const rejected = results.filter((result) => result.status === 'rejected');
+			queueActionMessage = `Recovery accepted for ${results.length - rejected.length} runs.`;
+			if (rejected.length) {
+				onfailure(rejected.map((result) => `${batch.find((job) => job.job_id === result.job_id)?.name}: ${result.reason}`).join(' '));
+			}
+			onchanged(queueActionMessage);
+		} catch (error) {
+			onfailure(error instanceof Error ? error.message : 'Could not retry storage-blocked runs.');
+		} finally {
+			queueAction = false;
+			await load();
+		}
 	}
 	async function restartFailedRun(run: RecordValue) {
 		if (queueAction || !run.can_restart || !run.latest_job_id) return;
@@ -473,8 +531,27 @@
 		<label class="verify-start"><input type="checkbox" bind:checked={startAfterVerification} disabled={queueAction} /> Start training after successful verification</label>
 		<button class="secondary" disabled={queueAction || !canVerify} on:click={() => actOnSelection('verify')}>{startAfterVerification ? 'Verify & start selected' : 'Verify selected'}</button>
 		<button disabled={queueAction || !canStart} on:click={() => actOnSelection('start')}>Start selected</button>
+		<button class="secondary" disabled={queueAction} on:click={retryStorageBlockedRuns}>Retry storage-blocked runs</button>
 	</div>
 	{#if queueActionMessage}<p class="queue-result" role="status">{queueActionMessage}</p>{/if}
+	{#if movingRun}
+		<form class="queue-move-form" on:submit|preventDefault={moveRun}>
+			<strong>Move {text(movingRun.name)}</strong>
+			<label>Destination pool
+				<select bind:this={movePoolSelect} bind:value={destinationPoolId} disabled={queueAction} required>
+					<option value="" disabled>Choose a pool</option>
+					{#each movePools as pool}<option value={String(pool.pool_id)}>{text(pool.name)}</option>{/each}
+				</select>
+			</label>
+			<small>{movingRun.start_authorized ? 'Training will start once verification passes on the destination.' : 'The destination will verify the run before you can start training.'}</small>
+			{#if actions(object(movingRun.resources).gpu_ids).length}<small>This run requires GPU {actions(object(movingRun.resources).gpu_ids).join(', ')} in the destination pool.</small>{/if}
+			{#if moveError}<p class="inline-error" role="alert">{moveError}</p>{/if}
+			<div class="queue-row-actions">
+				<button type="submit" disabled={queueAction || !destinationPoolId}>{queueAction ? 'Moving…' : 'Move run'}</button>
+				<button class="secondary" type="button" disabled={queueAction} on:click={() => movingRun = null}>Cancel</button>
+			</div>
+		</form>
+	{/if}
 		{#if queuedRuns.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th><input type="checkbox" aria-label="Select all unstarted runs" disabled={queueAction} checked={queuedRuns.some(selectable) && queuedRuns.filter(selectable).every((run) => selectedRunIds.includes(String(run.queued_run_id)))} on:change={(event) => selectedRunIds = event.currentTarget.checked ? queuedRuns.filter(selectable).map((run) => String(run.queued_run_id)) : []} /></th><th>Run / definition</th><th>Stage</th><th>Batch / epochs</th><th>Verification details</th><th>Actions</th></tr></thead><tbody>
 	{#each displayedQueuedRuns as run}
 		{@const policy = object(run.batch_execution)}
@@ -483,6 +560,9 @@
 		{@const coverage = object(splitManifest.coverage)}
 		<tr><td><input type="checkbox" aria-label={`Select ${text(run.name)}`} disabled={queueAction || !selectable(run)} checked={selectedRunIds.includes(String(run.queued_run_id))} on:change={(event) => toggleRun(String(run.queued_run_id), event.currentTarget.checked)} /></td><td>{#if renamingRunId === String(run.queued_run_id)}<form class="run-rename-form" on:submit|preventDefault={saveRunName}><input aria-label={`Name for ${text(run.name)}`} maxlength="240" bind:value={renamedRunName} disabled={renameRunBusy} /><button class="secondary small" type="submit" disabled={renameRunBusy || !renamedRunName.trim()}>{renameRunBusy ? 'Saving…' : 'Save'}</button><button class="secondary small" type="button" disabled={renameRunBusy} on:click={() => { renamingRunId = ''; renameRunError = ''; }}>Cancel</button></form>{#if renameRunError}<small class="queue-problem" role="alert">{renameRunError}</small>{/if}{:else}<strong>{text(run.name)}</strong>{/if}<small>{text(run.definition_name)} · rev {text(run.definition_revision)}</small><small>{text(pools.find((pool) => pool.pool_id === run.worker_pool_id)?.name)}</small></td><td><span class="status {text(run.status)}">{runStatus(run)}</span>{#if run.status === 'verifying'}<small>{run.start_authorized ? 'Will start if verification passes' : 'Will wait for your start command'}</small>{/if}</td><td><strong>{policy.mode === 'auto' ? 'Automatic · pending' : `${text(run.batch_size)} / batch`}</strong><small>{object(run.initialization).mode === 'pretraining' ? `Reuses pretraining ${text(object(run.initialization).source_artifact_id)}` : run.ssl_enabled ? `SSL ${text(run.ssl_epochs)} epochs · ${text(object(run.self_supervised).method)}` : 'SSL disabled'}</small>{#if Number(run.supervised_epochs ?? run.epochs) > 0}<small>Supervised {text(run.supervised_epochs ?? run.epochs)} epochs</small>{/if}<small>{text(object(run.initialization).mode === 'pretraining' ? (run.supervised_epochs ?? run.epochs) : (run.total_planned_epochs ?? run.epochs))} total planned epochs</small></td><td>{#if run.latest_job_error && run.can_edit}<small class="queue-problem">{text(run.latest_job_error)}</small>{:else if run.failure_reason}<small class="queue-problem">{text(run.failure_reason)}</small>{:else if run.status === 'verifying'}<small>{verificationWaitMessage(run)}</small>{:else if report.ready}<strong>Preflight passed{actions(coverage.warnings).length ? ' with split warnings' : ''}</strong><small>{text(workers.find((worker) => worker.worker_id === report.worker_id)?.name, text(report.worker_id))}</small>{#if actions(coverage.warnings).length}<small class="queue-problem">{actions(coverage.warnings).slice(0, 3).join('; ')}{actions(coverage.warnings).length > 3 ? `; and ${actions(coverage.warnings).length - 3} more` : ''}</small>{/if}{:else}<small>{actions(report.reasons).join('; ') || 'Select this run to verify.'}</small>{/if}{#if report.ready}<details><summary>View checks</summary><ul>{#each actions(report.checks) as check}<li>{check.replaceAll('_', ' ')}</li>{/each}</ul>{#if Object.keys(coverage).length}<strong>Split coverage {coverage.valid === false ? 'warning' : 'verified'}</strong><small>Minimum per class: {text(coverage.minimum_per_class)}</small><dl class="split-coverage">{#each Object.entries(object(coverage.class_counts)) as [classId, counts]}<dt>Class {classId}</dt><dd>{#each Object.entries(object(counts)) as [split, count], index}{index ? ' · ' : ''}{split}: {count}{/each}</dd>{/each}</dl>{/if}<small>Verified {text(report.verified_at)}</small></details>{/if}</td><td><div class="queue-row-actions">
 			<button class="secondary small" disabled={queueAction || renameRunBusy} on:click={() => beginRunRename(run)}>Rename</button>{#if run.can_edit}<button class="secondary small" disabled={enqueuing || queueAction} on:click={() => editRun(run)}><QueueActionIcon name="edit" />Edit</button>{/if}
+			{#if run.can_move && pools.some((pool) => isMoveDestination(pool, run.worker_pool_id))}
+				<button class="secondary small" disabled={queueAction || Boolean(movingRun)} aria-label={`Move ${text(run.name)}`} on:click={() => beginMove(run)}>Move</button>
+			{/if}
 			{#if selectable(run)}<button class="secondary small" disabled={queueAction} on:click={() => actOnRuns([run], 'verify')}><QueueActionIcon name="verify" />Verify</button>{/if}
 			{#if canStartRun(run)}<button class="secondary small" disabled={queueAction} on:click={() => actOnRuns([run], 'start')}><QueueActionIcon name="start" />Start</button>{/if}
 			{#if canPauseRun(run)}<button class="secondary small" disabled={queueAction} on:click={() => controlRun(run, 'pause')}><QueueActionIcon name="pause" />Pause</button>{/if}
@@ -498,6 +578,7 @@
 {/if}
 
 {#if mode === 'workers'}
+	<WorkerDeployments {pools} {workers} {onchanged} />
 	{#if loading}<section class="panel"><p class="empty" role="status">Loading worker fleet…</p></section>{:else}<section class="fleet-stats" aria-label="Pull worker fleet summary"><article><span>Current pools</span><strong>{currentPools.length}</strong></article><article><span>Available workers</span><strong>{activeWorkers.length}</strong></article><article><span>Active leases</span><strong>{activeLeases.length}</strong></article><article><span>Published outputs</span><strong>{publishedOutputs.length}</strong></article></section>
 
 <section class="panel"><div class="panel-head"><div><p class="eyebrow">ADMISSION</p><h2>Worker pools</h2><p>Current pools have a recently reporting worker or unfinished queued work. Join secrets remain private.</p></div>{#if pastPools.length}<button class="secondary small" on:click={() => showPastPools = !showPastPools}>{showPastPools ? 'Hide' : 'Show'} {pastPools.length} past pool{pastPools.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedPools.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Pool</th><th>Allowed actions</th><th>Capacity</th><th>Workers</th><th>Created</th></tr></thead><tbody>{#each displayedPools as pool}<tr><td><strong>{text(pool.name)}</strong><small class="code">{text(pool.pool_id)}</small></td><td>{actions(pool.allowed_actions).join(', ') || '—'}</td><td>{pool.max_workers == null ? 'Unlimited' : text(pool.max_workers)}</td><td>{workerCountFor(pool.pool_id)}</td><td>{text(pool.created_at)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No current worker pools. Create a pool or show past pools to inspect older registrations.</p>{/if}</section>
@@ -514,6 +595,9 @@
 	.queue-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:.75rem; padding:.9rem 0; border-block:1px solid var(--line); margin-bottom:1rem; }
 	.queue-toolbar > span { font-size:.8rem; color:var(--muted); margin-right:auto; }
 	.verify-start { display:flex; align-items:center; gap:.5rem; font-size:.8rem; }
+	.queue-move-form { display:grid; gap:.65rem; padding:1rem; margin-bottom:1rem; border:1px solid var(--line); border-radius:6px; }
+	.queue-move-form select { display:block; margin-top:.25rem; }
+	.queue-move-form small { color:var(--muted); }
 	.queue-result { padding:.7rem; background:var(--teal-soft); border-radius:6px; color:var(--teal-dark); }
 	.latest-revision { display:flex; align-items:center; gap:.4rem; }
 	.latest-revision input[type=checkbox] { width:1rem; height:1rem; margin:0; }

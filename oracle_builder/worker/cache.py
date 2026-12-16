@@ -6,13 +6,16 @@ content digest pinned in the authenticated delivery grant.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
+import sys
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Mapping
+from typing import Any, BinaryIO, Callable, Mapping
 
 from oracle_data_contracts.artifacts import (
     ArtifactIntegrityError,
@@ -21,6 +24,49 @@ from oracle_data_contracts.artifacts import (
     directory_content_digest,
 )
 from oracle_builder._file_lock import acquire_exclusive_file_lock, release_file_lock
+from oracle_builder.storage_capacity import has_storage_capacity
+
+CACHE_FREE_SPACE_TARGET = 4 * 1024**3
+CACHE_MAX_IDLE_SECONDS = 7 * 24 * 60 * 60
+_CACHE_KEY = re.compile(r"[0-9a-f]{64}")
+_DOWNLOAD_NAME = re.compile(r"\.([0-9a-f]{64})\.\d+\.tmp")
+_QUARANTINE_NAME = re.compile(r"([0-9a-f]{64})-\d+")
+
+
+def prune_representation_cache(root: Path, *, minimum_free_bytes: int, max_idle_seconds: int) -> None:
+    """Evict old raw embeddings without touching active fits or saved models."""
+    if not root.is_dir():
+        return
+    cutoff = time.time() - max_idle_seconds
+    entries = []
+    for path in root.iterdir():
+        if re.fullmatch(r'[0-9a-f]{64}', path.name) and path.is_dir() and not path.is_symlink():
+            try:
+                entries.append((path.stat().st_mtime, path))
+            except FileNotFoundError:
+                continue
+    for last_used, path in sorted(entries):
+        pressure = not has_storage_capacity(root, minimum_free_bytes=minimum_free_bytes)
+        if not pressure and last_used >= cutoff:
+            break
+        with (root / f'{path.name}.lock').open('a') as lock:
+            if not acquire_exclusive_file_lock(lock, blocking=False):
+                continue
+            if path.exists() and (pressure or path.stat().st_mtime < cutoff):
+                shutil.rmtree(path, ignore_errors=True)
+
+
+def _copy_cached_file(reader: BinaryIO, writer: BinaryIO) -> None:
+    """Clone data into an independent inode where the filesystem supports it."""
+    if sys.platform.startswith("linux"):
+        import fcntl
+        try:
+            fcntl.ioctl(writer.fileno(), 0x40049409, reader.fileno())  # Linux FICLONE
+            return
+        except OSError as exc:
+            if exc.errno not in {errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTTY, errno.EINVAL, errno.ENOSYS, errno.EPERM}:
+                raise
+    shutil.copyfileobj(reader, writer, length=1024 * 1024)
 
 
 class ArtifactCacheError(RuntimeError):
@@ -137,25 +183,68 @@ class WorkerArtifactCache:
 
     def materialize_to(self, ref: ArtifactRef, delivery: Mapping[str, Any], download: Callable[[Path], Path], destination: str | Path) -> Path:
         with self.acquire(ref, delivery, download) as payload:
-            manifest = copy_verified_directory(payload, Path(destination))
+            manifest = copy_verified_directory(payload, Path(destination), copy_data=_copy_cached_file)
             if manifest.digest_sha256 != self._expected(delivery):
                 raise ArtifactCacheError("verified cache copy does not match its authenticated grant")
             return Path(destination)
 
-    def _evict(self) -> None:
-        candidates = sorted((path for path in self.entries.iterdir() if path.is_dir() and not path.name.startswith(".")), key=lambda path: path.stat().st_mtime)
-        sizes = {path: sum(file.stat(follow_symlinks=False).st_size for directory, _dirs, files in os.walk(path)
-                           for file in (Path(directory) / name for name in files)) for path in candidates}
+    def prune(self) -> None:
+        """Reclaim expired cache data and restore headroom without invalidating leases."""
+        now = time.time()
+        for directory, pattern in ((self.entries, _DOWNLOAD_NAME), (self.quarantine, _QUARANTINE_NAME)):
+            for path in directory.iterdir():
+                match = pattern.fullmatch(path.name)
+                if not match or path.is_symlink() or not path.is_dir():
+                    continue
+                lock = self._lock(match[1], blocking=False)
+                if lock is None:
+                    continue
+                try:
+                    if path.exists() and (now - path.stat().st_mtime >= 24 * 60 * 60
+                                          or not has_storage_capacity(self.root, minimum_free_bytes=CACHE_FREE_SPACE_TARGET)):
+                        shutil.rmtree(path, ignore_errors=True)
+                finally:
+                    self._unlock(lock)
+        self._evict(maintaining=True)
+
+    def _evict(self, *, maintaining: bool = False) -> None:
+        candidates = []
+        for path in self.entries.iterdir():
+            if _CACHE_KEY.fullmatch(path.name) and path.is_dir() and not path.is_symlink():
+                try:
+                    candidates.append((path.stat().st_mtime, path))
+                except FileNotFoundError:
+                    continue
+        candidates.sort()
+        sizes = {path: _tree_size(path) for _, path in candidates}
         total = sum(sizes.values())
         count = len(candidates)
-        for path in candidates:
-            if count <= self.max_entries and total <= self.max_bytes:
+        cutoff = time.time() - CACHE_MAX_IDLE_SECONDS
+        for last_used, path in candidates:
+            pressure = maintaining and not has_storage_capacity(self.root, minimum_free_bytes=CACHE_FREE_SPACE_TARGET)
+            over_budget = count > self.max_entries or total > self.max_bytes
+            expired = maintaining and last_used < cutoff
+            if not (pressure or over_budget or expired):
                 break
             lock = self._lock(path.name, blocking=False)
             if lock is None: continue
             try:
-                shutil.rmtree(path, ignore_errors=True)
-                count -= 1
-                total -= sizes[path]
+                # A concurrent hit refreshes the entry before releasing its lock.
+                if path.exists() and (pressure or over_budget or path.stat().st_mtime < cutoff):
+                    shutil.rmtree(path, ignore_errors=True)
+                if not path.exists():
+                    count -= 1
+                    total -= sizes[path]
             finally:
                 self._unlock(lock)
+
+
+def _tree_size(path: Path) -> int:
+    total = 0
+    for directory, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(directory) / name).stat(follow_symlinks=False).st_size
+            except FileNotFoundError:
+                continue
+    return total

@@ -7,11 +7,23 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from oracle_data_contracts.batch_memory import merge_batch_memory
 from oracle_data_contracts.work_units import WorkUnitV2
 from oracle_data_contracts.artifacts import ArtifactRef
 
 
 class SequentialExecutionMixin:
+    def _lease_batch_memory(self, db, lease_id, previous=None):
+        """Read probe evidence scoped to the accepted attempt, not older retries."""
+        events = db.execute(
+            """SELECT data_json FROM worker_lease_events
+               WHERE lease_id=? AND event_type='batch_size_resolved' ORDER BY sequence DESC LIMIT 32""",
+            (lease_id,),
+        ).fetchall()
+        return merge_batch_memory(
+            previous, *(json.loads(event[0]).get("batch_memory_observations") for event in reversed(events)),
+        )
+
     def _validate_finalization_restart_checkpoint(self, *, checkpoint: dict, unit: dict, completed_epoch: int) -> None:
         """Verify that a failed finalizer can reuse its committed training output."""
         from oracle_builder.artifacts import validate_run_artifact
@@ -33,7 +45,46 @@ class SequentialExecutionMixin:
                 or prior_unit.get('run_id') != unit.get('run_id')):
             raise ValueError('Committed checkpoint does not match finalization progress')
 
-    def restart_failed_training_unit(self, job_id: str) -> dict:
+    @staticmethod
+    def _failed_for_storage(job: dict) -> bool:
+        # Only explicit ENOSPC evidence qualifies legacy attempts.
+        error = job["error"] or ""
+        return bool(job["storage_failure"] or "[Errno 28] No space left on device" in error)
+
+    def storage_retry_candidates(self) -> list[dict]:
+        with self._connection() as db:
+            rows = db.execute("""SELECT j.job_id,j.error,j.storage_failure,j.work_unit_json,
+                    e.completed_epoch,e.checkpoint_ref_json,COALESCE(q.name,j.job_id) AS name
+                FROM jobs j JOIN execution_runs e ON e.current_job_id=j.job_id
+                LEFT JOIN queued_runs q ON q.queued_run_id=j.queued_run_id
+                WHERE j.status='failed' AND e.status='failed' AND j.action='train'
+                  AND NOT EXISTS (SELECT 1 FROM worker_leases l WHERE l.job_id=j.job_id
+                      AND l.status IN ('active','publication_pending','publication_paused'))
+                ORDER BY j.submitted_at""").fetchall()
+        candidates = []
+        for row in rows:
+            if not self._failed_for_storage(row):
+                continue
+            unit = json.loads(row["work_unit_json"] or "{}")
+            checkpoint = json.loads(row["checkpoint_ref_json"] or "null")
+            if (unit.get("schema", {}).get("version") == 2
+                    and unit.get("phase") in {"initialize", "train", "finalize"}
+                    and unit.get("start_cursor", {}).get("completed_epoch") == row["completed_epoch"]
+                    and unit.get("inputs", {}).get("checkpoint") == checkpoint):
+                candidates.append({key: row[key] for key in ("job_id", "name", "completed_epoch")})
+        return candidates
+
+    def retry_storage_blocked_jobs(self, job_ids: list[str]) -> dict:
+        results = []
+        for job_id in dict.fromkeys(job_ids):
+            try:
+                job = self.restart_failed_training_unit(job_id, storage_only=True)
+                results.append({"job_id": job_id, "status": job["status"]})
+            except (KeyError, OSError, ValueError) as exc:
+                results.append({"job_id": job_id, "status": "rejected", "reason": str(exc)})
+        return {"results": results}
+
+    def restart_failed_training_unit(self, job_id: str, *, storage_only: bool = False) -> dict:
         """Manually requeue a failed unit from its last committed checkpoint."""
         with self._connection() as db:
             initial = db.execute('SELECT status FROM jobs WHERE job_id=?', (job_id,)).fetchone()
@@ -75,6 +126,9 @@ class SequentialExecutionMixin:
             run = db.execute('SELECT * FROM execution_runs WHERE current_job_id=?', (job_id,)).fetchone()
             if job is None or run is None or job['status'] != 'failed':
                 raise ValueError('Only a failed current training unit can be restarted')
+            storage_failure = self._failed_for_storage(job)
+            if storage_only and not storage_failure:
+                raise ValueError("This attempt has no explicit storage exhaustion evidence")
             unit = json.loads(job['work_unit_json'] or '{}')
             expected = json.loads(run['checkpoint_ref_json']) if run['checkpoint_ref_json'] else None
             if ((expected is not None and expected != checkpoint)
@@ -83,19 +137,22 @@ class SequentialExecutionMixin:
                 raise ValueError('The failed unit no longer matches the committed checkpoint')
             attempt = db.execute('SELECT classification FROM execution_attempts WHERE job_id=? ORDER BY ordinal DESC LIMIT 1', (job_id,)).fetchone()
             if attempt is None or (attempt['classification'] != 'infrastructure'
+                    and not storage_failure
                     and not (unit.get('phase') == 'finalize' and attempt['classification'] == 'scientific' and finalization_retry)):
                 raise ValueError('Only infrastructure failures or failed finalization can be manually restarted')
-            active = db.execute("SELECT 1 FROM worker_leases WHERE job_id=? AND status IN ('active','publication_pending')", (job_id,)).fetchone()
+            active = db.execute("SELECT 1 FROM worker_leases WHERE job_id=? AND status IN ('active','publication_pending','publication_paused')", (job_id,)).fetchone()
             if active:
                 raise ValueError('This unit still has an active or pending publication lease')
             now = datetime.now(timezone.utc).isoformat()
-            db.execute("UPDATE jobs SET status='queued',remote_status='queued',worker_id=NULL,error=NULL,completed_at=NULL,retry_count=0,cancel_requested_at=NULL,cancelled_at=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+            db.execute("""UPDATE jobs SET status='queued',remote_status='queued',worker_id=NULL,error=NULL,
+                completed_at=NULL,retry_count=0,cancel_requested_at=NULL,cancelled_at=NULL,storage_retry_at=?,
+                updated_at=? WHERE job_id=?""", (now if storage_failure else None, now, job_id))
             db.execute("UPDATE execution_runs SET status='queued',updated_at=? WHERE run_id=?", (now, run['run_id']))
             if job['queued_run_id']:
                 db.execute("UPDATE queued_runs SET status='queued',start_authorized=1,failure_reason=NULL,updated_at=? WHERE queued_run_id=?", (now, job['queued_run_id']))
             self._record_job_event_in_connection(db, job_id, 'manual_restart',
                 'Failed finalization retried from committed training checkpoint' if finalization_retry else 'Failed training unit manually restarted from committed checkpoint',
-                {'completed_epoch': run['completed_epoch'], 'checkpoint_ref': checkpoint, 'phase': unit['phase']})
+                {'completed_epoch': run['completed_epoch'], 'checkpoint_ref': checkpoint, 'phase': unit['phase'], 'waiting_for_storage': storage_failure})
         return self.job(job_id) or {}
 
     def _begin_sequential_in_connection(self, db, *, unit, queued_run_id, pool_id, now):
@@ -254,7 +311,7 @@ class SequentialExecutionMixin:
                 # becoming selectable as if their bytes were available.
                 continue
 
-    def _validate_training_output_inputs(self, path, unit):
+    def _validate_training_output_inputs(self, path, unit, segment_result=None):
         root = Path(path)
         manifest = json.loads((root / 'artifact.json').read_text())
         inputs = unit.get('inputs', {})
@@ -277,8 +334,20 @@ class SequentialExecutionMixin:
         if execution.get('mode') == 'verified':
             from oracle_builder.artifacts import read_run_config
             config = read_run_config(root)
-            if config.get('data', {}).get('batch_size') != execution['batch_size']:
-                raise ValueError('Training output changed its verified batch size')
+            batch_size = config.get('data', {}).get('batch_size')
+            retune = (segment_result or {}).get('batch_retune')
+            if batch_size != execution['batch_size'] or retune is not None:
+                from oracle_data_contracts.work_units import checkpoint_batch_retune_floor
+
+                floor = checkpoint_batch_retune_floor(unit)
+                start = unit.get('start_cursor', {}).get('completed_epoch')
+                completed = (segment_result or {}).get('cursor', {}).get('completed_epoch')
+                expected = {'previous_batch_size': execution['batch_size'], 'batch_size': batch_size,
+                            'completed_epoch': start, 'reason': 'worker_vram'}
+                if (floor is None or type(batch_size) is not int or not floor <= batch_size < execution['batch_size']
+                        or retune != expected or type(completed) is not int or type(start) is not int
+                        or completed <= start or not (root / 'model/recovery/state.json').is_file()):
+                    raise ValueError('Training output changed its verified batch size without a valid epoch retune')
 
     def _read_segment_result(self, path, unit):
         candidate = Path(path) / 'segment-result.json'
@@ -475,10 +544,22 @@ class SequentialExecutionMixin:
         prior_segment = unit['parameters']['execution_segment']
         if prior_segment.get('max_steps') and phase == 'train':
             step_fields = {'max_steps': prior_segment['max_steps'], 'start_step': result['cursor']['batch_offset'], 'start_global_step': result['cursor']['global_step']}
+        execution = dict(unit['parameters'].get('queue_execution', {}))
+        observations = self._lease_batch_memory(db, lease_id, execution.get('batch_memory_observations'))
+        if observations:
+            execution['batch_memory_observations'] = observations
+        if (execution.get('requested_policy') or {}).get('mode') == 'auto' and not prior_segment.get('max_steps'):
+            execution['epoch_batch_retune'] = True
+        if result.get('batch_retune'):
+            retune = result['batch_retune']
+            execution['batch_size'] = retune['batch_size']
+            self._record_job_event_in_connection(db, job['job_id'], 'training_batch_retuned',
+                                                 'Training continued with a smaller batch at an epoch boundary', retune)
         successor = WorkUnitV2(run_id=unit['run_id'], work_unit_id=next_id, sequence=unit['sequence']+1,
             phase=phase, predecessor_work_unit_id=job['job_id'], inputs=inputs,
             configuration=ArtifactRef.from_dict(unit['configuration']), resources=unit['resources'],
-            parameters={**unit['parameters'], 'execution_segment': {'phase': phase, 'start_epoch': cursor, 'stop_epoch': end, 'total_epochs': run['total_epochs'], **step_fields}},
+            parameters={**unit['parameters'], **({'queue_execution': execution} if execution else {}),
+                        'execution_segment': {'phase': phase, 'start_epoch': cursor, 'stop_epoch': end, 'total_epochs': run['total_epochs'], **step_fields}},
             start_cursor=result['cursor'], stop_boundary={'completed_epoch': end, **({'max_steps': step_fields['max_steps']} if step_fields else {})},
             output_contract={'kind': 'model_run' if phase == 'finalize' else 'training_checkpoint', 'schema_version': 1}, compatibility=unit['compatibility'])
         status = 'paused' if paused else 'queued'

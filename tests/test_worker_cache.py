@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from oracle_builder.worker.cache import WorkerArtifactCache, ArtifactCacheError
 from oracle_data_contracts.artifacts import ArtifactRef, directory_content_digest
+import os
 import threading
+import time
 import pytest
 
 
@@ -66,6 +68,8 @@ def test_cache_pins_entry_during_copy(tmp_path):
     destination = tmp_path / "scratch"
     assert cache.materialize_to(ref, {"content_manifest_sha256": digest}, download, destination) == destination
     assert destination.joinpath("data").read_text() == "ok"
+    destination.joinpath("data").write_text("changed inside the lease")
+    assert cache.materialize(ref, {"content_manifest_sha256": digest}, download).joinpath("data").read_text() == "ok"
 
 
 def test_eviction_skips_an_entry_held_by_another_thread(tmp_path):
@@ -110,3 +114,44 @@ def test_cache_limits_total_bytes_even_below_entry_count_limit(tmp_path):
     second = materialize("two")
     assert not first.exists()
     assert second.joinpath("data").read_text() == "two"
+
+
+def test_maintenance_reclaims_cold_entries_and_abandoned_downloads(tmp_path, monkeypatch):
+    cache = WorkerArtifactCache(tmp_path / "cache")
+    monkeypatch.setattr("oracle_builder.worker.cache.has_storage_capacity", lambda *args, **kwargs: False)
+    pinned = cache.entries / ("a" * 64)
+    cold = cache.entries / ("b" * 64)
+    abandoned = cache.entries / f".{'c' * 64}.1.tmp"
+    for path in (pinned, cold, abandoned):
+        path.mkdir()
+    stale = time.time() - 8 * 24 * 60 * 60
+    os.utime(cold, (stale, stale))
+    lock = cache._lock(pinned.name, blocking=True)
+    assert lock is not None
+    try:
+        cache.prune()
+        assert pinned.is_dir()
+        assert not cold.exists()
+        assert not abandoned.exists()
+    finally:
+        cache._unlock(lock)
+
+
+def test_embedding_cache_maintenance_respects_active_fits(tmp_path, monkeypatch):
+    from oracle_builder._file_lock import acquire_exclusive_file_lock
+    from oracle_builder.worker.cache import prune_representation_cache
+
+    pinned, cold = (tmp_path / (key * 64) for key in ("a", "b"))
+    for path in (pinned, cold):
+        path.mkdir()
+    unrelated = tmp_path / "recovery"
+    unrelated.mkdir()
+    monkeypatch.setattr("oracle_builder.worker.cache.has_storage_capacity", lambda *args, **kwargs: False)
+
+    with (tmp_path / f"{pinned.name}.lock").open("a") as lock:
+        assert acquire_exclusive_file_lock(lock)
+        prune_representation_cache(tmp_path, minimum_free_bytes=4 * 1024**3, max_idle_seconds=7 * 86400)
+
+    assert pinned.is_dir()
+    assert not cold.exists()
+    assert unrelated.is_dir()

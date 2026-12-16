@@ -273,3 +273,126 @@ def test_training_output_is_resealed_after_runtime_path_sanitization(tmp_path, m
     assert report['fingerprint_sha256'] != before['fingerprint_sha256']
     runtime = json.loads((staging / 'provenance/runtime.json').read_text())
     assert runtime['paths'] == {'input_artifact': 'materialized'}
+
+
+
+@pytest.mark.parametrize("inside_lease", [True, False])
+def test_training_promotes_only_its_private_checkpoint_without_copy(tmp_path, monkeypatch, inside_lease):
+    staging, configuration, dataset = (tmp_path / name for name in ("staging", "configuration", "dataset"))
+    for path in (staging, configuration, dataset):
+        path.mkdir()
+    (configuration / "payload").write_text("[data]\nbatch_size = 4\n")
+    (dataset / "payload").write_bytes(b"sqlite")
+    checkpoint = tmp_path / ("inputs/checkpoint/artifact" if inside_lease else "external-checkpoint")
+    checkpoint.mkdir(parents=True)
+    marker = checkpoint / "checkpoint.json"
+    marker.write_text("recorded checkpoint")
+    inode = marker.stat().st_ino
+
+    def train(request):
+        resume = Path(request.resume)
+        assert resume == staging / "run"
+        assert (resume / marker.name).read_text() == "recorded checkpoint"
+        assert ((resume / marker.name).stat().st_ino == inode) == inside_lease
+        return 0
+
+    monkeypatch.setattr("oracle_builder.training.workflow.run_training", train)
+    TrainingExecutor().execute(
+        work_unit={"parameters": {"execution_segment": {"phase": "train", "start_epoch": 1, "stop_epoch": 2}}},
+        inputs={"input": dataset, "checkpoint": checkpoint},
+        configuration=configuration, staging=staging, emit_event=lambda *_args: None,
+    )
+    assert (staging / marker.name).read_text() == "recorded checkpoint"
+    assert checkpoint.exists() != inside_lease
+
+
+@pytest.mark.parametrize("failure_code,policy_mode,stepwise,expected", [
+    ("batch_memory_exhausted", "auto", False, 16),
+    ("batch_memory_exhausted", "manual", False, None),
+    ("batch_memory_exhausted", "auto", True, None),
+    ("kernel_error", "auto", False, None),
+])
+def test_epoch_resume_retunes_only_after_verified_vram_exhaustion(tmp_path, monkeypatch, failure_code, policy_mode, stepwise, expected):
+    configuration, dataset, staging, checkpoint = [tmp_path / name for name in ("config", "dataset", "staging", "checkpoint")]
+    for path in (configuration, dataset, staging, checkpoint):
+        path.mkdir()
+    (configuration / "payload").write_text("[data]\nbatch_size = 32\n")
+    (dataset / "payload").write_bytes(b"sqlite")
+    (checkpoint / "artifact.json").write_text("{}")
+    probes = []
+    requests = []
+
+    def probe(command, **kwargs):
+        probes.append((int(command[command.index("--minimum") + 1]), int(command[command.index("--maximum") + 1])))
+        result = {"ready": False, "failure_code": failure_code} if len(probes) == 1 else {"ready": True, "recommended_batch_size": 16}
+        return SimpleNamespace(returncode=0 if result["ready"] else 2, stdout="ORACLE_BATCH_TUNE_RESULT=" + json.dumps(result))
+
+    def run_training(request):
+        requests.append(request)
+        return 0
+
+    monkeypatch.setattr("oracle_builder.worker.pull._run_batch_calibrator", probe)
+    monkeypatch.setattr("oracle_builder.training.workflow.run_training", run_training)
+    unit = {
+        "schema": {"version": 2}, "action": "train", "phase": "train",
+        "inputs": {"checkpoint": {}}, "resources": {"gpu_count": 1},
+        "start_cursor": {"completed_epoch": 3, **({"batch_offset": 0} if stepwise else {})},
+        "parameters": {
+            "queue_execution": {"mode": "verified", "batch_size": 32, "revalidate_fixed_batch": True,
+                                "epoch_batch_retune": True, "requested_policy": {"mode": policy_mode}},
+            "execution_segment": {"phase": "train", "start_epoch": 3, "stop_epoch": 4},
+        },
+    }
+    args = {"work_unit": unit, "inputs": {"input": dataset, "checkpoint": checkpoint},
+            "configuration": configuration, "staging": staging, "emit_event": lambda *_: None}
+    if expected is None:
+        with pytest.raises(RuntimeError, match="automatic batch calibration failed"):
+            TrainingExecutor().execute(**args)
+        assert probes == [(32, 32)] and not requests
+    else:
+        TrainingExecutor().execute(**args)
+        assert probes == [(32, 32), (1, 31)]
+        assert requests[0].resume_batch_size == expected
+        assert requests[0].segment_start_epoch == 3
+        assert requests[0].config is None
+
+
+@pytest.mark.parametrize("hint_fits", [True, False])
+def test_memory_history_seeds_one_probe_and_falls_back_below_an_oom(tmp_path, monkeypatch, hint_fits):
+    from oracle_builder.config import load_toml
+
+    gib = 2**30
+    device = {"gpu_model": "Small GPU", "driver_version": "580.196.07", "tensorflow_version": "2.21.0",
+              "vram_total_bytes": 8 * gib, "vram_free_bytes": 6 * gib}
+    observed = {**device, "batch_size": 16, "peak_bytes": 4 * gib}
+    config = tmp_path / "run.toml"
+    config.write_text("[data]\nbatch_size = 32\n")
+    calls, events = [], []
+
+    def probe(command, **kwargs):
+        bounds = tuple(int(command[command.index(flag) + 1]) for flag in ("--minimum", "--maximum"))
+        calls.append(bounds)
+        batch = 16 if bounds == (16, 16) else 12
+        result = {"ready": True, "recommended_batch_size": batch, "attempts": [{
+            "status": "passed", "batch_size": batch, "observed_batch_size": batch,
+            "memory": {"source": "tensorflow_allocator", "peak_bytes": 3 * gib},
+        }]}
+        if not hint_fits and bounds == (16, 16):
+            result = {"ready": False, "failure_code": "batch_memory_exhausted"}
+        return SimpleNamespace(returncode=0 if result["ready"] else 2,
+                               stdout="ORACLE_BATCH_TUNE_RESULT=" + json.dumps(result))
+
+    monkeypatch.setattr("oracle_builder.worker.pull.worker_gpu_memory", lambda: device)
+    monkeypatch.setattr("oracle_builder.worker.pull._run_batch_calibrator", probe)
+    result = TrainingExecutor()._calibrate_from_memory(
+        execution={"mode": "auto", "minimum_batch_size": 1, "maximum_batch_size": 31,
+                   "batch_memory_observations": [observed]},
+        config=config, dataset=tmp_path / "dataset", scratch=tmp_path,
+        emit_event=lambda event, _message, data=None: events.append((event, data)),
+    )
+    expected = 16 if hint_fits else 12
+    assert calls == ([(16, 16)] if hint_fits else [(16, 16), (1, 15)])
+    assert load_toml(result)["data"]["batch_size"] == expected
+    assert dict(events)["batch_size_resolved"]["batch_memory_observations"] == [
+        {**device, "batch_size": expected, "peak_bytes": 3 * gib},
+    ]

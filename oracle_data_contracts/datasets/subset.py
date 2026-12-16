@@ -37,6 +37,7 @@ def _classification_selection(
     max_items: int | None,
     seed: int,
     include_unlabeled: bool,
+    accepted_only: bool,
 ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], dict[str, Any]]:
     labels = list(
         connection.execute(
@@ -46,9 +47,11 @@ def _classification_selection(
             FROM classification_labels l
             LEFT JOIN classification_annotations ca
               ON ca.label_id = l.label_id AND ca.is_current = 1
+             AND (? = 0 OR ca.status = 'accepted')
             GROUP BY l.label_id
             ORDER BY l.class_index
-            """
+            """,
+            (accepted_only,),
         )
     )
     retained_label_ids = {
@@ -96,8 +99,9 @@ def _classification_selection(
                 JOIN classification_annotations ca
                   ON ca.item_id = di.item_id AND ca.is_current = 1
                 WHERE ca.label_id IN ({placeholders})
+                  AND (? = 0 OR ca.status = 'accepted')
                 """,
-                tuple(sorted(retained_label_ids)),
+                (*sorted(retained_label_ids), accepted_only),
             )
         )
     if include_unlabeled:
@@ -123,8 +127,10 @@ def _classification_selection(
                 JOIN item_geometry g ON g.item_id = di.item_id
                 LEFT JOIN classification_annotations ca
                   ON ca.item_id = di.item_id AND ca.is_current = 1
+                 AND (? = 0 OR ca.status = 'accepted')
                 WHERE ca.annotation_id IS NULL
-                """
+                """,
+                (accepted_only,),
             )
         )
     rows_by_id = {str(row["item_id"]): row for row in rows}
@@ -149,6 +155,7 @@ def _classification_selection(
         "max_items": max_items,
         "seed": seed,
         "include_unlabeled": include_unlabeled,
+        "accepted_only": accepted_only,
         "source_class_counts": {
             str(row["name"]): int(row["current_count"]) for row in labels
         },
@@ -183,12 +190,59 @@ def _copy_metadata_documents(
         )
 
 
+def _copy_label_taxonomy(
+    source: sqlite3.Connection,
+    destination: sqlite3.Connection,
+    label_ids: dict[str, str],
+) -> None:
+    mappings = [
+        row for row in source.execute("SELECT * FROM classification_label_concepts")
+        if row["label_id"] in label_ids
+    ]
+    if not mappings:
+        return
+    concepts = {row["concept_id"]: row for row in source.execute("SELECT * FROM taxonomy_concepts")}
+    retained: set[str] = set()
+    for mapping in mappings:
+        concept_id = mapping["concept_id"]
+        while concept_id is not None and concept_id not in retained:
+            retained.add(concept_id)
+            concept_id = concepts[concept_id]["parent_concept_id"]
+    destination.executemany(
+        """INSERT INTO taxonomy_concepts (
+            concept_id, vocabulary_id, vocabulary_version, vocabulary_node_id,
+            name, display_name, scientific_name, concept_type, rank, parent_concept_id,
+            selectable, metadata_json, created_at
+        ) VALUES (:concept_id, :vocabulary_id, :vocabulary_version, :vocabulary_node_id,
+            :name, :display_name, :scientific_name, :concept_type, :rank, :parent_concept_id,
+            :selectable, :metadata_json, :created_at)""",
+        (dict(concepts[concept_id]) for concept_id in sorted(retained)),
+    )
+    destination.executemany(
+        """INSERT INTO taxonomy_concept_mappings (
+            mapping_id, concept_id, authority, scheme, identifier, uri, relationship, metadata_json, created_at
+        ) VALUES (:mapping_id, :concept_id, :authority, :scheme, :identifier, :uri, :relationship,
+            :metadata_json, :created_at)""",
+        (dict(row) for row in source.execute("SELECT * FROM taxonomy_concept_mappings")
+         if row["concept_id"] in retained),
+    )
+    destination.executemany(
+        """INSERT INTO classification_label_concepts (
+            label_id, concept_id, relationship, mapped_by, metadata_json, created_at
+        ) VALUES (:label_id, :concept_id, :relationship, :mapped_by, :metadata_json, :created_at)""",
+        (dict(row) | {"label_id": label_ids[row["label_id"]]} for row in mappings),
+    )
+
+
 def _copy_selected_classification(
+    source: sqlite3.Connection,
     destination: sqlite3.Connection,
     dataset_id: str,
     rows: list[sqlite3.Row],
     labels: list[sqlite3.Row],
 ) -> None:
+    # A classification label or taxonomy concept can precede its parent.
+    destination.execute("PRAGMA defer_foreign_keys = ON")
     label_ids = {str(row["label_id"]): str(uuid.uuid4()) for row in labels}
     for index, label in enumerate(labels):
         parent_id = label_ids.get(str(label["parent_label_id"]))
@@ -203,6 +257,7 @@ def _copy_selected_classification(
                 label["name"], parent_id, label["metadata_json"],
             ),
         )
+    _copy_label_taxonomy(source, destination, label_ids)
     for row in rows:
         destination.execute(
             """
@@ -210,6 +265,7 @@ def _copy_selected_classification(
                 asset_id, dataset_id, content_sha256, payload, external_uri, encoding,
                 media_type, shape_json, dtype, original_filename, metadata_json, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(asset_id) DO NOTHING
             """,
             (
                 row["asset_id"], dataset_id, row["content_sha256"], row["payload"],
@@ -271,6 +327,7 @@ def subset_classification_dataset(
     include_unlabeled: bool = False,
     name: str | None = None,
     dry_run: bool = False,
+    accepted_only: bool = False,
 ) -> dict[str, Any]:
     """Create an editable classification dataset containing a deterministic subset.
 
@@ -291,8 +348,9 @@ def subset_classification_dataset(
         raise FileNotFoundError(source)
     if output.exists() and not dry_run:
         raise FileExistsError(output)
-    with sqlite3.connect(source) as source_connection:
+    with sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True) as source_connection:
         source_connection.row_factory = sqlite3.Row
+        source_connection.execute("BEGIN")
         validation = validate_database(source_connection)
         if not validation["valid"]:
             raise ValueError("Cannot subset an invalid dataset: " + "; ".join(validation["errors"]))
@@ -306,6 +364,7 @@ def subset_classification_dataset(
             max_items=max_items,
             seed=seed,
             include_unlabeled=include_unlabeled,
+            accepted_only=accepted_only,
         )
         if not rows:
             raise ValueError("Subset selection retained no dataset items")
@@ -349,7 +408,7 @@ def subset_classification_dataset(
                     metadata=metadata,
                 )
                 _copy_selected_classification(
-                    destination, destination_info["dataset_id"], rows, labels
+                    source_connection, destination, destination_info["dataset_id"], rows, labels
                 )
                 _copy_metadata_documents(
                     source_connection, destination, destination_info["dataset_id"]

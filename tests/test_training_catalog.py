@@ -143,3 +143,96 @@ def test_uploaded_working_dataset_can_be_registered_and_frozen(tmp_path):
         assert frozen.status_code == 200
         assert frozen.json()["dataset"]["lifecycle"] == "frozen"
         assert client.get("/v1/datasets").json()["datasets"][0]["lifecycle"] == "frozen"
+
+
+def test_training_catalog_freezes_filtered_copy_and_retains_label_taxonomy(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from oracle_builder.orchestration.api import create_app
+    from oracle_builder.orchestration.service import Orchestrator
+    from oracle_data_contracts.datasets.taxonomy import (
+        import_taxonomy_concepts,
+        map_classification_label_to_concept,
+    )
+
+    source = tmp_path / "source" / "original.sqlite"
+    _sqlite_dataset(source)
+    taxonomy = tmp_path / "taxonomy.toml"
+    taxonomy.write_text("""
+[vocabulary]
+id = "test-vocabulary"
+version = "1"
+[[taxonomy.nodes]]
+id = "root"
+name = "Root"
+[[taxonomy.nodes]]
+id = "common"
+name = "Common"
+parent_id = "root"
+[[taxonomy.nodes]]
+id = "rare"
+name = "Rare"
+parent_id = "root"
+""")
+    with sqlite3.connect(source) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        import_taxonomy_concepts(connection, taxonomy)
+        map_classification_label_to_concept(connection, "0", "common")
+        map_classification_label_to_concept(connection, "1", "rare")
+        connection.execute("""
+            UPDATE classification_annotations SET status = 'rejected'
+            WHERE annotation_id = (
+                SELECT a.annotation_id FROM classification_annotations a
+                JOIN classification_labels l ON l.label_id = a.label_id
+                WHERE l.name = '1' LIMIT 1
+            )
+        """)
+        kept_items = connection.execute("""
+            SELECT ci.item_id, ci.image_asset_id FROM classification_items ci
+            JOIN classification_annotations ca ON ci.item_id = ca.item_id
+            JOIN classification_labels l ON l.label_id = ca.label_id
+            WHERE l.name = '0' ORDER BY ci.item_id
+        """).fetchall()
+        connection.execute(
+            "UPDATE classification_items SET image_asset_id = ? WHERE item_id = ?",
+            (kept_items[0][1], kept_items[1][0]),
+        )
+    original_bytes = source.read_bytes()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    orchestrator = Orchestrator(
+        tmp_path / "orchestrator.sqlite", workspace_root=workspace,
+        training_catalog_roots=[source.parent],
+    )
+    entry = orchestrator.scan_training_catalog()["entries"][0]
+
+    with TestClient(create_app(orchestrator)) as client:
+        endpoint = f"/v1/training-catalog/{entry['catalog_id']}:freeze/schedule"
+        assert client.post(endpoint, json={"minimum_class_count": 0}).status_code == 422
+        response = client.post(endpoint, json={"minimum_class_count": 2})
+        assert response.status_code == 202
+        operation_id = response.json()["operation"]["operation_id"]
+        for _ in range(100):
+            operation = client.get(f"/v1/operations/{operation_id}").json()
+            if operation["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+        assert operation["status"] == "completed", operation.get("error")
+        result = operation["result"]
+        assert result["entry"]["catalog_id"] != entry["catalog_id"]
+        assert result["entry"]["status"] == "frozen"
+        assert result["entry"]["training_set_family"] == entry["training_set_family"]
+        assert result["entry"]["training_set_version"].startswith("Min 2 examples")
+        assert result["entry"]["classes"] == [{"name": "0", "item_count": 2}]
+        assert result["dataset"]["lifecycle"] == "frozen"
+        assert client.get(f"/v1/training-catalog/{entry['catalog_id']}").json()["entry"]["status"] == "working"
+
+    with sqlite3.connect(result["entry"]["path"]) as connection:
+        assert connection.execute("SELECT class_index, name FROM classification_labels").fetchall() == [(0, "0")]
+        assert connection.execute("SELECT count(*) FROM dataset_items").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM assets").fetchone()[0] == 1
+        assert connection.execute("""
+            SELECT vocabulary_node_id FROM taxonomy_concepts ORDER BY vocabulary_node_id
+        """).fetchall() == [("common",), ("root",)]
+        assert connection.execute("SELECT count(*) FROM classification_label_concepts").fetchone()[0] == 1
+    assert source.read_bytes() == original_bytes

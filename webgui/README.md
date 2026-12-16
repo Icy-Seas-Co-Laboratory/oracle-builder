@@ -70,8 +70,9 @@ activation or saliency products. The application shell follows the scientific
 study workflow: **Prepare → Design → Run → Review**.
 
 The Live Dashboard shares the workspace refresh coordinator, supports run
-selection, batch/epoch charts, and metric, timing, fleet, queue, and publication
-detail dialogs. Charts expose sampled values and individual point tooltips.
+selection, epoch charts, and metric, timing, fleet, queue, and publication
+detail dialogs. Overview is the default. Each active model run has one tab
+whose controls follow the current unit as checkpoints are committed.
 Updates can be paused; refresh failures retain the last snapshot with a visible
 stale-data notice. Native dialogs support Escape and restore focus on close.
 
@@ -88,14 +89,28 @@ split policy and class-by-split coverage report when available.
 The dashboard reads `/v1/jobs/{job_id}/telemetry`, a compact latest-event-per-type
 snapshot. The complete `/events` audit ledger is unchanged. Completed units are
 cached for the lifetime of the dashboard; at most four telemetry reads run at
-once. Batch charts show the latest bounded worker trace window, while completed
-epoch histories are assembled across units. Timing details load when opened.
+once. Completed epoch histories are assembled across units. Batch counts drive
+the epoch progress bar. Training time, wall time, mean epoch duration, and
+estimated remaining time are shown where telemetry supports them.
 Individual metric charts are available under an expandable section.
 
 Deploy the Orchestrator and GUI together when updating this telemetry contract.
 
-Model Runs places search and paginated results first; pretraining checkpoints
-are in a collapsible section. Plot values have an accessible table alternative.
+Model Runs starts with a single search across model names, architectures,
+datasets, model metadata, and tags. Open **Advanced filters** to combine that
+search with catalog dropdowns or numeric and date comparisons. Active filters
+can be removed individually or cleared together. Selecting a row opens
+inspection below the table or in a shareable full-page inspector. Architecture
+details follow the selected module. Self-supervised artifacts add a
+Representation pretraining module with the saved configuration and curves.
+**Copy model JSON** copies a portable overview of the selected model, including
+recorded inputs, architecture, training, evaluation, and inference benchmarks.
+The original `model/contract.json` in the artifact archive describes the
+serving interface.
+Comparison has sortable Training metrics, Architecture, and Benchmarks tables.
+Visual analysis supports metric plots against trainable parameters, recorded
+input tensor size, or amortized inference latency. Benchmark values retain the
+recorded batch size and device context.
 Comparison deltas use improvement colors only when evaluation compatibility is
 recorded for every member. Operational errors remain visible until dismissed,
 and Operations participates in the shared refresh loop while retaining its last

@@ -5,7 +5,7 @@
 	import { formatNumber } from '$lib/number-format';
 	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
 	import PairedMetricPlot from '$lib/PairedMetricPlot.svelte';
-	import SplitMetricPlot from '$lib/SplitMetricPlot.svelte';
+	import { activeDashboardRunTabs, dashboardRunRows, epochProgress } from '$lib/live-dashboard';
 	import { phaseId, visibleMetricKeys, collectPhaseEpochs } from '$lib/training-telemetry';
 
 	export let onfailure: (message: string) => void = () => {};
@@ -31,12 +31,11 @@
 	const completedTelemetry = new Map<string, string>();
 	let pendingSelection = false;
 	let selectedJobId = '';
-	let traceMode: 'batch' | 'epoch' = 'epoch';
+	let dashboardTab = 'overview';
 	let selectedSslMetric = 'loss';
-	const traceModeStorageKey = 'oracle-builder.dashboard.detail-chart-mode';
 	let runFilter: 'active' | 'all' = 'active';
 	let dialog: HTMLDialogElement;
-	let detail: { kind: string; title: string; metric?: string; data?: RecordValue; mode?: 'batch' | 'epoch' } | null = null;
+	let detail: { kind: string; title: string; metric?: string; data?: RecordValue } | null = null;
 	let detailValuesOpen = false;
 	let returnFocus: HTMLElement | null = null;
 
@@ -48,6 +47,10 @@
 	const format = (value: unknown) => formatNumber(number(value));
 	const date = (value: unknown) => value && Number.isFinite(Date.parse(String(value))) ? new Date(String(value)).toLocaleString() : 'Not yet';
 	const duration = (value: unknown) => { const seconds = number(value); return seconds === null ? '—' : seconds < 60 ? `${seconds.toFixed(1)}s` : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`; };
+	const elapsedSince = (value: unknown) => {
+		const timestamp = Date.parse(String(value ?? ''));
+		return Number.isFinite(timestamp) ? duration(Math.max(0, (Date.now() - timestamp) / 1000)) : '—';
+	};
 	const bytes = (value: unknown) => { const n = number(value); return n === null ? '—' : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`; };
 	const activeStatus = new Set(['queued', 'leased', 'acknowledged', 'running', 'uploading', 'publishing', 'publication_pending', 'cancel_requested']);
 	const visibleStatus = new Set([...activeStatus, 'paused', 'publication_paused']);
@@ -73,23 +76,6 @@
         })), phase);
     }
 
-	function currentEpochBatches(job: RecordValue | null, sourceEvents: Record<string, RecordValue[]>, current: RecordValue): RecordValue[] {
-		if (!job) return [];
-		const epoch = number(object(current.progress).epoch);
-		if (epoch === null) return [];
-		const byBatch = new Map<number, RecordValue>();
-		for (const event of sourceEvents[String(job.job_id)] ?? []) {
-			if (!['worker.training_progress', 'training_progress'].includes(String(event.event_type))) continue;
-			const data = object(event.data);
-			if (phaseId(data, phaseId(current, isSslInitialize(job) ? 'self_supervised' : 'supervised')) !== phaseId(current, isSslInitialize(job) ? 'self_supervised' : 'supervised')) continue;
-			if (number(object(data.progress).epoch) !== epoch) continue;
-			for (const point of records(data.trace)) {
-				const batch = number(point.batch);
-				if (batch !== null) byBatch.set(batch, point);
-			}
-		}
-		return [...byBatch.values()].sort((a, b) => Number(a.batch) - Number(b.batch));
-	}
 	const metricInfo: Record<string, string> = {
 		loss: 'The objective being minimized. Lower values generally indicate a better fit; compare validation loss to check generalization.',
 		accuracy: 'Fraction of correct predictions. Accuracy alone can hide poor performance on rare classes.',
@@ -110,6 +96,12 @@
 	$: busyWorkers = currentWorkers.filter((worker) => worker.state === 'leased');
 	$: unavailableWorkers = currentWorkers.filter((worker) => worker.state === 'unhealthy');
 	$: activeLeases = leases.filter((lease) => ['active', 'acknowledged', 'uploading'].includes(String(lease.status)));
+	$: activeModelTabs = activeDashboardRunTabs(jobs, logicalRunId, isVerification).sort((a, b) => jobName(a.job).localeCompare(jobName(b.job)));
+	$: if (dashboardTab !== 'overview' && !activeModelTabs.some((tab) => tab.runId === dashboardTab)) dashboardTab = 'overview';
+	$: if (dashboardTab !== 'overview') {
+		const tab = activeModelTabs.find((item) => item.runId === dashboardTab);
+		if (tab && selectedJobId !== String(tab.job.job_id)) selectedJobId = String(tab.job.job_id);
+	}
 	$: focusedJob = jobs.find((job) => String(job.job_id) === selectedJobId) ?? trainingJobs.find((job) => job.status === 'running') ?? activeJobs[0] ?? pausedJobs[0] ?? jobs[0] ?? null;
 	$: focusedRunId = logicalRunId(focusedJob);
 	$: focusedExecutionRun = focusedRunId ? executionRuns[focusedRunId] ?? {} : {};
@@ -136,27 +128,39 @@
 	$: plannedTrainingEpochs = number(postTraining.planned_epochs) ?? (focusedJob ? number(segment(focusedJob).total_epochs) : null);
 	$: stoppedEarly = postTraining.stopped_early === true || (isFinalizing && completedTrainingEpochs !== null && plannedTrainingEpochs !== null && completedTrainingEpochs < plannedTrainingEpochs);
 	$: postStageFraction = (number(postTraining.stage_index) ?? 1) - (postTraining.status === 'completed' ? 0 : 1) + (postTraining.status === 'completed' ? 0 : (number(postTraining.stage_fraction) ?? ((number(postTraining.completed_items) ?? 0) / (number(postTraining.total_items) || 1))));
-	$: liveMetrics = isFinalizing ? object(snapshot.completed_metrics) : object(snapshot.metrics);
+	$: liveMetrics = object(snapshot.completed_metrics);
 	$: currentPhase = phaseId(snapshot, expectedPhase);
 	$: epochHistory = completedEpochHistory(focusedRunJobs, events, currentPhase);
 	$: sslEpochHistory = completedEpochHistory(focusedRunJobs, events, 'self_supervised');
 	$: completedSslMetrics = visibleMetricKeys(sslEpochHistory.map((point) => ({ ...point, phase_id: 'self_supervised' })), 'self_supervised');
 	$: if (completedSslMetrics.length && !completedSslMetrics.includes(selectedSslMetric)) selectedSslMetric = completedSslMetrics[0];
-	$: currentBatchTrace = currentEpochBatches(focusedJob, events, currentSnapshot);
-	$: phaseMetricCandidates = visibleMetricKeys([...epochHistory, ...currentBatchTrace].map((point) => ({ ...point, phase_id: currentPhase })), currentPhase);
-	$: learningMetricKeys = phaseMetricCandidates.filter((key) => epochHistory.some((point) => number(point[key]) !== null || number(point[`val_${key}`]) !== null) || currentBatchTrace.some((point) => number(point[key]) !== null));
-	$: trace = traceMode === 'batch' ? currentBatchTrace : epochHistory;
-	$: detailTrace = detail?.mode === 'epoch' ? epochHistory : currentBatchTrace;
-	$: chartKeys = phaseMetricCandidates.filter((key) => trace.some((point) => number(point[key]) !== null || number(point[`val_${key}`]) !== null));
-	$: progress = object(snapshot.progress);
-	$: timing = object(snapshot.timing);
+	$: phaseMetricCandidates = visibleMetricKeys(epochHistory.map((point) => ({ ...point, phase_id: currentPhase })), currentPhase);
+	$: learningMetricKeys = phaseMetricCandidates.filter((key) => epochHistory.some((point) => number(point[key]) !== null || number(point[`val_${key}`]) !== null));
+	$: chartKeys = phaseMetricCandidates.filter((key) => epochHistory.some((point) => number(point[key]) !== null || number(point[`val_${key}`]) !== null));
+	$: currentProgress = object(currentSnapshot.progress);
+	$: timing = object(currentSnapshot.timing);
 	$: focusedTiming = focusedJob ? timings[String(focusedJob.job_id)] ?? {} : {};
 	$: summary = object(focusedTiming.summary);
 	$: stages = [...records(focusedTiming.stages), ...records(focusedTiming.derived_stages)];
-	$: totalEpochs = number(progress.total_epochs);
-	$: epoch = number(progress.epoch);
-	$: progressPercent = totalEpochs && epoch !== null ? Math.min(100, Math.max(0, (epoch - 1 + ((number(progress.completed_batches) ?? 0) / (number(progress.total_batches) || 1))) / totalEpochs * 100)) : null;
-	$: displayedJobs = runFilter === 'active' ? jobs.filter((job) => visibleStatus.has(String(job.status))) : jobs.slice(0, 30);
+	$: totalEpochs = number(currentProgress.total_epochs) ?? (focusedJob ? number(segment(focusedJob).total_epochs) : null);
+	$: epoch = number(currentProgress.epoch) ?? (completedTrainingEpochs !== null && totalEpochs ? Math.min(completedTrainingEpochs + 1, totalEpochs) : null);
+	$: completedEpochProgress = epochProgress(epoch, number(currentProgress.completed_epochs) ?? completedTrainingEpochs,
+		number(currentProgress.completed_batches), number(currentProgress.total_batches));
+	$: progressPercent = totalEpochs && completedEpochProgress !== null ? Math.min(100, completedEpochProgress / totalEpochs * 100) : null;
+	$: priorTrainingSeconds = number(summary.prior_training_seconds);
+	$: priorEpochCount = number(summary.prior_completed_epoch_count) ?? 0;
+	$: currentEpochCount = number(timing.completed_epoch_count) ?? 0;
+	$: completedEpochCount = priorEpochCount + currentEpochCount;
+	$: currentTrainingSeconds = number(timing.elapsed_seconds);
+	$: activeTrainingSeconds = currentTrainingSeconds === null && priorTrainingSeconds === null ? null : (priorTrainingSeconds ?? 0) + (currentTrainingSeconds ?? 0);
+	$: priorEpochSeconds = number(summary.prior_completed_epoch_seconds) ?? 0;
+	$: currentEpochSeconds = number(timing.completed_epoch_seconds) ?? 0;
+	$: averageEpochSeconds = completedEpochCount > 0 ? (priorEpochSeconds + currentEpochSeconds) / completedEpochCount : null;
+	$: logicalRunStartedAt = focusedRunJobs.map((job) => String(job.started_at ?? '')).filter((value) => Number.isFinite(Date.parse(value))).sort()[0] ?? focusedJob?.started_at;
+	$: remainingEpochs = totalEpochs !== null && completedEpochProgress !== null ? Math.max(0, totalEpochs - completedEpochProgress) : null;
+	$: estimatedRemainingSeconds = !isFinalizing && averageEpochSeconds !== null && remainingEpochs !== null ? averageEpochSeconds * remainingEpochs : null;
+	$: runRows = dashboardRunRows(jobs, logicalRunId, isVerification);
+	$: displayedJobs = runFilter === 'active' ? runRows.filter((job) => visibleStatus.has(String(job.status))) : runRows.slice(0, 30);
 	$: publicationJobs = jobs.filter((job) => uploads[String(job.job_id)] || events[String(job.job_id)]?.some((event) => String(event.event_type).startsWith('output_'))).slice(0, 6);
 	$: stats = [
 		{ kind: 'runs', title: 'Training runs', value: trainingJobs.length, note: `${verificationJobs.length} verifying separately`, accent: 'teal' },
@@ -231,21 +235,34 @@
 		} catch (error) { refreshError = error instanceof Error ? error.message : 'Could not refresh execution state.'; if (manual) onfailure(refreshError); }
 		finally { loading = false; if (pendingSelection && !disposed) { pendingSelection = false; void load(true); } }
 	}
-	async function selectJob(id: string) { selectedJobId = id; if (loading) pendingSelection = true; else await load(true); }
-	function setTraceMode(mode: 'batch' | 'epoch') {
-		traceMode = mode;
-		try { localStorage.setItem(traceModeStorageKey, mode); } catch { /* Browsers may disable local storage. */ }
+	async function selectJob(id: string) {
+		selectedJobId = id;
+		const job = jobs.find((candidate) => String(candidate.job_id) === id);
+		const runId = job ? logicalRunId(job) : '';
+		dashboardTab = runId && activeModelTabs.some((tab) => tab.runId === runId) ? runId : 'overview';
+		if (loading) pendingSelection = true;
+		else await load(true);
+	}
+	async function selectDashboardTab(tab: string, job?: RecordValue) {
+		dashboardTab = tab;
+		if (job) selectedJobId = String(job.job_id);
+		if (loading) pendingSelection = true;
+		else await load(true);
 	}
 	function metrics(source: RecordValue) { const order = ['loss', 'accuracy', 'macro_f1', 'learning_rate']; return Object.entries(source).filter((entry): entry is [string, number] => number(entry[1]) !== null).sort(([a], [b]) => (order.includes(a) ? order.indexOf(a) : 99) - (order.includes(b) ? order.indexOf(b) : 99)).slice(0, 8); }
-	async function openDetail(kind: string, title: string, metric?: string, data?: RecordValue, mode: 'batch' | 'epoch' = traceMode) {
+	async function openDetail(kind: string, title: string, metric?: string, data?: RecordValue) {
 		if (kind === 'timing' && focusedJob) {
-			try { timings = { ...timings, [String(focusedJob.job_id)]: await api.jobTiming(String(focusedJob.job_id)) }; }
+			try {
+				const id = String(focusedJob.job_id);
+				const result = await api.jobTiming(id);
+				timings = { ...timings, [id]: { ...timings[id], ...result, summary: { ...object(result.summary), ...object(timings[id]?.summary) } } };
+			}
 			catch (error) { onfailure(error instanceof Error ? error.message : 'Could not load timing.'); }
 		}
 		returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		if (focusedJob && ['metric', 'timing'].includes(kind)) selectedJobId = String(focusedJob.job_id);
 		detailValuesOpen = false;
-		detail = { kind, title, metric, data, mode }; await tick(); dialog.showModal();
+		detail = { kind, title, metric, data }; await tick(); dialog.showModal();
 	}
 	function closeDetail() { dialog.close(); detail = null; returnFocus?.focus(); }
 	function commandLabel(command: RecordValue | undefined) {
@@ -310,10 +327,6 @@
 		return uploads[String(job.job_id)]?.status === 'finalized' ? 'Staged · sealing' : 'Transferring';
 	}
 	onMount(() => {
-		try {
-			const saved = localStorage.getItem(traceModeStorageKey);
-			if (saved === 'batch' || saved === 'epoch') traceMode = saved;
-		} catch { /* Use the epoch default when storage is unavailable. */ }
 		void load();
 		const unsubscribe = subscribeOperationalRefresh(() => { void load(); });
 		return () => { disposed = true; unsubscribe(); };
@@ -327,18 +340,32 @@
 	</header>
 	{#if refreshError}<div class="refresh-warning" role="alert"><strong>Showing the last available snapshot.</strong> {refreshError}</div>{/if}
 	{#if detailError}<div class="refresh-warning" role="status">{detailError}</div>{/if}
+	<nav class="dashboard-tabs" aria-label="Live dashboard views">
+		<button class:chosen={dashboardTab === 'overview'} aria-current={dashboardTab === 'overview' ? 'page' : undefined} on:click={() => selectDashboardTab('overview')}>Overview</button>
+		{#each activeModelTabs as tab}
+			<button class:chosen={dashboardTab === tab.runId} aria-current={dashboardTab === tab.runId ? 'page' : undefined} on:click={() => selectDashboardTab(tab.runId, tab.job)}>{jobName(tab.job)}<small>{label(text(tab.job.status))}</small></button>
+		{/each}
+	</nav>
+	{#if dashboardTab === 'overview'}
 	<section class="dashboard-stats" aria-label="Execution summary">
 		{#each stats as stat}<button class="stat-card {stat.accent}" on:click={() => openDetail(stat.kind, stat.title)} aria-label={`${stat.title}: ${stat.value}. View details`}><span>{stat.title}<b>↗</b></span><strong>{initialized ? stat.value : '—'}</strong><small>{stat.note}</small></button>{/each}
 	</section>
+	{/if}
 
-	<div class="main-grid">
+	<div class="main-grid" class:overview-grid={dashboardTab === 'overview'}>
+		{#if dashboardTab !== 'overview'}
 		<section class="panel focus-panel">
 			<div class="section-heading"><div><p class="eyebrow">RUN SPOTLIGHT</p><h2>{focusedJob ? jobName(focusedJob) : 'Ready for your next experiment'}</h2></div>{#if focusedJob}<span class="status {text(focusedJob.status)}">{isVerification(focusedJob) ? 'Verification' : isFinalizing && focusedJob.status === 'running' ? 'Generating artifacts' : label(text(focusedJob.status))}</span>{/if}</div>
-			{#if jobs.length}<label class="run-picker">Inspect a run<select value={focusedJob?.job_id} on:change={(event) => selectJob(event.currentTarget.value)}>{#each jobs as job}<option value={String(job.job_id)}>{jobName(job)} · {isVerification(job) ? 'verification' : text(job.status)} · {String(job.job_id).slice(0, 8)}</option>{/each}</select></label>{/if}
 			{#if focusedJob}
 				{#if ['publishing', 'publication_pending', 'publication_paused'].includes(String(focusedJob.status))}<div class="refresh-warning" role="status"><strong>Output publication needs attention.</strong> {text(focusedJob.error, 'The worker is retaining the completed output.')} {focusedJob.status === 'publication_paused' ? 'Resume to allow another upload attempt.' : 'The worker will retry while it is online. You can pause, restart, or stop this unit below.'}</div>{/if}
 				<p class="phase-message">{focusedJob && isPretrainingHandoff(focusedJob) ? 'Preparing the selected pretrained weights for supervised training.' : focusedJob && isPosthocFit(focusedJob) ? text(focusedPosthocEvent?.message, text(latest(focusedJob, events)?.message, 'Waiting for a worker to start the fit.')) : isFinalizing ? text(postTraining.stage, postActivityDone ? 'Post-training artifacts complete' : 'Preparing post-training artifacts') : text(currentSnapshot.message, text(latest(focusedJob, events)?.message, text(snapshot.message, 'Waiting for the worker to report progress.')))}</p>
 				<div class="run-context"><span>Worker <strong>{workerName(focusedJob.worker_id)}</strong></span><span>Telemetry <strong>{snapshot.updated_at ? date(snapshot.updated_at) : 'Not yet available'}</strong></span><span>Heartbeat <strong>{focusedHeartbeat.received_at ? date(focusedHeartbeat.received_at) : 'Not reported'}</strong></span>{#if pretrainingSource.mode === 'pretraining'}<span>Pretraining <strong>Reused</strong></span>{/if}{#if sslBudget}<span>SSL budget <strong>{format(sslBudget)} epochs</strong></span>{/if}{#if supervisedBudget}<span>Supervised budget <strong>{format(supervisedBudget)} epochs</strong></span>{/if}</div>
+				<section class="timing-summary" aria-label="Training timing">
+					<div><small>Time since started</small><strong>{elapsedSince(logicalRunStartedAt)}</strong></div>
+					<div><small>Active training</small><strong>{duration(activeTrainingSeconds)}</strong></div>
+					<div><small>Mean epoch</small><strong>{duration(averageEpochSeconds)}</strong></div>
+					<div><small>Estimated remaining</small><strong>{duration(estimatedRemainingSeconds)}</strong></div>
+				</section>
 				{#if currentPhase === 'supervised' && sslEpochHistory.length}<details class="phase-message"><summary><strong>SSL phase complete</strong> · {Math.max(...sslEpochHistory.map((point) => Number(point.epoch)))} completed SSL epochs</summary><p>Supervised charts exclude these SSL points.</p><label>SSL metric<select bind:value={selectedSslMetric}>{#each completedSslMetrics as key}<option value={key}>{label(key)}</option>{/each}</select></label><PairedMetricPlot points={sslEpochHistory} metric={selectedSslMetric} title={`Completed SSL ${label(selectedSslMetric)}`} mode="epoch" validationExpected={false} /></details>{/if}
 				{#if !isPosthocFit(focusedJob)}<details class="execution-context"><summary>Execution and checkpoint details</summary><div class="unit-context"><span>Run <strong>{text(focusedRunId)}</strong></span><span>Unit <strong>{text(object(focusedJob.work_unit).sequence)} · {label(text(object(focusedJob.work_unit).phase))}</strong></span><span>Attempt <strong>{text(focusedLease.generation ?? focusedLease.attempt_id, 'Not leased')}</strong></span><span>Committed cursor <strong>{text(focusedExecutionRun.completed_epoch, 'Not committed')}</strong></span><span>Checkpoint <strong>{text(committedCheckpoint.artifact_id, 'None committed')}</strong></span></div></details>{/if}
 				{#if isFinalizing}<section class="post-training-status" aria-label="Post-training activity"><strong>{stoppedEarly ? 'Training ended early' : 'Training epochs complete'}</strong><p>{completedTrainingEpochs === null ? 'Training has ended.' : `${completedTrainingEpochs} of ${format(plannedTrainingEpochs)} planned epochs completed.`} {postActivityDone ? 'Final artifacts were generated.' : stoppedEarly ? 'The early-stopping rule ended training; the worker is now generating final artifacts.' : 'The worker is now generating final artifacts.'}</p><div><span>{postTraining.stage ? `Stage ${format(postTraining.stage_index)} of ${format(postTraining.total_stages)} · ${text(postTraining.stage)}` : postActivityDone ? 'Final artifacts complete' : 'Waiting for the worker to report its artifact stage'}</span>{#if number(postTraining.total_items)}<small>{format(postTraining.completed_items)} / {format(postTraining.total_items)} items</small>{:else if postTraining.status}<small>{label(text(postTraining.status))} · {duration(postTraining.elapsed_seconds)}</small>{/if}</div>{#if postTraining.activity}<p class="post-activity" role="status">{text(postTraining.activity)}</p>{/if}{#if number(postTraining.total_stages)}<progress max={Number(postTraining.total_stages)} value={Math.min(Number(postTraining.total_stages), postStageFraction)} aria-label="Post-training artifact progress"></progress>{/if}</section>{/if}
@@ -353,21 +380,30 @@
 				{:else if isPretrainingHandoff(focusedJob)}
 					<section class="post-training-status" aria-label="Pretraining handoff"><strong>Loading pretrained weights</strong><p>The worker is validating and preparing the selected pretraining result. Supervised training follows this handoff.</p></section>
 				{:else if Object.keys(snapshot).length}
-					{#if !isFinalizing}<div class="progress-heading"><strong>{currentPhase === 'self_supervised' ? `SSL · ${text(snapshot.method, 'representation learning')}` : 'Supervised training'} · Epoch {format(progress.epoch)} <span>/ {format(progress.total_epochs)}</span></strong><span>Batch {format(progress.completed_batches ?? progress.batch)} / {format(progress.total_batches)}</span></div>{#if progressPercent !== null}<progress max="100" value={progressPercent} aria-label="Training progress"></progress>{/if}{/if}
-					<div class="metric-section-label"><strong>{currentPhase === 'self_supervised' ? 'Self-supervised representation metrics' : 'Neural classifier metrics'}</strong><small>{currentPhase === 'self_supervised' ? 'SSL has no held-out validation pass. These values describe the representation objective and health.' : isFinalizing ? "Last completed neural training epoch; post-hoc scores appear in the model inspector after fitting." : "Current neural training batch. Validation is measured after each epoch."}</small></div>
-					<div class="metric-cards">{#each metrics(liveMetrics).slice(0, 4) as [key, value]}<button on:click={() => openDetail('metric', label(key), key, undefined, isFinalizing ? 'epoch' : 'batch')} title={metricInfo[key] ?? 'Click for metric details and sampled values.'}><span>{label(key)} <i>↗</i></span><strong>{format(value)}</strong><small>{currentPhase === 'self_supervised' ? 'SSL · current batch' : isFinalizing ? 'Supervised · last epoch' : 'Supervised · current batch'}</small></button>{/each}</div>
-					<section class="learning-section" aria-label="Phase-specific learning curves"><div class="learning-section-head"><div><h3>{currentPhase === 'self_supervised' ? 'SSL learning curves' : 'Supervised learning curves'}</h3><p>{currentPhase === 'self_supervised' ? 'Completed SSL epochs and current SSL batches. Validation is not collected during SSL.' : 'Completed epochs and the latest reported batch window share a metric scale'}</p></div><span>Epoch → batch</span></div>{#if learningMetricKeys.length}<div class="learning-stack">{#each learningMetricKeys as key}<div class="learning-card"><strong>{label(key)}</strong><SplitMetricPlot validationExpected={currentPhase !== 'self_supervised'} epochs={epochHistory} batches={currentBatchTrace} metric={key} title={label(key)} currentEpoch={epoch} /></div>{/each}</div>{:else}<div class="quiet-empty compact">Metrics will appear when training batches arrive.</div>{/if}</section>
-					<details><summary>Explore individual metric charts</summary><div class="chart-heading"><h3>{currentPhase === 'self_supervised' ? 'SSL detailed charts' : 'Supervised detailed charts'}</h3><div class="segmented" aria-label="Chart interval"><button class:chosen={traceMode === 'batch'} aria-pressed={traceMode === 'batch'} on:click={() => setTraceMode('batch')}>Batches</button><button class:chosen={traceMode === 'epoch'} aria-pressed={traceMode === 'epoch'} on:click={() => setTraceMode('epoch')}>Epochs</button></div></div>
-					{#if chartKeys.length}<div class="chart-grid">{#each chartKeys as key}<button class="chart-card" on:click={() => openDetail('metric', label(key), key)} aria-label={`Expand ${label(key)} chart`}><header><strong>{label(key)}</strong><span>Explore ↗</span></header><PairedMetricPlot showValues={false} validationExpected={currentPhase !== 'self_supervised'} points={trace} metric={key} title={label(key)} mode={traceMode} validationValue={number(epochHistory.at(-1)?.[`val_${key}`])} validationLabel={`Validation after epoch ${format(epochHistory.at(-1)?.epoch)}`} /></button>{/each}</div><p class="chart-note">{currentPhase === 'self_supervised' ? 'SSL objective and health metrics use their own scales. No validation pass is performed during this phase.' : 'Training and validation share each metric’s scale · validation is measured after each epoch · batch charts show the current epoch only'}</p>{:else}<div class="quiet-empty">{traceMode === 'epoch' ? 'Completed epoch metrics will appear after the first epoch.' : 'Waiting for sampled batch metrics.'}</div>{/if}</details>
-				{:else}<div class="quiet-empty"><span class="empty-symbol">{isVerification(focusedJob) ? '✓' : '◌'}</span><h3>{isVerification(focusedJob) ? 'Preflight before training' : 'Waiting for training telemetry'}</h3><p>{isVerification(focusedJob) ? 'The worker checks the dataset, builds the model, and probes batch capacity. This job does not train or save a model.' : 'Metrics appear when the worker reports its first training batch.'}</p></div>{/if}
-				{#if !isPosthocFit(focusedJob)}<button class="timing-strip" on:click={() => openDetail('timing', 'Where the time goes')}><span>Elapsed<strong>{duration(timing.elapsed_seconds ?? summary.runtime_seconds)}</strong></span><span>Throughput<strong>{format(timing.batches_per_second)} <small>batches/s</small></strong></span><span>Queue wait<strong>{duration(summary.queue_seconds)}</strong></span><b>Timing details ↗</b></button>{/if}
+					{#if !isFinalizing}<div class="progress-heading"><strong>{currentPhase === 'self_supervised' ? `SSL · ${text(snapshot.method, 'representation learning')}` : 'Supervised training'} · Epoch {format(epoch)} <span>/ {format(totalEpochs)}</span></strong><span>{progressPercent === null ? 'In progress' : `${progressPercent.toFixed(0)}% complete`}</span></div>{#if progressPercent !== null}<progress max="100" value={progressPercent} aria-label="Training progress"></progress>{/if}{/if}
+					<div class="metric-section-label"><strong>{currentPhase === 'self_supervised' ? 'Self-supervised representation metrics' : 'Neural classifier metrics'}</strong><small>{currentPhase === 'self_supervised' ? 'SSL has no held-out validation pass. These values describe the representation objective and health after each epoch.' : isFinalizing ? 'Last completed neural training epoch; post-hoc scores appear in the model inspector after fitting.' : 'Metrics are recorded after each completed epoch. Validation follows every supervised epoch.'}</small></div>
+					<div class="metric-cards">{#each metrics(liveMetrics).slice(0, 4) as [key, value]}<button on:click={() => openDetail('metric', label(key), key)} title={metricInfo[key] ?? 'Click for metric details and completed epochs.'}><span>{label(key)} <i>↗</i></span><strong>{format(value)}</strong><small>{currentPhase === 'self_supervised' ? 'SSL · completed epoch' : 'Supervised · completed epoch'}</small></button>{/each}</div>
+					<section class="learning-section" aria-label="Phase-specific learning curves"><div class="learning-section-head"><div><h3>{currentPhase === 'self_supervised' ? 'SSL learning curves' : 'Supervised learning curves'}</h3><p>{currentPhase === 'self_supervised' ? 'Completed SSL epochs. Validation is not collected during SSL.' : 'Training and validation are recorded after each completed epoch.'}</p></div><span>Per epoch</span></div>{#if learningMetricKeys.length}<div class="learning-stack">{#each learningMetricKeys as key}<div class="learning-card"><strong>{label(key)}</strong><PairedMetricPlot validationExpected={currentPhase !== 'self_supervised'} points={epochHistory} metric={key} title={label(key)} mode="epoch" validationValue={number(epochHistory.at(-1)?.[`val_${key}`])} validationLabel={`Validation after epoch ${format(epochHistory.at(-1)?.epoch)}`} /></div>{/each}</div>{:else}<div class="quiet-empty compact">Metrics will appear after the first completed epoch.</div>{/if}</section>
+					<details><summary>Explore individual metric charts</summary><div class="chart-heading"><h3>{currentPhase === 'self_supervised' ? 'SSL detailed charts' : 'Supervised detailed charts'}</h3></div>
+					{#if chartKeys.length}<div class="chart-grid">{#each chartKeys as key}<button class="chart-card" on:click={() => openDetail('metric', label(key), key)} aria-label={`Expand ${label(key)} chart`}><header><strong>{label(key)}</strong><span>Explore ↗</span></header><PairedMetricPlot showValues={false} validationExpected={currentPhase !== 'self_supervised'} points={epochHistory} metric={key} title={label(key)} mode="epoch" validationValue={number(epochHistory.at(-1)?.[`val_${key}`])} validationLabel={`Validation after epoch ${format(epochHistory.at(-1)?.epoch)}`} /></button>{/each}</div><p class="chart-note">{currentPhase === 'self_supervised' ? 'SSL objective and health metrics use their own scales. No validation pass is performed during this phase.' : 'Training and validation share each metric’s scale and are recorded after every completed epoch.'}</p>{:else}<div class="quiet-empty">Completed epoch metrics will appear after the first epoch.</div>{/if}</details>
+				{:else}<div class="quiet-empty"><span class="empty-symbol">{isVerification(focusedJob) ? '✓' : '◌'}</span><h3>{isVerification(focusedJob) ? 'Preflight before training' : 'Waiting for training telemetry'}</h3><p>{isVerification(focusedJob) ? 'The worker checks the dataset, builds the model, and probes batch capacity. This job does not train or save a model.' : 'Metrics appear after the worker completes its first training epoch.'}</p></div>{/if}
+				{#if !isPosthocFit(focusedJob)}<button class="timing-strip" on:click={() => openDetail('timing', 'Where the time goes')}><span>Active training<strong>{duration(activeTrainingSeconds)}</strong></span><span>Mean epoch<strong>{duration(averageEpochSeconds)}</strong></span><span>Queue wait<strong>{duration(summary.queue_seconds)}</strong></span><b>Timing details ↗</b></button>{/if}
 			{:else if !initialized}<p role="status">Loading run telemetry…</p>{:else}<div class="quiet-empty"><span class="empty-symbol">◈</span><p>Add a run to the queue, verify it, then start training. Progress will appear here.</p><a href="#queue">Open training queue →</a></div>{/if}
 		</section>
+		{/if}
 
+		{#if dashboardTab === 'overview'}
+		{#if selectedJobId && focusedJob && ['paused', 'publication_paused'].includes(String(focusedJob.status))}
+			<section class="panel paused-recovery" aria-label="Paused run recovery controls">
+				<div class="section-heading"><div><p class="eyebrow">RECOVERY</p><h2>{jobName(focusedJob)}</h2><p>Paused work remains recoverable from the overview.</p></div><span class="status {text(focusedJob.status)}">{label(text(focusedJob.status))}</span></div>
+				<section class="command-strip" aria-label="Paused worker controls"><div><strong>Worker control</strong><small>{commandLabel(latestCommand)}</small></div><div class="command-actions"><button class="secondary small" disabled={!canCommand('restart', focusedJob) || Boolean(commandAction)} on:click={() => issueCommand('restart')}>Restart unit</button>{#if canRestartFailed(focusedJob)}<button class="secondary small" disabled={Boolean(commandAction)} on:click={() => restartFailed(focusedJob)}>{restartPhase(focusedJob) === 'finalize' ? 'Retry finalization' : 'Restart failed unit'}</button>{/if}<button class="secondary small" disabled={!canCommand('resume', focusedJob) || Boolean(commandAction)} on:click={() => issueCommand('resume')}>{focusedJob.status === 'publication_paused' ? 'Retry publication' : 'Resume'}</button><button class="secondary danger small" disabled={!canCommand('stop_now', focusedJob) || Boolean(commandAction)} on:click={() => issueCommand('stop_now')}>Stop now</button></div>{#if commandMessage}<p role="status">{commandMessage}</p>{/if}</section>
+			</section>
+		{/if}
 		<aside class="dashboard-aside">
 			<section class="panel capacity-panel"><div class="section-heading"><div><p class="eyebrow">CAPACITY</p><h2>Worker fleet</h2></div><button class="text-button" on:click={() => openDetail('workers', 'Worker fleet')}>Details ↗</button></div><div class="capacity-count"><strong>{currentWorkers.filter((worker) => worker.state === 'idle').length}</strong><span>idle workers<br /><small>{busyWorkers.length} busy · {unavailableWorkers.length} unavailable</small></span></div><div class="capacity-bar" aria-label={`${busyWorkers.length} of ${currentWorkers.length} workers busy`}>{#each currentWorkers as worker}<span class:busy={worker.state === 'leased'} class:unavailable={worker.state === 'unhealthy'} title={`${text(worker.name)}: ${text(worker.state)}`}></span>{/each}</div><div class="fleet-list">{#each currentWorkers.slice(0, 5) as worker}<button on:click={() => openDetail('worker', text(worker.name), undefined, worker)}><span class="worker-dot {text(worker.state)}"></span><span><strong>{text(worker.name)}</strong><small>{label(text(worker.state))}</small></span><b>↗</b></button>{/each}{#if !currentWorkers.length}<p class="empty-copy">No active workers. Open Workers to inspect past registrations.</p><a href="#workers">Inspect workers →</a>{/if}</div></section>
 			<section class="panel queue-panel"><p class="eyebrow">NEXT UP</p><h2>Queue at a glance</h2><button on:click={() => openDetail('queue', 'Queue at a glance')}><span>Awaiting verification</span><strong>{pendingRuns.length}</strong></button><button on:click={() => openDetail('queue', 'Queue at a glance')}><span>Verifying now / waiting</span><strong>{verificationJobs.length}</strong></button><button on:click={() => openDetail('queue', 'Queue at a glance')}><span>Verified, ready to start</span><strong>{readyRuns.length}</strong></button><p>Verified runs wait for your start command unless you selected “verify and start.”</p><a href="#queue">Manage queue →</a></section>
 		</aside>
+		{/if}
 	</div>
 
 	<section class="panel runs-panel"><div class="section-heading"><div><p class="eyebrow">ACTIVITY</p><h2>Runs and verification</h2></div><div class="segmented"><button class:chosen={runFilter === 'active'} aria-pressed={runFilter === 'active'} on:click={() => runFilter = 'active'}>Active & paused ({activeJobs.length + pausedJobs.length})</button><button class:chosen={runFilter === 'all'} aria-pressed={runFilter === 'all'} on:click={() => runFilter = 'all'}>Recent</button></div></div>{#if displayedJobs.length}<div class="table-scroll"><table><thead><tr><th>Run</th><th>Stage / status</th><th>Worker</th><th>Latest update</th><th></th></tr></thead><tbody>{#each displayedJobs as job}<tr class:selected={job.job_id === focusedJob?.job_id}><td><strong>{jobName(job)}</strong><small>{String(job.job_id).slice(0, 8)}</small></td><td><span class="status {text(job.status)}">{segment(job).phase === 'finalize' && job.status === 'running' ? 'Generating artifacts' : label(text(job.status))}</span><small>{isVerification(job) ? 'Verification only' : segment(job).phase === 'finalize' ? 'Post-training' : label(text(job.action, 'Training'))}</small></td><td>{workerName(job.worker_id)}</td><td>{text(latest(job, events)?.message, text(job.error, 'Awaiting an event'))}<small>{date(latest(job, events)?.timestamp ?? job.updated_at)}</small></td><td><button class="secondary small" on:click={() => { void selectJob(String(job.job_id)); }}>Inspect</button></td></tr>{/each}</tbody></table></div>{:else}<div class="quiet-empty compact"><h3>{initialized ? 'No active work right now' : 'Loading execution state…'}</h3><p>{initialized ? 'Start a verified run from the queue, or switch to Recent to inspect previous work.' : 'Connecting to the Orchestrator.'}</p></div>{/if}</section>
@@ -379,10 +415,10 @@
 	{#if detail}<header class="dialog-header"><div><p class="eyebrow">DASHBOARD DETAILS</p><h2 id="dashboard-detail-title">{detail.title}</h2></div><button class="secondary small" on:click={closeDetail} aria-label="Close details">Close ×</button></header><div class="dialog-body">
 		{#if detail.kind === 'metric' && detail.metric}
 			<p>{metricInfo[detail.metric] ?? 'Numeric telemetry reported by the worker for this run.'}</p>
-			<div class="detail-metrics"><span>Current training batch<strong>{format(liveMetrics[detail.metric])}</strong></span><span>Last completed training epoch<strong>{format(epochHistory.at(-1)?.[detail.metric])}</strong></span>{#if currentPhase !== 'self_supervised'}<span>Last completed validation epoch<strong>{format(epochHistory.at(-1)?.[`val_${detail.metric}`])}</strong></span>{/if}</div>
-			<PairedMetricPlot validationExpected={currentPhase !== 'self_supervised'} points={detailTrace} metric={detail.metric} title={detail.title} mode={detail.mode ?? 'batch'} validationValue={number(epochHistory.at(-1)?.[`val_${detail.metric}`])} validationLabel={`Validation after epoch ${format(epochHistory.at(-1)?.epoch)}`} />
-			<p class="chart-note">{currentPhase === 'self_supervised' ? 'These values describe SSL training only; supervised validation belongs to the next phase.' : detail.mode === 'epoch' ? 'Training and validation are paired for each completed epoch.' : 'Only current-epoch training batches appear here. The dashed orange line is validation from the last completed epoch.'}</p>
-			<details on:toggle={(event) => detailValuesOpen = event.currentTarget.open}><summary>Inspect sampled values</summary>{#if detailValuesOpen}<table><thead><tr><th>{detail.mode === 'epoch' ? 'Epoch' : 'Batch'}</th><th>Training</th>{#if currentPhase !== 'self_supervised'}<th>Validation</th>{/if}</tr></thead><tbody>{#each detailTrace as point, index}<tr><td>{text(point[detail.mode ?? 'batch'] ?? index + 1)}</td><td>{format(point[detail.metric])}</td>{#if currentPhase !== 'self_supervised'}<td>{format(point[`val_${detail.metric}`])}</td>{/if}</tr>{/each}</tbody></table>{/if}</details>
+			<div class="detail-metrics"><span>Last completed training epoch<strong>{format(epochHistory.at(-1)?.[detail.metric])}</strong></span>{#if currentPhase !== 'self_supervised'}<span>Last completed validation epoch<strong>{format(epochHistory.at(-1)?.[`val_${detail.metric}`])}</strong></span>{/if}</div>
+			<PairedMetricPlot validationExpected={currentPhase !== 'self_supervised'} points={epochHistory} metric={detail.metric} title={detail.title} mode="epoch" validationValue={number(epochHistory.at(-1)?.[`val_${detail.metric}`])} validationLabel={`Validation after epoch ${format(epochHistory.at(-1)?.epoch)}`} />
+			<p class="chart-note">{currentPhase === 'self_supervised' ? 'These values describe SSL training only; supervised validation belongs to the next phase.' : 'Training and validation are paired for each completed epoch.'}</p>
+			<details on:toggle={(event) => detailValuesOpen = event.currentTarget.open}><summary>Inspect completed epochs</summary>{#if detailValuesOpen}<table><thead><tr><th>Epoch</th><th>Training</th>{#if currentPhase !== 'self_supervised'}<th>Validation</th>{/if}</tr></thead><tbody>{#each epochHistory as point, index}<tr><td>{text(point.epoch ?? index + 1)}</td><td>{format(point[detail.metric])}</td>{#if currentPhase !== 'self_supervised'}<td>{format(point[`val_${detail.metric}`])}</td>{/if}</tr>{/each}</tbody></table>{/if}</details>
 		{:else if detail.kind === 'timing'}<p>Measured worker stages can overlap. Derived intervals use durable timestamps; they are not an additive breakdown.</p><div class="detail-metrics"><span>Queue<strong>{duration(summary.queue_seconds)}</strong></span><span>Runtime<strong>{duration(summary.runtime_seconds)}</strong></span><span>Training<strong>{duration(summary.training_elapsed_seconds)}</strong></span></div><table><thead><tr><th>Stage</th><th>Duration</th></tr></thead><tbody>{#each stages as stage}<tr><td>{label(text(stage.stage))}</td><td>{duration(stage.duration_seconds)}</td></tr>{/each}</tbody></table>{#if !stages.length}<p>No stage timings reported yet.</p>{/if}
 		{:else if ['workers', 'alerts', 'worker'].includes(detail.kind)}<p>Worker states and heartbeat timestamps are reported by the control plane. Past offline registrations are available on the Workers page.</p>{#each detail.kind === 'worker' && detail.data ? [detail.data] : detail.kind === 'alerts' ? unavailableWorkers : currentWorkers as worker}{@const heartbeat = heartbeats[String(worker.worker_id)] ?? {}}<article class="detail-record"><h3>{text(worker.name)} <span class="status">{text(worker.state)}</span></h3><dl><dt>Last heartbeat</dt><dd>{date(heartbeat.received_at ?? worker.last_seen_at)}</dd><dt>Worker ID</dt><dd>{text(worker.worker_id)}</dd><dt>Generation</dt><dd>{text(heartbeat.generation)}</dd><dt>GPUs</dt><dd>{Array.isArray(object(worker.capabilities).gpu_ids) ? (object(worker.capabilities).gpu_ids as unknown[]).length : 0}</dd><dt>Actions</dt><dd>{text(object(worker.capabilities).actions)}</dd><dt>Verification</dt><dd>{object(worker.capabilities).training_verification_v1 ? 'Supported' : 'Worker update required'}</dd></dl></article>{/each}{#if detail.kind === 'alerts' && !unavailableWorkers.length}<p>No unhealthy workers reported.</p>{/if}
 		{:else if detail.kind === 'queue'}<p>Only verified and explicitly started training runs can execute. Verification itself may wait for a compatible worker.</p>{#each queuedRuns.filter((run) => !['indexed', 'complete', 'cancelled', 'archived'].includes(String(run.status))) as run}<article class="detail-record"><h3>{text(run.name)}</h3><span class="status">{label(text(run.status))}</span><p>{text(run.failure_reason, run.status === 'ready' ? 'Verified. Waiting for your start command.' : run.status === 'verifying' ? 'Preflight is queued or running on a worker.' : 'Open the queue to review this run.')}</p></article>{/each}<a href="#queue" on:click={closeDetail}>Open training queue →</a>
@@ -393,6 +429,9 @@
 
 <style>
 	.live-dashboard { --chart-blue:#56799c; }
+	.dashboard-tabs { display:flex; align-items:stretch; gap:.35rem; overflow-x:auto; padding:.35rem; margin:0 0 1.2rem; border:1px solid var(--line); border-radius:10px; background:var(--surface-soft); }
+	.dashboard-tabs button { flex:0 0 auto; display:grid; gap:.15rem; text-align:left; padding:.55rem .8rem; color:var(--muted); background:transparent; border-radius:7px; font-size:.76rem; font-weight:650; }
+	.dashboard-tabs button:hover { color:var(--ink); background:#fff; }.dashboard-tabs button.chosen { color:var(--ink); background:#fff; box-shadow:0 1px 3px #102a3518; }.dashboard-tabs small { color:inherit; font-size:.61rem; font-weight:500; }
 	.dashboard-header { display:flex; align-items:flex-start; justify-content:space-between; gap:2rem; margin:.2rem 0 1.5rem; }
 	.dashboard-header h2 { font-size:1.8rem; font-weight:650; letter-spacing:-.045em; }
 	.dashboard-header p { margin-bottom:0; font-size:.85rem; }
@@ -409,10 +448,11 @@
 	.stat-card > span { display:flex; justify-content:space-between; gap:.5rem; color:var(--muted); font-size:.75rem; font-weight:600; }
 	.stat-card b { color:#91a7aa; font-size:.85rem; }.stat-card > strong { display:block; font-size:2.2rem; font-weight:600; letter-spacing:-.06em; margin:.7rem 0 .25rem; font-variant-numeric:tabular-nums; }
 	.stat-card small { color:var(--muted); font-size:.68rem; font-weight:500; }.stat-card.teal > strong { color:var(--teal); }.stat-card.blue > strong { color:var(--chart-blue); }.stat-card.amber > strong { color:var(--amber); }.stat-card.red > strong { color:var(--red); }
-	.main-grid { display:grid; grid-template-columns:minmax(0,1fr) 290px; gap:1.2rem; align-items:start; }
+	.main-grid { display:grid; grid-template-columns:minmax(0,1fr) 290px; gap:1.2rem; align-items:start; }.main-grid.overview-grid { grid-template-columns:minmax(0,1fr); }
+	.main-grid.overview-grid .dashboard-aside { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1.2rem; }
 	.panel { padding:1.25rem; border-radius:12px; }.section-heading { display:flex; justify-content:space-between; gap:1rem; align-items:flex-start; margin-bottom:1rem; }.section-heading p:not(.eyebrow) { margin:0; font-size:.78rem; }.section-heading h2 { overflow-wrap:anywhere; }
-	.run-picker { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:1rem; font-size:.74rem; color:var(--muted); }.run-picker select { width:100%; min-width:0; border:1px solid var(--line); background:var(--surface-soft); padding:.6rem; border-radius:7px; color:var(--ink); font-size:.77rem; }
 	.phase-message { margin:1rem 0 .5rem; font-size:.83rem; }.run-context { display:flex; flex-wrap:wrap; gap:.4rem 1.2rem; font-size:.68rem; color:var(--muted); margin-bottom:1.3rem; }.run-context strong { color:#49646b; margin-left:.3rem; font-weight:500; }
+	.timing-summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.6rem; padding:.8rem; margin:0 0 1rem; border:1px solid #c9ded9; border-radius:9px; background:#f4faf8; }.timing-summary div { min-width:0; }.timing-summary small { display:block; color:var(--muted); font-size:.63rem; }.timing-summary strong { display:block; overflow:hidden; text-overflow:ellipsis; color:var(--ink); font-size:.9rem; font-variant-numeric:tabular-nums; white-space:nowrap; margin-top:.25rem; }
 	.post-training-status { border:1px solid #bedbd4; border-radius:10px; background:#f0faf7; padding:.85rem 1rem; margin:0 0 1rem; color:var(--ink); }
 	.post-training-status > strong { font-size:.85rem; }.post-training-status p { margin:.35rem 0 .65rem; color:#486268; font-size:.76rem; line-height:1.45; }
 	.post-training-status div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:.35rem 1rem; font-size:.74rem; }.post-training-status small { color:#5b7378; }
@@ -431,7 +471,7 @@
 	.learning-stack { display:grid; gap:.6rem; }.learning-card { min-width:0; padding:.65rem; border:1px solid var(--line); border-radius:8px; background:white; }.learning-card > strong { display:block; color:var(--ink); font-size:.71rem; margin-bottom:.25rem; }
 	.chart-heading { display:flex; justify-content:space-between; align-items:center; margin-bottom:.75rem; }.chart-heading h3 { font-size:.88rem; margin:0; }.segmented { display:flex; gap:2px; background:#edf2f1; padding:3px; border-radius:7px; }.segmented button { background:transparent; color:var(--muted); font-size:.68rem; padding:.38rem .65rem; border-radius:5px; }.segmented button.chosen { background:white; color:var(--ink); box-shadow:0 1px 3px #102a3518; }
 	.chart-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8rem; }.chart-card { min-width:0; text-align:left; background:white; border:1px solid var(--line); color:var(--ink); border-radius:9px; padding:.8rem; }.chart-card:hover { background:#fafffe; border-color:#9bc9c0; }.chart-card header { display:flex; justify-content:space-between; gap:.5rem; font-size:.74rem; margin-bottom:.3rem; }.chart-card header span { font-size:.65rem; color:var(--teal); font-weight:500; }.chart-note { color:var(--muted); font-size:.66rem; margin:.7rem 0 0; }
-	.timing-strip { display:flex; justify-content:space-between; flex-wrap:wrap; gap:.8rem; width:100%; text-align:left; background:#f4f7f7; color:var(--ink); padding:1rem; margin-top:1.2rem; border:1px solid var(--line); }.timing-strip:hover { background:#ecf5f2; }.timing-strip span { font-size:.66rem; color:var(--muted); font-weight:500; }.timing-strip strong { display:block; margin-top:.3rem; color:var(--ink); font-size:.95rem; }.timing-strip strong small { font-size:.65rem; color:var(--muted); }.timing-strip b { align-self:center; color:var(--teal); font-size:.69rem; }
+	.timing-strip { display:flex; justify-content:space-between; flex-wrap:wrap; gap:.8rem; width:100%; text-align:left; background:#f4f7f7; color:var(--ink); padding:1rem; margin-top:1.2rem; border:1px solid var(--line); }.timing-strip:hover { background:#ecf5f2; }.timing-strip span { font-size:.66rem; color:var(--muted); font-weight:500; }.timing-strip strong { display:block; margin-top:.3rem; color:var(--ink); font-size:.95rem; }.timing-strip b { align-self:center; color:var(--teal); font-size:.69rem; }
 	.quiet-empty { padding:2.5rem 1rem; text-align:center; border:1px dashed var(--line); border-radius:10px; margin-top:1rem; }.quiet-empty p { max-width:31rem; margin:.5rem auto 1rem; font-size:.8rem; }.empty-symbol { display:block; color:var(--teal); font-size:2rem; margin-bottom:.7rem; }.quiet-empty.compact { padding:1.4rem; }.quiet-empty.compact p { margin-bottom:0; }
 	a { color:var(--teal); font-size:.77rem; font-weight:700; text-decoration:none; }a:hover { text-decoration:underline; }
 	.capacity-count { display:flex; gap:.8rem; align-items:center; }.capacity-count > strong { font-size:2.5rem; font-weight:500; letter-spacing:-.06em; }.capacity-count span { font-size:.8rem; }.capacity-count small { color:var(--muted); font-size:.65rem; }.capacity-bar { display:flex; gap:4px; height:8px; margin:1rem 0; }.capacity-bar span { flex:1; background:#baded5; border-radius:3px; }.capacity-bar span.busy { background:var(--teal); }.capacity-bar span.unavailable { background:#dca5a5; }
@@ -443,5 +483,5 @@
 	dialog { width:min(800px,94vw); max-height:88vh; padding:0; color:var(--ink); background:white; border:1px solid var(--line); border-radius:15px; box-shadow:0 30px 100px #102a3540; }dialog::backdrop { background:#102a3588; backdrop-filter:blur(4px); }.dialog-header { position:sticky; top:0; display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; padding:1.3rem 1.5rem; border-bottom:1px solid var(--line); background:white; z-index:1; }.dialog-header h2 { margin:0; font-size:1.3rem; }.dialog-body { padding:1.5rem; }.dialog-body > p { font-size:.83rem; }.detail-metrics { display:flex; flex-wrap:wrap; gap:1.5rem; padding:1rem; background:var(--surface-soft); border-radius:9px; }.detail-metrics span { font-size:.72rem; color:var(--muted); }.detail-metrics strong { display:block; margin-top:.3rem; color:var(--ink); font-size:1.25rem; }.detail-record { border:1px solid var(--line); border-radius:8px; padding:1rem; margin-bottom:.7rem; }.detail-record h3 { display:flex; justify-content:space-between; gap:1rem; }.detail-record p { font-size:.8rem; margin:.5rem 0; }dl { display:grid; grid-template-columns:140px minmax(0,1fr); gap:.65rem; font-size:.76rem; }dt { color:var(--muted); }dd { margin:0; overflow-wrap:anywhere; }summary { color:var(--teal); cursor:pointer; font-size:.78rem; margin:1rem 0; }
 	@media (min-width:1600px) { .main-grid { grid-template-columns:minmax(0,1fr) 330px; }.chart-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
 	@media (max-width:1150px) { .main-grid { grid-template-columns:minmax(0,1fr); }.dashboard-aside { display:grid; grid-template-columns:1fr 1fr; gap:1rem; }.dashboard-stats { gap:.6rem; }.stat-card { padding:.9rem; }.stat-card > strong { font-size:1.9rem; } }
-	@media (max-width:650px) { .dashboard-header { flex-direction:column; gap:1rem; }.refresh-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem; }.dashboard-stats,.metric-cards { grid-template-columns:repeat(2,minmax(0,1fr)); }.dashboard-aside,.chart-grid,.transfer-grid { grid-template-columns:1fr; }.run-picker { grid-template-columns:1fr; gap:.4rem; }.panel { padding:1rem; }.dialog-body,.dialog-header { padding:1rem; }dl { grid-template-columns:1fr; gap:.3rem; }dd { margin-bottom:.4rem; } }
+	@media (max-width:650px) { .dashboard-header { flex-direction:column; gap:1rem; }.refresh-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem; }.dashboard-stats,.metric-cards,.timing-summary { grid-template-columns:repeat(2,minmax(0,1fr)); }.dashboard-aside,.main-grid.overview-grid .dashboard-aside,.chart-grid,.transfer-grid { grid-template-columns:1fr; }.panel { padding:1rem; }.dialog-body,.dialog-header { padding:1rem; }dl { grid-template-columns:1fr; gap:.3rem; }dd { margin-bottom:.4rem; } }
 </style>

@@ -504,6 +504,8 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
         "execution_generation": "TEXT NOT NULL DEFAULT 'worker-v2'",
         "retry_count": "INTEGER NOT NULL DEFAULT 0",
         "max_retries": "INTEGER NOT NULL DEFAULT 1",
+        "storage_retry_at": "TEXT",
+        "storage_failure": "INTEGER NOT NULL DEFAULT 0",
         "cancel_requested_at": "TEXT",
         "cancelled_at": "TEXT",
     }

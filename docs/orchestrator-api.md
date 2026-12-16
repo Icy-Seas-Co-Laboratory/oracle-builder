@@ -76,6 +76,48 @@ simple, while S3-compatible storage provides a reliable immutable replica.
 There is no push-dispatch or compute-endpoint control plane. The Orchestrator
 is the durable scheduling authority; workers are pull-only clients.
 
+## Move an unstarted training run
+
+In the Queue, choose **Move** on the run and select a destination worker pool.
+The CLI equivalent is `oracle queue move QUEUED_RUN_ID --worker-pool POOL_ID`.
+The API accepts `POST /v1/queued-runs/{queued_run_id}:move` with
+`worker_pool_id` and the queue row's current `expected_specification_id`.
+Queue rows expose `can_move` so callers can show the action when work is
+unstarted. A worker claim that wins the race against the move returns
+`409 Conflict` to the move request.
+
+The queue ID, priority, sealed configuration, frozen dataset, and originally
+requested batch policy carry over. The Orchestrator retires the former dispatch
+and queues verification on the destination in one transaction. The old job
+and its verification evidence remain available in job history. Previously
+authorized training starts automatically if destination verification passes.
+Otherwise, start training after verification. Runs with a pending dispatch that
+has already been claimed, including checkpointed runs, stay with their current
+pool. A run that specifies a GPU UUID still requires that GPU in the destination.
+
+## Batch size on replacement workers
+
+A compatible worker first probes the checkpoint's existing batch size. An
+automatically sized supervised run can continue with a smaller batch if the
+probe runs out of GPU memory at a committed epoch boundary. The checkpoint's
+model, optimizer state, and frozen dataset splits carry over. The new
+checkpoint records the old and new batch sizes and the boundary epoch, and
+later units use the new batch. Non-memory failures are reported without retuning.
+Manual batches, mid-epoch continuations, and stratified training retain their
+existing batch sizes. Existing sealed units retain their policy; a successor
+issued by an updated Orchestrator can enable epoch retuning.
+
+On workers with one identifiable NVIDIA GPU, successful probes record the
+actual batch size, TensorFlow peak allocator bytes, available and total VRAM,
+and the GPU model, driver and TensorFlow versions. The Orchestrator retains up
+to 32 device/batch measurements in each training lineage. Moving an unstarted
+auto-batch run carries the history into destination verification. A worker
+whose checkpoint batch runs out of VRAM first tries a smaller batch suggested
+by that history, preferring measurements from the same hardware and runtime.
+The candidate always requires a forward/backward probe. A failed hint narrows
+the fallback search, and workers without measurable GPU memory use the usual
+bounded probe.
+
 ## Access policy
 
 `GET`, `HEAD`, and `OPTIONS` requests are intentionally anonymous and
@@ -301,6 +343,7 @@ should use resumable sessions.
 of each recorded type, ordered by sequence, and
 `trace_scope: "latest_worker_snapshot"`. The lightweight `summary` carries queue
 and runtime seconds derived from job timestamps. Event data is decoded once; internal
-`data_json` fields are omitted. The worker snapshot retains its epoch history
-and bounded batch trace. Missing jobs return 404. This read does not prune or
+`data_json` fields are omitted. The worker snapshot carries completed epoch metrics and timing, along with batch
+counts for progress within the current epoch. Sequential jobs also include the
+recorded training and epoch timing of completed predecessor units. Missing jobs return 404. This read does not prune or
 modify the complete `/v1/jobs/{job_id}/events` provenance ledger.

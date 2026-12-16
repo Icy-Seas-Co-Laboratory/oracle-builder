@@ -40,6 +40,7 @@ class TrainingRequest:
     pretrain_only: bool = False
     pretraining_source: str | None = None
     pretraining_source_artifact_id: str | None = None
+    resume_batch_size: int | None = None
 
     def __post_init__(self) -> None:
         if not self.runs_dir:
@@ -61,6 +62,13 @@ class TrainingRequest:
             raise ValueError("segment_start_step must be non-negative")
         if self.segment_start_step is not None and self.segment_max_steps is None:
             raise ValueError("segment_start_step requires segment_max_steps")
+        if self.resume_batch_size is not None and (
+            type(self.resume_batch_size) is not int or self.resume_batch_size < 1
+            or not self.resume or self.finalize_only or self.pretrain_only
+            or self.segment_start_epoch is None or self.segment_stop_epoch is None
+            or self.segment_max_steps is not None
+        ):
+            raise ValueError("resume_batch_size requires a positive batch size and a supervised epoch segment")
         if bool(self.pretraining_source) != bool(self.pretraining_source_artifact_id):
             raise ValueError("pretraining_source and pretraining_source_artifact_id are both required")
         if self.pretraining_source and (self.resume or self.finalize_only):

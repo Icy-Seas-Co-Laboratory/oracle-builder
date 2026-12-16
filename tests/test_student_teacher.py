@@ -162,8 +162,10 @@ def test_self_supervised_progress_updates_one_interactive_line():
     output = stream.getvalue()
     assert output.count("\r") == 4
     assert output.count("\n") == 1
-    assert "1/2 - loss: 1" in output
-    assert "2/2 - loss: 0.5" in output
+    assert "1/2" in output
+    assert "1/2 - loss" not in output
+    assert "2/2" in output
+    assert "2/2 - loss" not in output
     assert "completed" in output
 
 

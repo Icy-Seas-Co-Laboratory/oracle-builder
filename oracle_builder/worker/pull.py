@@ -28,14 +28,21 @@ import urllib.request
 import uuid
 from typing import Any, Mapping, Protocol
 
+from oracle_data_contracts.batch_memory import batch_memory_candidate, merge_batch_memory
 from oracle_data_contracts.work_units import WorkUnit, WorkUnitError, parse_work_unit
+from oracle_builder.storage_capacity import STORAGE_EXHAUSTED, has_storage_capacity, is_storage_exhausted
 from oracle_builder.worker.control import ExecutionInterrupted
+from oracle_builder.worker.gpu_memory import worker_gpu_memory
 from oracle_builder.worker.supervisor import terminate_process_group
 from oracle_builder.awake_clock import awake_monotonic
 
 
 class PullProtocolError(RuntimeError):
     """The worker could not safely complete a pull-protocol request."""
+
+
+class BatchCapacityError(PullProtocolError):
+    """The worker could not fit the required training batch."""
 
 
 def _run_batch_calibrator(command: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -181,6 +188,7 @@ class TrainingExecutor:
         dataset: Path,
         scratch: Path,
         emit_event: Callable[[str, str, Mapping[str, Any] | None], None],
+        gpu: dict[str, Any] | None = None,
     ) -> Path:
         """Resolve a sealed auto policy in a fresh process on this worker.
 
@@ -236,7 +244,8 @@ class TrainingExecutor:
         if completed.returncode != 0 or not result.get("ready") or isinstance(recommended, bool) or not isinstance(recommended, int):
             reasons = result.get("reasons")
             detail = "; ".join(str(item) for item in reasons) if isinstance(reasons, list) else "no safe batch size was found"
-            raise PullProtocolError(f"automatic batch calibration failed: {detail}")
+            failure = BatchCapacityError if result.get("failure_code") == "batch_memory_exhausted" else PullProtocolError
+            raise failure(f"automatic batch calibration failed: {detail}")
         if recommended < minimum or recommended > maximum:
             raise PullProtocolError("automatic batch calibration returned a batch size outside its sealed bounds")
 
@@ -249,13 +258,60 @@ class TrainingExecutor:
         # Keep the event compact and durable: detailed raw probe logs remain
         # worker diagnostics, while the decision evidence is visible in the
         # control plane and artifact provenance.
+        observations = []
+        attempts = result.get("attempts")
+        if gpu and isinstance(attempts, list):
+            observations = merge_batch_memory([
+                {**gpu, "batch_size": attempt.get("batch_size"), "peak_bytes": memory.get("peak_bytes")}
+                for attempt in attempts if isinstance(attempt, dict) and attempt.get("status") == "passed"
+                and attempt.get("observed_batch_size") == attempt.get("batch_size")
+                and isinstance(memory := attempt.get("memory"), dict)
+                and memory.get("source") == "tensorflow_allocator"
+            ])
         emit_event("batch_size_resolved", "Worker selected a safe batch size", {
             "batch_size": recommended,
             "largest_verified_batch_size": result.get("largest_verified_batch_size"),
             "tuning_strategy": result.get("tuning_strategy"),
             "probe_kind": result.get("probe_kind"),
+            **({"batch_memory_observations": observations} if observations else {}),
         })
         return execution_config
+
+    def _calibrate_from_memory(
+        self, *, execution: dict[str, Any], config: Path, dataset: Path,
+        scratch: Path, emit_event: Callable[[str, str, Mapping[str, Any] | None], None],
+    ) -> Path:
+        minimum = execution.get("minimum_batch_size", 1)
+        maximum = execution.get("maximum_batch_size", 256)
+        gpu = worker_gpu_memory()
+        target_settings = execution.get("target_vram_fraction", {})
+        target = target_settings.get("maximum", 0.80) if isinstance(target_settings, Mapping) else None
+        history = execution.get("batch_memory_observations")
+        hint = None
+        if (gpu and history and type(target) in (int, float) and 0 < target <= 1
+                and type(minimum) is int and type(maximum) is int and 0 < minimum < maximum):
+            hint = batch_memory_candidate(history, gpu, minimum=minimum, maximum=maximum, target_fraction=target)
+        probe = dict(execution)
+        if hint is not None:
+            emit_event("batch_memory_hint", "Probing a batch suggested by previous GPU memory measurements", {
+                "batch_size": hint, "vram_free_bytes": gpu["vram_free_bytes"],
+            })
+            probe.update(minimum_batch_size=hint, maximum_batch_size=hint)
+            try:
+                return self._calibrate_batch_size(
+                    work_unit={"parameters": {"queue_execution": probe}},
+                    config=config, dataset=dataset, scratch=scratch, emit_event=emit_event, gpu=gpu,
+                )
+            except BatchCapacityError:
+                if hint == minimum:
+                    raise
+                maximum = hint - 1
+                gpu = worker_gpu_memory()
+        probe.update(minimum_batch_size=minimum, maximum_batch_size=maximum)
+        return self._calibrate_batch_size(
+            work_unit={"parameters": {"queue_execution": probe}},
+            config=config, dataset=dataset, scratch=scratch, emit_event=emit_event, gpu=gpu,
+        )
 
     def execute(self, *, work_unit: Mapping[str, Any], inputs: Mapping[str, Path],
                 configuration: Path | None, staging: Path,
@@ -336,7 +392,7 @@ class TrainingExecutor:
             resolved = self._calibrate_batch_size(
                 work_unit={**work_unit, "parameters": {"queue_execution": probe}},
                 config=configuration / "payload", dataset=dataset / "payload",
-                scratch=staging.parent, emit_event=emit_event,
+                scratch=staging.parent, emit_event=emit_event, gpu=worker_gpu_memory(),
             )
             batch_size = load_toml(resolved)["data"]["batch_size"]
             from oracle_builder.config import resolve_config
@@ -390,17 +446,37 @@ class TrainingExecutor:
             local_configuration.mkdir()
             (local_configuration / "payload").write_text(tomli_w.dumps(effective), encoding="utf-8")
             configuration = local_configuration
+        resume_batch_size = None
         if execution.get('revalidate_fixed_batch') is True and work_unit.get('phase') == 'train':
-            # A portable attempt must fit the already verified scientific batch
-            # on its actual worker. Never retune or change the training batch.
+            from oracle_data_contracts.work_units import checkpoint_batch_retune_floor
+
             batch_size = execution['batch_size']
             probe = {**execution, 'mode': 'auto', 'minimum_batch_size': batch_size, 'maximum_batch_size': batch_size}
-            self._calibrate_batch_size(
-                work_unit={**work_unit, 'parameters': {'queue_execution': probe}},
-                config=configuration / 'payload', dataset=dataset / 'payload',
-                scratch=staging.parent, emit_event=emit_event,
-            )
-            emit_event('resume_capacity_verified', 'Worker verified the frozen training batch', {'batch_size': batch_size})
+            try:
+                self._calibrate_batch_size(
+                    work_unit={**work_unit, 'parameters': {'queue_execution': probe}},
+                    config=configuration / 'payload', dataset=dataset / 'payload',
+                    scratch=staging.parent, emit_event=emit_event, gpu=worker_gpu_memory(),
+                )
+            except BatchCapacityError:
+                minimum = checkpoint_batch_retune_floor(work_unit)
+                if minimum is None or effective.get("classification", {}).get("stratification", {}).get("enabled"):
+                    raise
+                policy = execution["requested_policy"]
+                tuned = self._calibrate_from_memory(
+                    execution={**policy, "minimum_batch_size": minimum, "maximum_batch_size": batch_size - 1,
+                               "batch_memory_observations": execution.get("batch_memory_observations")},
+                    config=configuration / 'payload', dataset=dataset / 'payload',
+                    scratch=staging.parent, emit_event=emit_event,
+                )
+                resume_batch_size = load_toml(tuned)["data"]["batch_size"]
+                emit_event("batch_retune_selected", "Selected a smaller batch for the next epoch", {
+                    "previous_batch_size": batch_size, "batch_size": resume_batch_size,
+                    "completed_epoch": work_unit["start_cursor"]["completed_epoch"],
+                })
+            emit_event('resume_capacity_verified', 'Worker verified the continuation batch', {
+                'batch_size': resume_batch_size or batch_size,
+            })
         staging_dir_name = "run"
         emit_event("training_starting", "Starting packaged training action", {"action": "train"})
         # This is an in-process typed boundary: the worker never mutates
@@ -419,7 +495,6 @@ class TrainingExecutor:
             scratch=staging.parent, emit_event=emit_event,
         )
         reporter = _TrainingProgressReporter(staging / staging_dir_name / "training-status.json", emit_event)
-        reporter.start()
         workflow_started = time.perf_counter()
         segment = work_unit.get('parameters', {}).get('execution_segment')
         checkpoint = inputs.get('checkpoint')
@@ -439,10 +514,18 @@ class TrainingExecutor:
             request_options['display_name'] = display_name.strip()
         if segment:
             if checkpoint:
-                shutil.copytree(checkpoint, staging / staging_dir_name)
+                destination = staging / staging_dir_name
+                if checkpoint == staging.parent / 'inputs' / 'checkpoint' / 'artifact':
+                    # The worker materialized a verified private snapshot for
+                    # this lease. Promote it to the mutable run in place.
+                    checkpoint.rename(destination)
+                else:
+                    shutil.copytree(checkpoint, destination)
                 # A prior segment's result is provenance, not this attempt's
                 # completion report. The workflow writes a fresh one.
                 request_options['resume'] = str(staging / staging_dir_name)
+                if resume_batch_size is not None:
+                    request_options['resume_batch_size'] = resume_batch_size
             else:
                 request_options.update(config=str(execution_config), output=staging_dir_name)
                 pinned = inputs.get('split_manifest')
@@ -461,6 +544,7 @@ class TrainingExecutor:
             request_options['control_file'] = getattr(self, 'control_file', None)
         else:
             request_options.update(config=str(execution_config), output=staging_dir_name)
+        reporter.start()
         try:
             result = run_training(
                 TrainingRequest(
@@ -531,12 +615,7 @@ def _numeric_fields(value: Any, *, limit: int = 24) -> dict[str, int | float]:
 
 
 def training_progress_payload(status_path: Path) -> dict[str, Any] | None:
-    """Return a small, path-free projection of a worker-local status file.
-
-    The full snapshot is useful to the worker but can contain a long batch
-    trace.  Lease events are durable control-plane records, so cap both the
-    dimensions and number of points here.
-    """
+    """Project completed epochs and bounded progress from a worker-local file."""
     try:
         raw = json.loads(status_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -545,11 +624,11 @@ def training_progress_payload(status_path: Path) -> dict[str, Any] | None:
         return None
     progress = raw.get("progress")
     timing = raw.get("timing")
+    if isinstance(timing, Mapping):
+        timing = {key: value for key, value in timing.items() if key != "batches_per_second"}
     metrics = raw.get("metrics")
-    current = metrics.get("current_batch") if isinstance(metrics, Mapping) else None
     completed = metrics.get("last_completed_epoch") if isinstance(metrics, Mapping) else None
     history = raw.get("history")
-    trace = metrics.get("current_epoch_history") if isinstance(metrics, Mapping) else None
     resources = raw.get("resources")
     post = raw.get("post_training")
     post_training = {}
@@ -563,10 +642,18 @@ def training_progress_payload(status_path: Path) -> dict[str, Any] | None:
                 post_training[key] = value
         if isinstance(post.get("stopped_early"), bool):
             post_training["stopped_early"] = post["stopped_early"]
-    # Preserve all ordinary SSL representation-health metrics; point count is
-    # bounded, so metric-key truncation would silently hide a signal.
-    bounded_trace = [_numeric_fields(item, limit=64) for item in trace[-60:]] if isinstance(trace, list) else []
-    bounded_history = [_numeric_fields(item, limit=64) for item in history[-50:]] if isinstance(history, list) else []
+    # Preserve the newest complete epoch rows and leave room below the
+    # orchestrator's 32 KiB event limit for the rest of the progress payload.
+    bounded_history = []
+    history_bytes = 0
+    if isinstance(history, list):
+        for item in reversed(history[-50:]):
+            row = _numeric_fields(item, limit=64)
+            history_bytes += len(json.dumps(row, separators=(",", ":"))) + 1
+            if history_bytes > 20 * 1024:
+                break
+            bounded_history.append(row)
+    bounded_history.reverse()
     return {
         "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None,
         "phase": raw.get("phase") if isinstance(raw.get("phase"), str) else None,
@@ -576,9 +663,7 @@ def training_progress_payload(status_path: Path) -> dict[str, Any] | None:
         "progress": _numeric_fields(progress, limit=12),
         "timing": _numeric_fields(timing, limit=12),
         "resources": _numeric_fields(resources, limit=16),
-        "metrics": _numeric_fields(current, limit=64),
         "completed_metrics": _numeric_fields(completed, limit=64),
-        "trace": bounded_trace,
         "history": bounded_history,
         "post_training": post_training,
     }
@@ -793,9 +878,13 @@ class OrchestratorPullClient:
             payload["endpoint"] = endpoint
         return self._request("POST", "/v1/workers:register", payload) or {}
 
-    def poll(self, *, worker_id: str, worker_token: str, ttl_seconds: int = 60, capabilities: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    def poll(self, *, worker_id: str, worker_token: str, ttl_seconds: int = 60, capabilities: Mapping[str, Any] | None = None, storage_ready: bool | None = None) -> dict[str, Any] | None:
+        body: dict[str, Any] = {"ttl_seconds": ttl_seconds}
+        if capabilities is not None:
+            body["capabilities"] = dict(capabilities)
+        readiness = "" if storage_ready is None else f"?storage_ready={str(storage_ready).lower()}"
         return self._request(
-            "POST", f"/v1/workers/{worker_id}:lease", {"ttl_seconds": ttl_seconds, **({"capabilities": dict(capabilities)} if capabilities is not None else {})},
+            "POST", f"/v1/workers/{worker_id}:lease{readiness}", body,
             worker_token=worker_token, allow_empty=True,
         )
 
@@ -852,11 +941,13 @@ class OrchestratorPullClient:
 
     def complete(
         self, *, lease_id: str, worker_token: str, lease_token: str,
-        outcome: str, error: str | None = None,
+        outcome: str, error: str | None = None, failure_code: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"lease_token": lease_token, "outcome": outcome}
         if error:
             body["error"] = error
+        if failure_code is not None:
+            body["failure_code"] = failure_code
         return self._request(
             "POST", f"/v1/worker-leases/{lease_id}:complete", body, worker_token=worker_token,
             timeout_seconds=self.artifact_timeout_seconds if outcome == "succeeded" else None,
@@ -958,7 +1049,9 @@ class OrchestratorPullClient:
                     raise PullProtocolError("output upload response is not an object")
                 return decoded
         except urllib.error.HTTPError as exc:
-            raise PullProtocolError(f"orchestrator returned {exc.code}: {exc.read().decode('utf-8', errors='replace')}") from exc
+            error = PullProtocolError(f"orchestrator returned {exc.code}: {exc.read().decode('utf-8', errors='replace')}")
+            error.status_code = exc.code
+            raise error from exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise PullProtocolError(f"could not upload output part: {exc}") from exc
 
@@ -1027,17 +1120,26 @@ def archive_directory_to_file(source: Path, destination: Path) -> tuple[int, str
     if not source.is_dir():
         raise PullProtocolError("staging directory does not exist")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(destination, mode="w", dereference=True) as tar:
-        for path in sorted(source.rglob("*")):
-            if path.is_symlink() or not (path.is_dir() or path.is_file()):
-                raise PullProtocolError("staging output contains a symlink or special file")
-            tar.add(path, arcname=path.relative_to(source).as_posix(), recursive=False)
     digest = hashlib.sha256()
     size = 0
-    with destination.open("rb") as archive:
-        while chunk := archive.read(1024 * 1024):
-            size += len(chunk)
-            digest.update(chunk)
+    with destination.open("wb") as archive:
+        class HashingWriter:
+            def write(self, data: bytes) -> int:
+                nonlocal size
+                written = archive.write(data)
+                digest.update(memoryview(data)[:written])
+                size += written
+                return written
+
+        with tarfile.open(fileobj=HashingWriter(), mode="w|", bufsize=1024 * 1024, dereference=True) as tar:
+            for path in sorted(source.rglob("*")):
+                if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                    raise PullProtocolError("staging output contains a symlink or special file")
+                tar.add(path, arcname=path.relative_to(source).as_posix(), recursive=False)
+        # The worker can drop the expanded output after this durable archive
+        # and its recovery metadata have been written.
+        archive.flush()
+        os.fsync(archive.fileno())
     if not size:
         raise PullProtocolError("staging output archive is empty")
     return size, digest.hexdigest()
@@ -1108,7 +1210,7 @@ def upload_output_archive(
                         )
                         break
                     except Exception as exc:
-                        if attempt >= retries:
+                        if getattr(exc, "status_code", None) == 507 or attempt >= retries:
                             raise OutputPublicationError(f"output upload part {part_number} failed after {retries + 1} attempts: {exc}") from exc
                         sleep(min(2.0, 0.1 * (2 ** attempt)))
             offset += len(data)
@@ -1187,10 +1289,21 @@ def recover_retained_output(client: Any, *, recovery_dir: str | Path,
     if not archive.is_file() or archive.is_symlink() or archive.stat().st_size != metadata.get("archive_size"):
         raise PullProtocolError("retained output archive is missing or incomplete")
     _prune_retained_output_files(root, archive_name)
-    recover_output_upload(client, recovery_dir=root, worker_token=worker_token,
-                          lease_token=lease_token, remove_on_success=False)
-    result = client.complete(lease_id=lease_id, worker_token=worker_token,
-                             lease_token=lease_token, outcome="succeeded")
+    try:
+        recover_output_upload(client, recovery_dir=root, worker_token=worker_token,
+                              lease_token=lease_token, remove_on_success=False)
+        result = client.complete(lease_id=lease_id, worker_token=worker_token,
+                                 lease_token=lease_token, outcome="succeeded")
+    except (OSError, PullProtocolError) as exc:
+        # Keep recovery eligible even after the short-lived lease expires.
+        defer = getattr(client, "defer_output_publication", None)
+        if callable(defer):
+            try:
+                defer(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token,
+                      message=f"Output publication failed: {str(exc)[:800]}")
+            except PullProtocolError:
+                pass
+        raise
     shutil.rmtree(root)
     return result
 
@@ -1220,16 +1333,36 @@ class PullWorkerRuntime:
         self.executor = executor
         self.supervised = supervised
         self.artifact_cache = None
+        self._last_cache_maintenance = float("-inf")
         if supervised:
             from oracle_builder.worker.cache import WorkerArtifactCache
             self.artifact_cache = WorkerArtifactCache(self.scratch_root / 'artifact-cache')
 
-    def _retain_output_recovery(self, *, scratch: Path, lease_id: str, worker_id: str, archive_name: str,
-                                archive_size: int, archive_sha256: str, part_size: int) -> Path:
-        """Move failed publication material below a worker-owned recovery root."""
-        recovery_root = self.scratch_root / "recovery"
-        recovery_root.mkdir(parents=True, exist_ok=True)
-        destination = recovery_root / uuid.uuid4().hex
+    def maintain_caches(self) -> None:
+        now = time.monotonic()
+        if now - self._last_cache_maintenance < 60:
+            return
+        self._last_cache_maintenance = now
+        from oracle_builder.worker.cache import (
+            CACHE_FREE_SPACE_TARGET, CACHE_MAX_IDLE_SECONDS, prune_representation_cache,
+        )
+
+        if self.artifact_cache is not None:
+            try:
+                self.artifact_cache.prune()
+            except OSError as exc:
+                print(f"Could not prune worker artifact cache: {exc}", file=sys.stderr, flush=True)
+        try:
+            prune_representation_cache(self.scratch_root / "posthoc-embeddings",
+                                       minimum_free_bytes=CACHE_FREE_SPACE_TARGET,
+                                       max_idle_seconds=CACHE_MAX_IDLE_SECONDS)
+        except OSError as exc:
+            print(f"Could not prune worker embedding cache: {exc}", file=sys.stderr, flush=True)
+
+    def _prepare_output_recovery(self, *, scratch: Path, lease_id: str, worker_id: str, archive_name: str,
+                                 archive_size: int, archive_sha256: str, part_size: int) -> None:
+        """Write recovery metadata before sending bytes to the server."""
+        (self.scratch_root / "recovery").mkdir(parents=True, exist_ok=True)
         metadata = {
             "version": 1, "lease_id": lease_id, "worker_id": worker_id, "archive": archive_name,
             "archive_size": archive_size, "archive_sha256": archive_sha256, "part_size": part_size,
@@ -1239,8 +1372,33 @@ class PullWorkerRuntime:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             json.dump(metadata, output, sort_keys=True, separators=(",", ":"))
             output.write("\n")
-        os.chmod(metadata_path, 0o600)
-        shutil.move(str(scratch), str(destination))
+            output.flush()
+            os.fsync(output.fileno())
+        if sys.platform.startswith("linux"):
+            directory_fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+
+    @staticmethod
+    def _remove_lease_directory(directory: Path) -> None:
+        try:
+            shutil.rmtree(directory)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"Could not remove redundant lease files in {directory}: {exc}", file=sys.stderr, flush=True)
+
+    def _retain_output_recovery(self, scratch: Path, archive_name: str) -> Path:
+        destination = self.scratch_root / "recovery" / uuid.uuid4().hex
+        try:
+            scratch.rename(destination)
+        except OSError as exc:
+            if not is_storage_exhausted(exc):
+                raise
+            # The loop can recover in place if even the rename needs space.
+            destination = scratch
         _prune_retained_output_files(destination, archive_name)
         return destination
 
@@ -1320,10 +1478,7 @@ class PullWorkerRuntime:
         raw_inputs = work_unit.get("inputs")
         if not isinstance(raw_inputs, Mapping):
             raise PullProtocolError("work unit must include portable input references")
-        self.scratch_root.mkdir(parents=True, exist_ok=True)
-        scratch = Path(tempfile.mkdtemp(prefix=f"oracle-{lease_id}-", dir=self.scratch_root))
-        staging = scratch / "staging"
-        staging.mkdir()
+        scratch: Path | None = None
         inputs: dict[str, Path] = {}
         keepalive: _LeaseKeepalive | None = None
         control = None
@@ -1350,6 +1505,10 @@ class PullWorkerRuntime:
 
             lease_started = time.perf_counter()
             self.client.acknowledge(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token)
+            self.scratch_root.mkdir(parents=True, exist_ok=True)
+            scratch = Path(tempfile.mkdtemp(prefix=f"oracle-{lease_id}-", dir=self.scratch_root))
+            staging = scratch / "staging"
+            staging.mkdir()
             stage_timing("lease_acknowledgement", lease_started, "Worker lease acknowledged")
             if self._cancellation_requested(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token):
                 self._complete_cancellation(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token)
@@ -1403,54 +1562,48 @@ class PullWorkerRuntime:
             if control:
                 control.check()
                 control.progress('publishing')
+            for name in ("inputs", "configuration", "verified-configuration"):
+                self._remove_lease_directory(scratch / name)
             archive_path = scratch / "output.tar"
             archive_size, archive_sha256 = archive_directory_to_file(staging, archive_path)
-            stage_timing("output_archiving", archive_started, "Worker archived staged output", bytes=archive_size)
-            emit("publishing_output", "Uploading staged output in bounded parts", {"bytes": archive_size})
-            publication_started = time.perf_counter()
+            self._prepare_output_recovery(
+                scratch=scratch, lease_id=lease_id, worker_id=worker_id, archive_name=archive_path.name,
+                archive_size=archive_size, archive_sha256=archive_sha256, part_size=8 * 1024 * 1024,
+            )
+            self._remove_lease_directory(staging)
+            completion_requested = False
             try:
+                stage_timing("output_archiving", archive_started, "Worker archived staged output", bytes=archive_size)
+                emit("publishing_output", "Uploading staged output in bounded parts", {"bytes": archive_size})
+                publication_started = time.perf_counter()
                 upload_output_archive(
                     self.client, archive_path=archive_path, lease_id=lease_id,
                     worker_token=worker_token, lease_token=lease_token,
                     check_cancel=control.check if control else None,
                 )
-            except OutputPublicationError:
-                recovery = self._retain_output_recovery(
-                    scratch=scratch, lease_id=lease_id, worker_id=worker_id, archive_name=archive_path.name,
-                    archive_size=archive_size, archive_sha256=archive_sha256, part_size=8 * 1024 * 1024,
-                )
+                stage_timing("output_publication", publication_started, "Worker output upload finalized", bytes=archive_size)
+                emit("output_published", "Staged output upload finalized", {"bytes": archive_size})
+                stage_timing("worker_total", lease_started, "Worker execution and output publication completed", outcome="succeeded")
+                if control:
+                    control.check()
+                completion_requested = True
+                self.client.complete(lease_id=lease_id, worker_token=worker_token,
+                                     lease_token=lease_token, outcome="succeeded")
+            except ExecutionInterrupted:
+                raise
+            except Exception as exc:
+                if completion_requested and getattr(exc, "status_code", None) in {400, 401, 403, 404, 409, 422}:
+                    raise
                 retained_recovery = True
+                recovery = self._retain_output_recovery(scratch, archive_path.name)
                 try:
                     emit("output_publication_deferred", "Output publication failed; retained for recovery", {"recovery_id": recovery.name})
                 except Exception:
                     pass
-                raise
-            stage_timing("output_publication", publication_started, "Worker output upload finalized", bytes=archive_size)
-            emit("output_published", "Staged output upload finalized", {"bytes": archive_size})
-            stage_timing("worker_total", lease_started, "Worker execution and output publication completed", outcome="succeeded")
-            if control:
-                control.check()
-            try:
-                self.client.complete(lease_id=lease_id, worker_token=worker_token,
-                                     lease_token=lease_token, outcome="succeeded")
-            except Exception as exc:
-                # A lost completion response does not prove the server failed
-                # to publish. Keep the exact archive until its durable receipt
-                # can be checked with the worker's registered identity.
-                if getattr(exc, "status_code", None) in {400, 401, 403, 404, 409, 422}:
+                if isinstance(exc, OutputPublicationError):
                     raise
-                recovery = self._retain_output_recovery(
-                    scratch=scratch, lease_id=lease_id, worker_id=worker_id,
-                    archive_name=archive_path.name, archive_size=archive_size,
-                    archive_sha256=archive_sha256, part_size=8 * 1024 * 1024,
-                )
-                retained_recovery = True
-                try:
-                    emit("output_publication_deferred", "Completion receipt was lost; retained for recovery",
-                         {"recovery_id": recovery.name})
-                except Exception:
-                    pass
-                raise OutputPublicationError(f"completion receipt was not confirmed: {exc}") from exc
+                context = "completion receipt was not confirmed" if completion_requested else "output publication interrupted"
+                raise OutputPublicationError(f"{context}: {exc}") from exc
             return {"status": "succeeded", "result": dict(result or {})}
         except ExecutionInterrupted as exc:
             if exc.command and exc.action in {'stop_now', 'restart'}:
@@ -1477,10 +1630,9 @@ class PullWorkerRuntime:
             # Best effort only: the lease expiry remains the recovery authority
             # if the network itself is unavailable.
             try:
-                self.client.events(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token, events=[{
-                    "type": "failed", "message": "Worker execution failed", "data": {"error": str(exc)[:2000]},
-                }])
-                self.client.complete(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token, outcome="failed", error=str(exc)[:2000])
+                failure = {"failure_code": STORAGE_EXHAUSTED} if is_storage_exhausted(exc) else {}
+                self.client.complete(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token,
+                                     outcome="failed", error=str(exc)[:2000], **failure)
             except PullProtocolError:
                 pass
             raise
@@ -1491,7 +1643,7 @@ class PullWorkerRuntime:
                 keepalive.stop()
             # Scratch may contain user-provided data and trained-model output;
             # it is never a durable artifact store and must not accumulate.
-            if not retained_recovery:
+            if scratch is not None and not retained_recovery:
                 shutil.rmtree(scratch, ignore_errors=True)
 
 
@@ -1633,11 +1785,12 @@ class PullWorkerLoop:
         scratch_root = getattr(self.runtime, "scratch_root", None)
         if scratch_root is None:
             return []
-        root = Path(scratch_root) / "recovery"
-        if not root.is_dir():
-            return []
+        scratch_root = Path(scratch_root)
+        root = scratch_root / "recovery"
+        directories = list(root.iterdir()) if root.is_dir() else []
+        directories.extend(scratch_root.glob("oracle-*"))
         retained = []
-        for directory in sorted(root.iterdir()):
+        for directory in sorted(directories):
             metadata_path = directory / "recovery.json"
             if not directory.is_dir() or directory.is_symlink() or metadata_path.is_symlink():
                 continue
@@ -1661,6 +1814,9 @@ class PullWorkerLoop:
         recovery_retry_seconds = 5.0
         poll_failures = 0
         while not stop.is_set() and (max_jobs is None or completed < max_jobs):
+            maintain_caches = getattr(self.runtime, "maintain_caches", None)
+            if callable(maintain_caches):
+                maintain_caches()
             retained = self._retained_outputs(credentials.worker_id)
             if retained:
                 try:
@@ -1680,8 +1836,10 @@ class PullWorkerLoop:
                     break
                 continue
             try:
+                scratch_root = getattr(self.runtime, "scratch_root", None)
+                capacity = {"storage_ready": has_storage_capacity(Path(scratch_root))} if scratch_root is not None else {}
                 lease = self.client.poll(worker_id=credentials.worker_id, worker_token=credentials.worker_token,
-                                         ttl_seconds=self.lease_ttl_seconds, capabilities=self.capabilities)
+                                         ttl_seconds=self.lease_ttl_seconds, capabilities=self.capabilities, **capacity)
             except PullProtocolError as exc:
                 status_code = getattr(exc, "status_code", None)
                 retryable = status_code is None or status_code in {408, 425, 429} or status_code >= 500

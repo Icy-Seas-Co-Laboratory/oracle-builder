@@ -70,10 +70,13 @@ class TrainingStatusSnapshotWriter:
         self.min_interval_seconds = max(0.0, float(min_interval_seconds))
         self._last_written_at = 0.0
 
+    def ready(self) -> bool:
+        return time.monotonic() - self._last_written_at >= self.min_interval_seconds
+
     def write(self, snapshot: dict[str, Any], *, force: bool = False) -> bool:
-        now = time.monotonic()
-        if not force and now - self._last_written_at < self.min_interval_seconds:
+        if not force and not self.ready():
             return False
+        now = time.monotonic()
         payload = dict(snapshot)
         payload["schema_version"] = TRAINING_STATUS_SCHEMA_VERSION
         payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -168,7 +171,7 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
         training_log: str | Path | None = None,
         run_id: str | None = None,
         status_path: str | Path | None = None,
-        status_interval_seconds: float = 1.0,
+        status_interval_seconds: float = 5.0,
         monitoring: dict[str, Any] | None = None,
         stream=None,
     ):
@@ -207,17 +210,13 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
         self._last_completed_epoch_metrics: dict[str, float] = {}
         self._latest_validation: dict[str, float] = {}
         self._history: dict[str, list[float]] = {}
-        self._batch_metrics: dict[str, float] = {}
-        # A bounded, decimated trace makes the current epoch inspectable in the
-        # web dashboard without turning the live status document into a second
-        # durable metrics store.  Epoch summaries remain canonical in SQLite.
-        self._current_epoch_history: list[dict[str, float | int]] = []
+        self._epoch_history: list[dict[str, float | int]] = []
         self._completed_batches = 0
         self._external_phase: str | None = None
         self._external_completed: int | None = None
         self._external_total: int | None = None
         self._external_started_at: float | None = None
-        self._batch_status = "Preparing first batch"
+        self._status_message = "Preparing training"
         self._completed_epoch_seconds: list[float] = []
         self._live_events: list[dict[str, Any]] = []
         self._resource_sample_at = float("-inf")
@@ -237,23 +236,26 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
         return self._resource_sample
 
     def _status_snapshot(self, *, state: str = "running") -> dict[str, Any]:
-        """The browser-facing state. Batch values are explicitly transient."""
+        """Project epoch metrics and the current epoch's batch count."""
         now = time.perf_counter()
         parameters = self.params or {}
         epoch_elapsed = now - self._epoch_started_at if self._epoch_started_at else None
         run_elapsed = now - self._started_at if self._started_at else 0.0
-        batch_rate = None
+        total_epochs = self.epochs or parameters.get("epochs")
         epoch_eta = None
-        if epoch_elapsed and epoch_elapsed > 0 and self._completed_batches:
-            batch_rate = self._completed_batches / epoch_elapsed
-            if self._steps not in (None, -1):
-                epoch_eta = max(self._steps - self._completed_batches, 0) / batch_rate
+        if epoch_elapsed and self._completed_batches and self._steps not in (None, -1):
+            epoch_eta = max(self._steps - self._completed_batches, 0) * epoch_elapsed / self._completed_batches
+        completed_epoch_count = len(self._completed_epoch_seconds)
+        completed_epoch_seconds = sum(self._completed_epoch_seconds)
+        mean_epoch_seconds = completed_epoch_seconds / completed_epoch_count if completed_epoch_count else None
+        completed_epoch = self._epoch_history[-1]["epoch"] if self._epoch_history else None
         total_eta = None
-        if self.epochs and self._completed_epoch_seconds:
-            average_epoch = sum(self._completed_epoch_seconds) / len(self._completed_epoch_seconds)
-            # Include an in-progress epoch estimate when it is more informative.
-            remaining_epochs = max(self.epochs - self._epoch, 0)
-            total_eta = (epoch_eta or 0.0) + remaining_epochs * average_epoch
+        if total_epochs and mean_epoch_seconds is not None:
+            remaining_epochs = max(total_epochs - self._epoch, 0)
+            remaining_current = 0.0
+            if completed_epoch != self._epoch:
+                remaining_current = epoch_eta if epoch_eta is not None else max(mean_epoch_seconds - (epoch_elapsed or 0), 0)
+            total_eta = remaining_current + remaining_epochs * mean_epoch_seconds
         external = None
         if self._external_phase is not None:
             external = {
@@ -262,10 +264,6 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
                 "total_batches": self._external_total,
                 "elapsed_seconds": max(0.0, now - (self._external_started_at or now)),
             }
-        history_rows = [
-            {"epoch": index + 1, **_finite_metrics({name: values[index] for name, values in self._history.items() if index < len(values)})}
-            for index in range(max((len(values) for values in self._history.values()), default=0))
-        ]
         return {
             "state": state,
             "phase": self.phase,
@@ -275,7 +273,8 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
             "resources": self._resources(),
             "progress": {
                 "epoch": self._epoch,
-                "total_epochs": self.epochs or parameters.get("epochs"),
+                "total_epochs": total_epochs,
+                "completed_epochs": completed_epoch,
                 "completed_batches": self._completed_batches,
                 "total_batches": self._steps if self._steps != -1 else None,
             },
@@ -286,33 +285,32 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
             "batch": self._completed_batches,
             "total_batches": self._steps if self._steps != -1 else None,
             "elapsed_seconds": max(0.0, run_elapsed),
-            "batches_per_second": batch_rate,
             "total_eta_seconds": total_eta,
             "timing": {
                 "elapsed_seconds": max(0.0, run_elapsed),
                 "epoch_elapsed_seconds": epoch_elapsed,
-                "batches_per_second": batch_rate,
+                "completed_epoch_count": completed_epoch_count,
+                "completed_epoch_seconds": completed_epoch_seconds,
+                "mean_epoch_seconds": mean_epoch_seconds,
                 "epoch_eta_seconds": epoch_eta,
                 "total_eta_seconds": total_eta,
             },
             "learning_rate": self._learning_rate(),
             "watchlist": self.monitoring,
-            "message": self._batch_status,
+            "message": self._status_message,
             "metrics": {
                 "last_completed_epoch": _finite_metrics(self._last_completed_epoch_metrics),
                 "validation": _finite_metrics(self._latest_validation),
-                "current_batch": _finite_metrics(self._batch_metrics),
-                "current_epoch_history": self._current_epoch_history,
                 "history": {name: [value for value in values if math.isfinite(value)] for name, values in self._history.items()},
             },
             "latest_metrics": _finite_metrics(self._last_completed_epoch_metrics),
-            "history": history_rows,
+            "history": self._epoch_history,
             "events": self._live_events[-50:],
             "external_analysis": external,
         }
 
     def _publish_status(self, *, state: str = "running", force: bool = False) -> None:
-        if self.status_writer is not None:
+        if self.status_writer is not None and (force or self.status_writer.ready()):
             self.status_writer.write(self._status_snapshot(state=state), force=force)
 
     def _event(self, message: str, details: dict[str, Any]) -> None:
@@ -415,18 +413,14 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
         metrics.add_column(style="bold", width=23)
         metrics.add_column(ratio=1)
         metrics.row_styles = ["", "on grey15"]
-        live = _rendered_metrics(self._batch_metrics, limit=5) or "waiting for the first completed batch"
-        validation = _rendered_metrics(self._latest_validation, limit=5) or "not available until epoch 1 completes"
-        metrics.add_row("Train (running)", live)
-        metrics.add_row("Last validation", validation)
-        if any(not name.startswith("val_") for name in self._metrics):
-            completed = _rendered_metrics(self._metrics, limit=5)
-            metrics.add_row("Last completed epoch", completed)
+        training = {name: value for name, value in self._last_completed_epoch_metrics.items() if not name.startswith("val_")}
+        metrics.add_row("Last training epoch", _rendered_metrics(training, limit=5) or "Waiting for an epoch to complete")
+        metrics.add_row("Last validation", _rendered_metrics(self._latest_validation, limit=5) or "No validation metrics yet")
         learning_rate = self._learning_rate()
         if learning_rate is not None:
             metrics.add_row("Learning rate", f"{learning_rate:.3g}")
         status = Table.grid(expand=True)
-        status.add_row(f"[dim]{self._batch_status}[/dim]")
+        status.add_row(f"[dim]{self._status_message}[/dim]")
         external = self._external_summary()
         if external:
             status.add_row(external)
@@ -464,11 +458,9 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
         # Keras reports validation metrics only at an epoch boundary. Keep the
         # latest values visible while the next epoch's training batches arrive.
         self._metrics = dict(self._latest_validation)
-        self._batch_metrics = {}
-        self._current_epoch_history = []
         self._completed_batches = 0
-        self.end_post_epoch_analysis()
-        self._batch_status = "Preparing first batch"
+        self._external_phase = None
+        self._status_message = "Training epoch"
         self._epoch_started_at = time.perf_counter()
         details = {"phase": self.phase, "epoch": self._epoch, "epochs": self.epochs}
         self._event("Training epoch started", details)
@@ -480,59 +472,10 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
         elif self.display == "text":
             print(f"[{self.phase}] epoch {self._epoch}/{self.epochs or '?'} started", file=self.stream, flush=True)
 
-    def on_train_batch_begin(self, batch: int, logs=None):
-        del logs
-        batch_number = int(batch) + 1
-        self._batch_status = (
-            "Computing first optimizer update (initial shape may compile)"
-            if batch_number == 1
-            else f"Computing batch {batch_number}"
-        )
-        if batch_number == 1:
-            self._event(
-                "Training first optimizer update started",
-                {"phase": self.phase, "epoch": self._epoch, "batch": batch_number},
-            )
-        self._refresh()
-
-    def on_input_batch_loading(self, batch: int):
-        """Report input-pipeline work before a manual training update starts."""
-        batch_number = int(batch) + 1
-        self._batch_status = f"Loading batch {batch_number} from input pipeline"
-        if batch_number == 1:
-            self._event(
-                "Training first batch loading",
-                {"phase": self.phase, "epoch": self._epoch, "batch": batch_number},
-            )
-        self._refresh()
-
     def on_train_batch_end(self, batch: int, logs=None):
-        batch_number = int(batch) + 1
-        self._completed_batches = batch_number
-        self._batch_metrics = {
-            name: value
-            for name, value in _numeric_metrics(logs).items()
-            if not name.startswith("val_") and name not in {"batch", "size"}
-        }
-        if self._batch_metrics:
-            observation: dict[str, float | int] = {
-                "batch": batch_number,
-                "elapsed_seconds": max(0.0, time.perf_counter() - (self._epoch_started_at or time.perf_counter())),
-                **_finite_metrics(self._batch_metrics),
-            }
-            self._current_epoch_history.append(observation)
-            # Retain the full epoch shape while bounding updates for exceptionally
-            # long runs.  Older samples are progressively decimated first.
-            if len(self._current_epoch_history) > 360:
-                self._current_epoch_history = self._current_epoch_history[::2]
-        self._batch_status = f"Completed batch {batch_number}"
-        if batch_number == 1 or batch_number % 100 == 0:
-            self._event(
-                "Training batch progress",
-                {"phase": self.phase, "epoch": self._epoch, "batch": batch_number},
-            )
+        self._completed_batches = int(batch) + 1
         if self._interactive and self._progress is not None and self._batch_task is not None:
-            self._progress.update(self._batch_task, completed=int(batch) + 1)
+            self._progress.update(self._batch_task, completed=self._completed_batches)
             self._refresh()
         else:
             self._publish_status()
@@ -540,6 +483,7 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
     def on_epoch_end(self, epoch: int, logs=None):
         self._metrics = _numeric_metrics(logs)
         self._last_completed_epoch_metrics = dict(self._metrics)
+        self._status_message = "Epoch completed"
         self._latest_validation = {
             name: value for name, value in self._metrics.items() if name.startswith("val_")
         }
@@ -547,6 +491,7 @@ class RichTrainingStatusCallback(keras.callbacks.Callback):
             self._history.setdefault(name, []).append(value)
         elapsed = time.perf_counter() - (self._epoch_started_at or time.perf_counter())
         self._completed_epoch_seconds.append(elapsed)
+        self._epoch_history.append({**_finite_metrics(self._metrics), "epoch": int(epoch) + 1, "epoch_seconds": elapsed})
         details = {
             "phase": self.phase,
             "epoch": int(epoch) + 1,

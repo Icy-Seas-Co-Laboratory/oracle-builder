@@ -129,6 +129,7 @@ def test_disk_archive_and_resumable_output_upload_skip_accepted_parts_and_retry(
     archive = tmp_path / "output.tar"
     size, digest = archive_directory_to_file(staging, archive)
     assert size == archive.stat().st_size and len(digest) == 64
+    assert digest == hashlib.sha256(archive.read_bytes()).hexdigest()
 
     class Multipart:
         def __init__(self): self.parts = []; self.failed = False
@@ -355,9 +356,10 @@ def test_training_progress_payload_is_path_free_and_bounded(tmp_path):
     payload = training_progress_payload(status)
     assert payload is not None
     assert payload["progress"] == {"epoch": 1, "total_epochs": 3, "batch": 200}
-    assert payload["metrics"] == {"loss": 0.4, "accuracy": 0.8}
+    assert "metrics" not in payload
+    assert payload["completed_metrics"] == {"loss": 0.5}
     assert payload["resources"] == {"open_files": 90, "open_files_soft_limit": 1024}
-    assert len(payload["trace"]) == 60
+    assert "trace" not in payload
     assert len(payload["history"]) == 50
     assert "worker_path" not in payload
 
@@ -488,3 +490,67 @@ def test_operational_loop_registers_once_reuses_credentials_and_stops_at_max_job
                             capabilities={}, lease_ttl_seconds=2, poll_interval_seconds=.001)
     assert second.run(once=True) == 1
     assert client.registered == 1
+
+
+def test_worker_reports_scratch_enospc_as_typed_failure(tmp_path):
+    import errno
+
+    class FullDiskExecutor:
+        def execute(self, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    client = _Client()
+    runtime = PullWorkerRuntime(client, scratch_root=tmp_path / "scratch", executor=FullDiskExecutor())
+    with pytest.raises(OSError, match="No space left"):
+        runtime.run_lease(worker_id="worker-1", worker_token="worker-token", lease_response=_lease())
+
+    report = next(body for name, body in client.calls if name == "complete")
+    assert report["outcome"] == "failed"
+    assert report["failure_code"] == "storage_exhausted"
+    assert "No space left" in report["error"]
+
+
+def test_worker_defers_retained_upload_again_after_507(tmp_path):
+    class FullDiskClient(_Client):
+        def resume_output_publication(self, **kwargs):
+            return {"status": "active", "lease_token": "rotated"}
+
+        def upload_output_part(self, **kwargs):
+            self.calls.append(("upload-part", kwargs["part_number"]))
+            failure = PullProtocolError("orchestrator returned 507")
+            failure.status_code = 507
+            raise failure
+
+        def defer_output_publication(self, **kwargs):
+            self.calls.append(("defer", kwargs))
+
+    client = FullDiskClient()
+    runtime = PullWorkerRuntime(client, scratch_root=tmp_path / "scratch", executor=_Executor())
+    with pytest.raises(OutputPublicationError):
+        runtime.run_lease(worker_id="worker-1", worker_token="worker-token", lease_response=_lease())
+    retained, = (runtime.scratch_root / "recovery").iterdir()
+    with pytest.raises(OutputPublicationError):
+        recover_retained_output(client, recovery_dir=retained, worker_token="worker-token", worker_id="worker-1")
+    assert [body for name, body in client.calls if name == "upload-part"] == [0, 0]
+    assert [body["lease_token"] for name, body in client.calls if name == "defer"] == ["lease-token", "rotated"]
+    assert (retained / "output.tar").is_file()
+
+
+
+def test_redundant_lease_files_are_removed_before_upload_and_archive_recovers_on_event_loss(tmp_path):
+    class LostEvent(_Client):
+        def events(self, **kwargs):
+            if kwargs["events"][0]["type"] == "publishing_output":
+                scratch, = (tmp_path / "scratch").glob("oracle-*")
+                assert not (scratch / "inputs").exists()
+                assert not (scratch / "staging").exists()
+                assert (scratch / "recovery.json").is_file()
+                raise PullProtocolError("telemetry temporarily unavailable")
+            return super().events(**kwargs)
+
+    runtime = PullWorkerRuntime(LostEvent(), scratch_root=tmp_path / "scratch", executor=_Executor())
+    with pytest.raises(OutputPublicationError, match="publication interrupted"):
+        runtime.run_lease(worker_id="worker-1", worker_token="worker-token", lease_response=_lease())
+    recovered, = (runtime.scratch_root / "recovery").iterdir()
+    with tarfile.open(recovered / "output.tar") as archive:
+        assert archive.extractfile("result.txt").read() == b"done"

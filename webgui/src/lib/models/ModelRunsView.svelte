@@ -4,12 +4,18 @@
 	import PairedMetricPlot from '$lib/PairedMetricPlot.svelte';
 	import PosthocControls from '$lib/PosthocControls.svelte';
 	import SslResults from '$lib/SslResults.svelte';
+	import CopyModelDescription from './CopyModelDescription.svelte';
+	import { appPath } from '$lib/web-paths';
 	import { modelCatalogClient, type CatalogQuery } from './catalog-client';
 
 	export let oncompare: (artifactIds: string[]) => void = () => {};
 	export let onfailure: (message: string) => void = () => {};
+	export let focusArtifactId = '';
+	export let inspectorOnly = false;
 
-	type Field = { key: string; label?: string; type?: string; operators?: string[] };
+	type Choice = { value: string | number | boolean; label: string };
+	type Field = { key: string; label?: string; type?: string; operators?: string[]; options?: Choice[] };
+	const operatorLabels: Record<string, string> = { contains: 'Contains', eq: 'Is exactly', gte: 'At least', lte: 'At most' };
 	// Keep the catalog scannable by default.  Less frequently compared provenance
 	// remains available from the Columns picker and the sealed inspector.
 	const defaults = ['name', 'status', 'architecture', 'training_set', 'macro_f1', 'accuracy', 'created_at'];
@@ -56,7 +62,16 @@
 	let search = '';
 	let filterField = 'architecture';
 	let filterValue = '';
-	let filters: Record<string, unknown> = {};
+	let filterOperator = '';
+	let showAdvanced = false;
+	let filters: Record<string, { query: unknown; label: string }> = {};
+	let searchTimer: number | undefined;
+	let catalogError = '';
+	$: currentField = fields.find((field) => field.key === filterField);
+	$: filterOperators = currentField?.type === 'datetime'
+		? ['gte', 'lte']
+		: (currentField?.operators ?? ['contains', 'eq']).filter((op) => op in operatorLabels);
+	$: if (!filterOperators.includes(filterOperator)) filterOperator = filterOperators[0] ?? 'eq';
 	let sort: CatalogQuery['sort'] = { field: 'updated_at', direction: 'desc' };
 	let selected = new Set<string>();
 	let loading = true;
@@ -79,10 +94,13 @@
 	}
 	let detailLoading = false;
 	let detailRequest = 0;
-	let detailDialog: HTMLDialogElement | null = null;
-	let detailReturnFocus: HTMLElement | null = null;
 	type DetailTab = 'overview' | 'history' | 'evaluation' | 'architecture' | 'provenance';
 	let detailTab: DetailTab = 'overview';
+	function selectDetailTab(tab: DetailTab) {
+		if (tab === detailTab) return;
+		detailTab = tab;
+		insight = null;
+	}
 	let renaming = false;
 	let renameName = '';
 	let renameBusy = false;
@@ -138,15 +156,18 @@
 
 	function id(row: RecordValue) { return String(row.artifact_id ?? row.id); }
 	function queryFilters() {
-		const out = { ...filters } as Record<string, unknown>;
+		const out = Object.fromEntries(Object.entries(filters).map(([key, filter]) => [key, filter.query]));
 		if (search.trim()) out.search = search.trim();
 		return out;
 	}
 	async function load() {
+		window.clearTimeout(searchTimer);
 		const request = ++catalogRequest;
+		const activeFilters = queryFilters();
+		catalogError = '';
 		loading = true;
 		try {
-			const result = await modelCatalogClient.artifactCatalogQuery({ filters: queryFilters(), sort, columns: visible, offset, limit: pageSize });
+			const result = await modelCatalogClient.artifactCatalogQuery({ filters: activeFilters, sort, columns: visible, offset, limit: pageSize });
 			if (request !== catalogRequest) return;
 			total = result.total ?? result.artifacts.length;
 			if (total > 0 && offset >= total) {
@@ -156,30 +177,84 @@
 			}
 			rows = result.artifacts;
 		} catch (error) {
-			// Existing installations can still browse artifacts before the catalog index migration runs.
-			try { const artifacts = (await api.artifactCatalog()).artifacts; if (request !== catalogRequest) return; rows = artifacts.slice(offset, offset + pageSize); total = artifacts.length; }
-			catch { onfailure(error instanceof Error ? error.message : 'Could not load model runs.'); }
-		} finally { loading = false; }
+			if (request !== catalogRequest) return;
+			if (!Object.keys(activeFilters).length) {
+				try {
+					const { artifacts } = await api.artifactCatalog();
+					if (request !== catalogRequest) return;
+					rows = artifacts.slice(offset, offset + pageSize);
+					total = artifacts.length;
+					return;
+				} catch { /* Use the catalog error below. */ }
+			}
+			if (request !== catalogRequest) return;
+			catalogError = error instanceof Error ? error.message : 'Could not load model runs.';
+			rows = [];
+			total = 0;
+		} finally { if (request === catalogRequest) loading = false; }
 	}
 	async function loadSchema() {
 		try {
 			const schema = await modelCatalogClient.artifactFilterSchema();
-			fields = schema.fields.map((field) => ({ key: String(field.key ?? field.name), label: String(field.label ?? field.key ?? field.name), type: String(field.type ?? 'text') })).filter((field) => field.key && field.key !== 'undefined');
+			fields = schema.fields.map((field) => ({
+				key: String(field.key ?? field.name),
+				label: String(field.label ?? field.key ?? field.name),
+				type: String(field.type ?? 'text'),
+				operators: Array.isArray(field.operators) ? field.operators.map(String) : undefined,
+				options: Array.isArray(field.options) ? field.options as Choice[] : undefined
+			})).filter((field) => field.key && field.key !== 'undefined');
+			if (!fields.some((field) => field.key === filterField)) filterField = fields[0]?.key ?? '';
 			// The API schema may expose a larger operator-oriented default.  Keep the
 			// browser's concise result view until the user opts into more columns.
 		} catch { fields = defaults.map((key) => ({ key, label: readable(key) })); }
 	}
 	function setSort(key: string) { offset = 0; sort = { field: key, direction: sort?.field === key && sort.direction === 'asc' ? 'desc' : 'asc' }; void load(); }
 	function toggleColumn(key: string) { offset = 0; visible = visible.includes(key) ? visible.filter((item) => item !== key) : [...visible, key]; void load(); }
-	function applyFilter() { offset = 0; filters = filterValue.trim() ? { ...filters, [filterField]: filterValue.trim() } : (() => { const next = { ...filters }; delete next[filterField]; return next; })(); void load(); }
-	function removeFilter(key: string) { offset = 0; const next = { ...filters }; delete next[key]; filters = next; filterValue = ''; void load(); }
+	function submitSearch() { offset = 0; void load(); }
+	function scheduleSearch(value: string) {
+		search = value;
+		offset = 0;
+		loading = true;
+		catalogRequest++;
+		window.clearTimeout(searchTimer);
+		searchTimer = window.setTimeout(submitSearch, 250);
+	}
+	function applyFilter() {
+		if (!currentField || !filterValue.trim()) return;
+		const choice = currentField.options?.[Number(filterValue)];
+		let query: unknown = choice?.value;
+		let label = choice?.label ?? filterValue.trim();
+		if (!choice) {
+			let value: string | number = label;
+			if (currentField.type === 'number') {
+				value = Number(value);
+				if (!Number.isFinite(value)) return;
+			} else if (currentField.type === 'datetime') {
+				const date = new Date(value);
+				if (!Number.isFinite(date.getTime())) return;
+				value = date.toISOString();
+			}
+			query = filterOperator === 'eq' ? value : { [filterOperator]: value };
+			if (filterOperator !== 'eq') label = `${operatorLabels[filterOperator]} ${label}`;
+		}
+		filters = { ...filters, [filterField]: { query, label } };
+		filterValue = '';
+		offset = 0;
+		void load();
+	}
+	function removeFilter(key: string) {
+		const next = { ...filters };
+		delete next[key];
+		filters = next;
+		offset = 0;
+		void load();
+	}
 	function toggle(row: RecordValue) { const next = new Set(selected); next.has(id(row)) ? next.delete(id(row)) : next.add(id(row)); selected = next; }
 	async function inspect(row: RecordValue) {
 		const request = ++detailRequest;
-		detailReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		renaming = false; renameError = '';
 		detailLoading = true; historyLoading = true; detail = row; architecture = null; history = []; historyError = ''; selectedHistoryMetric = ''; insight = null; detailTab = 'overview';
-		await tick(); if (detailDialog && !detailDialog.open) detailDialog.showModal();
+		await tick();
 		const detailTask = Promise.all([modelCatalogClient.artifactDetail(id(row)), modelCatalogClient.artifactArchitectureView(id(row))]);
 		const historyTask = api.artifactHistory(id(row), 2000);
 		try { const [model, graph] = await detailTask; if (request !== detailRequest) return; detail = normalizePosthocReport(model); architecture = graph; }
@@ -192,7 +267,11 @@
 		} catch (error) { if (request === detailRequest) historyError = error instanceof Error ? error.message : 'Training history is unavailable.'; }
 		finally { if (request === detailRequest) historyLoading = false; }
 	}
-	function closeDetail() { detailRequest += 1; if (detailDialog?.open) detailDialog.close(); detail = null; architecture = null; history = []; selectedHistoryMetric = ''; insight = null; historyLoading = false; posthocOpen = false; renaming = false; renameError = ''; detailReturnFocus?.focus(); }
+	function closeDetail() { detailRequest += 1; detail = null; architecture = null; history = []; selectedHistoryMetric = ''; insight = null; historyLoading = false; posthocOpen = false; renaming = false; renameError = ''; }
+	function dismissDetail() {
+		if (inspectorOnly) { window.location.assign(appPath('/')); return; }
+		closeDetail();
+	}
 	function startRename() {
 		renameName = String(detailArtifact().name ?? detail?.name ?? '');
 		renameError = '';
@@ -216,7 +295,7 @@
 	async function addTags() {
 		const tags = tagInput.split(',').map((tag) => tag.trim()).filter(Boolean);
 		if (!tags.length || !selected.size) return;
-		try { await modelCatalogClient.assignArtifactTags([...selected], tags); tagInput = ''; await load(); }
+		try { await modelCatalogClient.assignArtifactTags([...selected], tags); tagInput = ''; await Promise.all([load(), loadSchema()]); }
 		catch (error) { onfailure(error instanceof Error ? error.message : 'Could not assign tags.'); }
 	}
 	async function refreshFacts() {
@@ -224,7 +303,7 @@
 		try {
 			const result = await modelCatalogClient.reindexArtifactCatalog(selected.size ? [...selected] : undefined);
 			reindexNotice = `${result.refreshed.length} catalog ${result.refreshed.length === 1 ? 'record' : 'records'} refreshed from sealed evidence. Artifact files were not changed.`;
-			await load();
+			await Promise.all([load(), loadSchema()]);
 		} catch (error) { onfailure(error instanceof Error ? error.message : 'Could not refresh catalog facts.'); }
 		finally { reindexing = false; }
 	}
@@ -379,12 +458,15 @@
 		catch (error) { upgradeError = error instanceof Error ? error.message : 'Could not refresh artifact upgrade status.'; }
 		finally { upgradeBusy = false; }
 	}
-	function architectureModules(): unknown[] {
-		const graph = asRecord(architecture?.architecture ?? architecture);
-		return Array.isArray(graph.modules)
-			? graph.modules.filter((module) => String(moduleRecord(module).id) !== 'posthoc' || Boolean(detail?.posthoc))
-			: ['Input', 'Encoder', 'Embedding', 'Classifier'];
-	}
+	$: graph = asRecord(architecture?.architecture ?? architecture);
+	$: ssl = sslSummary(detail);
+	$: modules = [
+		...(Array.isArray(graph.modules) ? graph.modules : ['Input', 'Encoder', 'Embedding', 'Classifier'])
+			.map(moduleRecord)
+			.filter((module) => String(module.id) !== 'posthoc' || Boolean(detail?.posthoc)),
+		...(ssl ? [{ id: 'self_supervised', label: 'Representation pretraining' }] : [])
+	];
+	$: selectedModule = modules.find((module) => String(module.id) === insight?.key) ?? {};
 	function detailArtifact(): RecordValue { return asRecord(detail?.artifact); }
 	function derivedLineage(): RecordValue { return asRecord(asRecord(detail?.manifest).lineage); }
 	function finiteMetricEntries(metrics: RecordValue): [string, number][] {
@@ -398,6 +480,10 @@
 	function posthocValidationMetrics(): RecordValue { return asRecord(asRecord(detail?.posthoc).validation_metrics); }
 	function posthocCandidates(): RecordValue[] { const candidates = asRecord(detail?.posthoc).candidates; return Array.isArray(candidates) ? candidates.map(asRecord) : []; }
 	function posthocRequested(): boolean { return asRecord(detail?.posthoc_config ?? asRecord(detail?.config).posthoc).enabled === true; }
+	function sslSummary(modelDetail: RecordValue | null): RecordValue | null {
+		const summary = asRecord(modelDetail?.self_supervised);
+		return summary.enabled === true || summary.status === 'complete' || Number(summary.completed_epochs) > 0 ? summary : null;
+	}
 	function neuralDatasetId(): unknown { return detail?.neural_dataset_id ?? derivedLineage().original_neural_dataset_id ?? (isDerivedPosthoc() ? null : detailArtifact().dataset_id); }
 	function posthocDatasetIdForDetail(): unknown { return asRecord(asRecord(detail?.posthoc).training_dataset).dataset_id ?? derivedLineage().posthoc_dataset_id ?? detailArtifact().dataset_id; }
 	function latestNeuralValidation(key: string): unknown { return [...history].reverse().find((row) => typeof row[`val_${key}`] === 'number')?.[`val_${key}`]; }
@@ -425,14 +511,16 @@
 	}
 	function matchingChart(key: string): string | null { return chartKeys().find((item) => canonicalMetric(item) === canonicalMetric(key)) ?? null; }
 	function moduleRecord(module: unknown): RecordValue { return typeof module === 'string' ? { id: module.toLowerCase(), label: module } : asRecord(module); }
-	function selectedModule(): RecordValue { return moduleRecord(architectureModules().find((module) => String(moduleRecord(module).id) === insight?.key)); }
 	function stemLayer(): RecordValue { const layers = Array.isArray(modelInspection().layers) ? modelInspection().layers as RecordValue[] : []; return layers.find((layer) => String(layer.name).includes('stem_conv')) ?? layers.find((layer) => String(layer.class_name) === 'Conv2D') ?? {}; }
 	function moduleDetails(module: RecordValue): [string, unknown][] {
-		const config = asRecord(module.config);
+		// The selected architecture stage is the authority here.  Falling back to
+		// the resolved run configuration is useful for older artifacts, but must
+		// never replace values recorded on the stage itself.
+		const config = { ...asRecord(module.settings), ...asRecord(module.config) };
 		if (module.id === 'stem') {
 			const stem = asRecord(resolvedConfig().stem);
 			const layer = stemLayer();
-			return [['Kernel size', layer.kernel_size ?? stem.kernel_size ?? modelConfig().stem_kernel_size], ['Stride', layer.strides ?? stem.stride ?? modelConfig().stem_stride], ['Filters', layer.filters ?? stem.width ?? modelConfig().stem_filters ?? modelConfig().base_filters], ['Pooling', stem.pool ?? modelConfig().stem_pool]];
+			return [['Kernel size', config.kernel_size ?? layer.kernel_size ?? stem.kernel_size ?? modelConfig().stem_kernel_size], ['Stride', config.stride ?? config.strides ?? layer.strides ?? stem.stride ?? modelConfig().stem_stride], ['Filters', config.filters ?? config.width ?? layer.filters ?? stem.width ?? modelConfig().stem_filters ?? modelConfig().base_filters], ['Pooling', config.pool ?? config.pooling ?? stem.pool ?? modelConfig().stem_pool]];
 		}
 		return Object.entries(config).filter(([, item]) => item !== null && item !== undefined).slice(0, 12);
 	}
@@ -454,40 +542,65 @@
 		if (key === 'mean_iou') return 'Average intersection over union between predicted and reference masks.';
 		return 'This value comes from the artifact catalog. Its provenance is shown below when available.';
 	}
-	$: shownRows = rows.filter((row) => !search.trim() || JSON.stringify(row).toLowerCase().includes(search.toLowerCase()));
 	onMount(() => {
 		void Promise.all([loadSchema(), load(), loadPretraining(), api.datasets().then((result) => inferenceDatasets = result.datasets).catch(() => {})]);
+		if (focusArtifactId) void inspect({ artifact_id: focusArtifactId });
 		const timer = window.setInterval(() => {
 			if (posthocOpen && posthocRun && !posthocBusy && !['indexed', 'failed', 'cancelled'].includes(String(posthocRun.status))) void refreshPosthoc();
 			if (posthocOpen && posthocCompareRuns.some((run) => !['indexed', 'failed', 'cancelled'].includes(String(run.status))) && !posthocBusy) void refreshComparePosthoc();
 			if (upgradeOpen && upgradeJob && !upgradeBusy && !upgradeTerminal(upgradeJob)) void refreshUpgrade();
 		}, 3000);
-		return () => window.clearInterval(timer);
+		return () => { window.clearInterval(timer); window.clearTimeout(searchTimer); };
 	});
 </script>
 
+{#if !inspectorOnly}
 <section class="runs-hero">
 	<div><p class="eyebrow">MODEL RUNS</p><h2>A clear record of every trained or imported model.</h2><p>Search results, compare candidates, and inspect the sealed configuration behind each score.</p></div>
 	<div class="run-count"><strong>{total}</strong><span>indexed models</span></div>
 </section>
 
 <section class="runs-toolbar" aria-label="Model run controls">
-	<label class="search"><span>Search models</span><input bind:value={search} on:keydown={(event) => event.key === 'Enter' && load()} placeholder="Name, architecture, dataset…" /></label>
-	<label><span>Filter by</span><select bind:value={filterField}>{#each fields as field}<option value={field.key}>{field.label ?? readable(field.key)}</option>{/each}</select></label>
-	<label><span>Value</span><input bind:value={filterValue} on:keydown={(event) => event.key === 'Enter' && applyFilter()} placeholder="Any value" /></label>
-	<button class="secondary" on:click={applyFilter}>Apply filter</button>
+	<form class="search" on:submit|preventDefault={submitSearch}>
+		<label><span>Search models</span><input type="search" value={search} on:input={(event) => scheduleSearch(event.currentTarget.value)} placeholder="Name, architecture, dataset, tag…" /></label>
+	</form>
+	<button class="secondary" aria-expanded={showAdvanced} aria-controls="model-advanced-filters" on:click={() => showAdvanced = !showAdvanced}>
+		Advanced filters{Object.keys(filters).length ? ` (${Object.keys(filters).length})` : ''}
+	</button>
 	<div class="column-picker"><button class="secondary" aria-expanded={showingColumns} on:click={() => showingColumns = !showingColumns}>Columns ({visible.length})</button>{#if showingColumns}<div class="column-menu">{#each fields as field}<label><input type="checkbox" checked={visible.includes(field.key)} on:change={() => toggleColumn(field.key)} /> {field.label ?? readable(field.key)}</label>{/each}</div>{/if}</div>
 	<button class="quiet-button" disabled={reindexing || loading} on:click={refreshFacts}>{reindexing ? 'Refreshing evidence…' : selected.size ? `Refresh facts (${selected.size})` : 'Refresh catalog facts'}</button>
 </section>
 
 {#if reindexNotice}<p class="catalog-note" role="status">{reindexNotice}</p>{/if}
 
-{#if Object.keys(filters).length}<div class="filter-chips">{#each Object.entries(filters) as [key, item]}<button class="filter-chip" on:click={() => removeFilter(key)} title="Remove filter">{readable(key)}: {text(item)} ×</button>{/each}</div>{/if}
+{#if showAdvanced}
+	<form id="model-advanced-filters" class="runs-toolbar advanced-filters" on:submit|preventDefault={applyFilter}>
+		<label><span>Field</span><select bind:value={filterField} on:change={() => { filterValue = ''; filterOperator = ''; }}>
+			{#each fields as field}<option value={field.key}>{field.label ?? readable(field.key)}</option>{/each}
+		</select></label>
+		{#if currentField?.options}
+			<label><span>Value</span><select bind:value={filterValue} required><option value="" disabled>Choose a value</option>
+				{#each currentField.options as choice, index}<option value={String(index)}>{choice.label}</option>{/each}
+			</select></label>
+		{:else if currentField}
+			<label><span>Operator</span><select bind:value={filterOperator}>
+				{#each filterOperators as op}<option value={op}>{operatorLabels[op]}</option>{/each}
+			</select></label>
+			<label><span>Value</span>
+				{#if currentField.type === 'number'}<input type="number" step="any" value={filterValue} on:input={(event) => filterValue = event.currentTarget.value} required />
+				{:else if currentField.type === 'datetime'}<input type="datetime-local" bind:value={filterValue} required />
+				{:else}<input type="text" bind:value={filterValue} required />{/if}
+			</label>
+		{/if}
+		<button type="submit" disabled={!currentField || !filterValue.trim()}>{filterField in filters ? 'Update filter' : 'Add filter'}</button>
+	</form>
+{/if}
+{#if Object.keys(filters).length}<div class="filter-chips" aria-label="Active model filters">{#each Object.entries(filters) as [key, item]}<button class="filter-chip" on:click={() => removeFilter(key)} aria-label={`Remove ${readable(key)} filter: ${item.label}`}>{readable(key)}: {item.label} ×</button>{/each}<button class="quiet-button small" on:click={() => { filters = {}; submitSearch(); }}>Clear filters</button></div>{/if}
 
 {#if selected.size}<section class="selection-bar"><strong>{selected.size} selected</strong><label><span>Tags (comma separated)</span><input bind:value={tagInput} placeholder="baseline, reviewed" /></label><button class="secondary" on:click={addTags}>Add tags</button><button disabled={selected.size < 2} on:click={() => oncompare([...selected])}>Compare selected</button><button class="quiet-button" on:click={() => selected = new Set()}>Clear</button></section>{/if}
 
 	<section class="runs-table-wrap">
-	{#if loading}<p class="empty">Loading indexed model runs…</p>{:else if !shownRows.length}<p class="empty">No models match these filters.</p>{:else}<table><thead><tr><th><input class="selection-box" type="checkbox" aria-label="Select all visible models" checked={shownRows.length > 0 && shownRows.every((row) => selected.has(id(row)))} on:change={() => selected = new Set(shownRows.every((row) => selected.has(id(row))) ? [] : shownRows.map(id))} /></th>{#each visible as column}<th><button class="sort-button" on:click={() => setSort(column)}>{readable(column)} {sort?.field === column ? (sort.direction === 'asc' ? '↑' : '↓') : ''}</button></th>{/each}<th>Inspect</th></tr></thead><tbody>{#each shownRows as row}<tr class:selected={selected.has(id(row))}><td><input class="selection-box" type="checkbox" aria-label={`Select ${text(value(row, 'name') ?? id(row))}`} checked={selected.has(id(row))} on:change={() => toggle(row)} /></td>{#each visible as column}<td title={sourceTitle(row, column)}>{#if column === 'status' || column === 'lifecycle'}<span class="status {String(value(row, column))}">{text(value(row, column), column)}</span>{:else if column === 'evaluation_head'}<span class="metric-head-label {String(value(row, column) ?? 'neural')}">{value(row, column) === 'posthoc' ? 'Post-hoc' : 'Neural'}</span>{:else}{text(value(row, column), column)}{/if}</td>{/each}<td><button class="secondary small" on:click={() => inspect(row)}>Details</button></td></tr>{/each}</tbody></table>{/if}
+	{#if loading}<p class="empty" role="status">Loading indexed model runs…</p>{:else if catalogError}<p class="empty" role="alert">{catalogError}</p>{:else if !rows.length}<p class="empty">No models match these filters.</p>{:else}<table><thead><tr><th><input class="selection-box" type="checkbox" aria-label="Select all visible models" checked={rows.length > 0 && rows.every((row) => selected.has(id(row)))} on:change={() => selected = new Set(rows.every((row) => selected.has(id(row))) ? [] : rows.map(id))} /></th>{#each visible as column}<th><button class="sort-button" on:click={() => setSort(column)}>{readable(column)} {sort?.field === column ? (sort.direction === 'asc' ? '↑' : '↓') : ''}</button></th>{/each}<th>Inspect</th></tr></thead><tbody>{#each rows as row}<tr class:selected={selected.has(id(row))}><td><input class="selection-box" type="checkbox" aria-label={`Select ${text(value(row, 'name') ?? id(row))}`} checked={selected.has(id(row))} on:change={() => toggle(row)} /></td>{#each visible as column}<td title={sourceTitle(row, column)}>{#if column === 'status' || column === 'lifecycle'}<span class="status {String(value(row, column))}">{text(value(row, column), column)}</span>{:else if column === 'evaluation_head'}<span class="metric-head-label {String(value(row, column) ?? 'neural')}">{value(row, column) === 'posthoc' ? 'Post-hoc' : 'Neural'}</span>{:else}{text(value(row, column), column)}{/if}</td>{/each}<td><button class="secondary small" on:click={() => inspect(row)}>Details</button></td></tr>{/each}</tbody></table>{/if}
 </section>
 
 {#if total > pageSize}<nav class="catalog-pagination" aria-label="Model catalog pages"><span>Showing {offset + 1}–{Math.min(offset + rows.length, total)} of {total}</span><button class="secondary small" disabled={loading || offset === 0} on:click={() => { offset = Math.max(0, offset - pageSize); void load(); }}>Previous</button><button class="secondary small" disabled={loading || offset + pageSize >= total} on:click={() => { offset += pageSize; void load(); }}>Next</button></nav>{/if}
@@ -498,8 +611,10 @@
 	{#if pretrainingLoading}<p class="empty" role="status">Loading pretraining results…</p>{:else if pretrainingError}<p class="inline-error" role="alert">Could not load pretraining results: {pretrainingError}</p>{:else if !pretrainingResults.length}<p class="empty">No pretraining results have been published yet.</p>{:else}<div class="pretraining-list">{#each pretrainingResults as result}<article><div class="pretraining-result-heading"><strong>{text(result.name || result.artifact_id)}</strong><span class="status">{text(result.status)}</span></div><dl><div><dt>Artifact</dt><dd><code>{text(result.artifact_id)}</code></dd></div><div><dt>Source run</dt><dd><code>{text(result.run_id)}</code></dd></div><div><dt>Dataset</dt><dd>{text(result.dataset_name || referenceLabel(result.dataset_ref))}</dd></div><div><dt>Task / architecture</dt><dd>{text(result.task)} · {text(result.architecture)}</dd></div><div><dt>Method</dt><dd>{text(result.method)}</dd></div><div><dt>Published</dt><dd>{text(result.published_at, 'published_at')}</dd></div></dl><details><summary>Inspect source provenance</summary><pre>{JSON.stringify({ dataset: result.dataset_ref, configuration: result.configuration_ref, artifact: result.artifact_ref, specification_id: result.specification_id, queued_run_id: result.queued_run_id }, null, 2)}</pre></details></article>{/each}</div>{/if}
 </details>
 
-{#if detail}<dialog class="model-modal" bind:this={detailDialog} aria-label="Model details" on:cancel|preventDefault={closeDetail} on:click={(event) => event.target === detailDialog && closeDetail()}><header><div><p class="eyebrow">SEALED MODEL</p><h2>{text(detailArtifact().name ?? detail.name ?? detailArtifact().artifact_id ?? detail.artifact_id)}</h2><p>{text(detailArtifact().architecture ?? detail.architecture)} · {text(detailArtifact().task ?? detail.task)}</p></div><div class="modal-actions">{#if detailArtifact().artifact_id ?? detail.artifact_id}<button class="secondary small" disabled={detailLoading || renameBusy} on:click={startRename}>Rename</button><a class="secondary small" href={api.artifactDownloadUrl(String(detailArtifact().artifact_id ?? detail.artifact_id))}>Download archive</a><button class="secondary small" disabled={detailLoading} on:click={openUpgrade}>Update to latest version</button>{#if String(detailArtifact().task ?? detail.task) === 'classification'}<button class="secondary small" on:click={openPosthoc}>Fit post-hoc head</button>{/if}<button class="secondary small" on:click={openInference}>Run inference</button>{/if}<button class="icon-button" aria-label="Close" on:click={closeDetail}>×</button></div></header><nav class="detail-tabs" aria-label="Model detail sections">{#each ['overview', 'history', 'evaluation', 'architecture', 'provenance'] as tab}<button class:active={detailTab === tab} aria-current={detailTab === tab ? 'page' : undefined} on:click={() => detailTab = tab as DetailTab}>{tab === 'overview' ? 'Overview' : tab === 'history' ? 'Learning curves' : tab === 'evaluation' ? 'Evaluation' : tab === 'architecture' ? 'Architecture' : 'Provenance'}</button>{/each}</nav>{#if renaming}<form class="rename-form" on:submit|preventDefault={saveRename}><label><span>Model run name</span><input aria-label="Model run name" maxlength="240" bind:value={renameName} disabled={renameBusy} /></label><button type="submit" disabled={renameBusy || !renameName.trim()}>{renameBusy ? 'Saving…' : 'Save name'}</button><button type="button" class="secondary" disabled={renameBusy} on:click={() => { renaming = false; renameError = ''; }}>Cancel</button>{#if renameError}<p class="inline-error" role="alert">{renameError}</p>{/if}</form>{/if}{#if detailLoading}<p class="empty">Gathering architecture and provenance…</p>{:else}<div class="detail-grid">
-				{#if detailArtifact().task !== 'embedding'}<article class="head-results" class:hidden={detailTab !== 'evaluation'}><h3>Classifier metrics</h3>
+{/if}
+
+{#if detail}{#if !inspectorOnly}<p class="inspection-page-link"><a href={appPath(`/models/${encodeURIComponent(String(detailArtifact().artifact_id ?? detail.artifact_id))}`)}>Open full inspection</a></p>{/if}<section class="model-inspector panel" aria-label="Focused model inspection"><header><div><p class="eyebrow">SEALED MODEL</p><h2>{text(detailArtifact().name ?? detail.name ?? detailArtifact().artifact_id ?? detail.artifact_id)}</h2><p>{text(detailArtifact().architecture ?? detail.architecture)} · {text(detailArtifact().task ?? detail.task)}</p></div><div class="modal-actions">{#if detailArtifact().artifact_id ?? detail.artifact_id}{#if !detailLoading && detail.artifact}{#key detailArtifact().artifact_id}<CopyModelDescription {detail} {architecture} />{/key}{/if}<button class="secondary small" disabled={detailLoading || renameBusy} on:click={startRename}>Rename</button><a class="secondary small" href={api.artifactDownloadUrl(String(detailArtifact().artifact_id ?? detail.artifact_id))}>Download archive</a><button class="secondary small" disabled={detailLoading} on:click={openUpgrade}>Update to latest version</button>{#if String(detailArtifact().task ?? detail.task) === 'classification'}<button class="secondary small" on:click={openPosthoc}>Fit post-hoc head</button>{/if}<button class="secondary small" on:click={openInference}>Run inference</button>{/if}<button class="icon-button" aria-label={inspectorOnly ? 'Back to model runs' : 'Close'} on:click={dismissDetail}>×</button></div></header><nav class="detail-tabs" aria-label="Model detail sections">{#each ['overview', 'history', 'evaluation', 'architecture', 'provenance'] as tab}<button class:active={detailTab === tab} aria-current={detailTab === tab ? 'page' : undefined} on:click={() => selectDetailTab(tab as DetailTab)}>{tab === 'overview' ? 'Overview' : tab === 'history' ? 'Learning curves' : tab === 'evaluation' ? 'Evaluation' : tab === 'architecture' ? 'Architecture' : 'Provenance'}</button>{/each}</nav>{#if renaming}<form class="rename-form" on:submit|preventDefault={saveRename}><label><span>Model run name</span><input aria-label="Model run name" maxlength="240" bind:value={renameName} disabled={renameBusy} /></label><button type="submit" disabled={renameBusy || !renameName.trim()}>{renameBusy ? 'Saving…' : 'Save name'}</button><button type="button" class="secondary" disabled={renameBusy} on:click={() => { renaming = false; renameError = ''; }}>Cancel</button>{#if renameError}<p class="inline-error" role="alert">{renameError}</p>{/if}</form>{/if}{#if detailLoading}<p class="empty">Gathering architecture and provenance…</p>{:else}<div class="detail-grid" hidden={detailTab !== 'overview' && detailTab !== 'evaluation'}>
+				{#if detailArtifact().task !== 'embedding'}<article class="head-results" hidden={detailTab !== 'evaluation'}><h3>Classifier metrics</h3>
 					<p class="inspect-hint">Scores are grouped by the head that produced them. Test scores use each head’s recorded dataset; select a metric for its validation history or fitting context.</p>
 					{#if !detail.posthoc && posthocRequested()}<p class="dataset-notice" role="status">This model requested a post-hoc classifier, but its sealed artifact contains no fitted head or post-hoc metrics. You can fit a head from this model using the button above; the result will appear as a separate model with both classifiers’ scores.</p>{:else if !detail.posthoc}<p class="inspect-hint">No post-hoc classifier has been fitted to this model.</p>{/if}
 					{#if detail.posthoc && String(neuralDatasetId()) !== String(posthocDatasetIdForDetail())}<p class="dataset-notice">These heads were evaluated on different datasets. Their scores are shown together for reference, not as a direct comparison.</p>{/if}
@@ -513,14 +628,16 @@
                         {#if asRecord(asRecord(detail.posthoc).neural_baseline).status === 'complete'}<section class="head-result neural-head" aria-label="Neural baseline on the same test examples"><h4>Neural baseline · same test examples</h4><p>Evaluated alongside this post-hoc head with the same label vocabulary.</p>{#each finiteMetricEntries(asRecord(asRecord(asRecord(detail.posthoc).neural_baseline).metrics)) as [key, metric]}<div class="key-value"><span>{readable(key)}</span><strong>{text(metric)}</strong></div>{/each}</section>{/if}
 
 					</div>
-				</article>{/if}
-				<article><h3>Training & data</h3><div class="key-value"><span>{derivedLineage().source_model_artifact_id ? 'Post-hoc dataset' : 'Dataset'}</span><strong>{text(detailValue('training_set') ?? detailArtifact().dataset_id)}</strong></div>{#if derivedLineage().source_model_artifact_id}<div class="key-value"><span>Original neural dataset</span><strong>{text(neuralDatasetId())}</strong></div><div class="key-value"><span>Immediate source model</span><strong>{text(derivedLineage().source_model_artifact_id)}</strong></div>{/if}<div class="key-value"><span>Runtime</span><strong>{text(detailRuntime())}</strong></div><div class="key-value"><span>Tags</span><strong>{text(detailArtifact().tags ?? detail.tags)}</strong></div></article>
+				</article>{:else if detailTab === 'evaluation'}<p class="empty">This embedding model has no classifier metrics.</p>{/if}
+				<article class="training-data" hidden={detailTab !== 'overview'}><h3>Training & data</h3><div class="key-value"><span>{derivedLineage().source_model_artifact_id ? 'Post-hoc dataset' : 'Dataset'}</span><strong>{text(detailValue('training_set') ?? detailArtifact().dataset_id)}</strong></div>{#if derivedLineage().source_model_artifact_id}<div class="key-value"><span>Original neural dataset</span><strong>{text(neuralDatasetId())}</strong></div><div class="key-value"><span>Immediate source model</span><strong>{text(derivedLineage().source_model_artifact_id)}</strong></div>{/if}<div class="key-value"><span>Runtime</span><strong>{text(detailRuntime())}</strong></div><div class="key-value"><span>Tags</span><strong>{text(detailArtifact().tags ?? detail.tags)}</strong></div></article>
 			</div>
-			<article class="module-map"><h3>Architecture modules</h3><p class="inspect-hint">Select the model or a stage to see recorded dimensions and settings.</p><div class="module-track"><button class:active={insight?.kind === 'model'} on:click={() => selectInsight('model', 'model')}>Model overview</button>{#each architectureModules() as module}<button class:active={insight?.kind === 'module' && insight.key === moduleRecord(module).id} on:click={() => selectInsight('module', String(moduleRecord(module).id))}>{text(moduleRecord(module).label ?? moduleRecord(module).name ?? moduleRecord(module).type)}</button>{/each}</div></article>
-			{#if detailSources().length}<article class="field-evidence"><h3>Catalog field evidence</h3><p>Recorded values come from the artifact; inferred values are catalog fallbacks. Select a field for context.</p><div>{#each detailSources() as [key, source]}<button class:active={insight?.kind === 'field' && insight.key === key} on:click={() => selectInsight('field', key)}><strong>{readable(key)}</strong><small class:inferred={source.status === 'inferred'}>{text(detailValue(key))} · {text(source.status).replaceAll('_', ' ')} from {text(source.source).replaceAll('_', ' ')}</small></button>{/each}</div></article>{/if}
-			{#if insight}<article class="insight-panel" bind:this={insightElement} aria-live="polite"><div class="insight-head"><div><p class="eyebrow">INSPECTION DETAIL</p><h3>{insight.kind === 'model' ? 'Model overview' : insight.kind === 'module' ? text(selectedModule().label ?? insight.key) : readable(insight.key)}</h3></div><button class="secondary small" on:click={() => insight = null}>Close detail</button></div>
+			<article class="module-map" hidden={detailTab !== 'architecture'}><h3>Architecture modules</h3><p class="inspect-hint">Select the model or a stage to see recorded dimensions and settings.</p><div class="module-track"><button class:active={insight?.kind === 'model'} on:click={() => selectInsight('model', 'model')}>Model overview</button>{#each modules as module (module.id)}<button class:active={insight?.kind === 'module' && insight.key === module.id} on:click={() => selectInsight('module', String(module.id))}>{text(module.label ?? module.name ?? module.type)}</button>{/each}</div></article>
+			{#if detailSources().length}<article class="field-evidence" hidden={detailTab !== 'provenance'}><h3>Catalog field evidence</h3><p>Recorded values come from the artifact; inferred values are catalog fallbacks. Select a field for context.</p><div>{#each detailSources() as [key, source]}<button class:active={insight?.kind === 'field' && insight.key === key} on:click={() => selectInsight('field', key)}><strong>{readable(key)}</strong><small class:inferred={source.status === 'inferred'}>{text(detailValue(key))} · {text(source.status).replaceAll('_', ' ')} from {text(source.source).replaceAll('_', ' ')}</small></button>{/each}</div></article>{/if}
+			{#if insight}<article class="insight-panel" bind:this={insightElement} aria-live="polite"><div class="insight-head"><div><p class="eyebrow">INSPECTION DETAIL</p><h3>{insight.kind === 'model' ? 'Model overview' : insight.kind === 'module' ? text(selectedModule.label ?? insight.key) : readable(insight.key)}</h3></div><button class="secondary small" on:click={() => insight = null}>Close detail</button></div>
 				{#if insight.kind === 'model'}<div class="insight-facts">{#each modelFacts() as [label, item]}<div><span>{label}</span><strong>{text(item)}</strong></div>{/each}</div>{#if !modelInspection().parameter_count}<p class="inspect-hint">Detailed parameter counts were not recorded for this artifact.</p>{/if}
-				{:else if insight.kind === 'module'}<p class="inspect-hint">Configuration and layer details recorded for this architecture stage.</p><div class="insight-facts">{#each moduleDetails(selectedModule()) as [label, item]}<div><span>{readable(label)}</span><strong>{typeof item === 'object' && item !== null ? JSON.stringify(item) : text(item)}</strong></div>{:else}<p>No module-specific values were recorded.</p>{/each}</div>{#if Object.keys(asRecord(selectedModule().config)).length}<details><summary>Full module configuration</summary><pre>{JSON.stringify(selectedModule().config, null, 2)}</pre></details>{/if}
+				{:else if insight.kind === 'module' && selectedModule.id === 'self_supervised' && ssl}
+					<SslResults summary={ssl} artifactId={String(detailArtifact().artifact_id ?? detail.artifact_id ?? '')} embedded />
+				{:else if insight.kind === 'module'}<p class="inspect-hint">Configuration and layer details recorded for this architecture stage.</p><div class="insight-facts">{#each moduleDetails(selectedModule) as [label, item]}<div><span>{readable(label)}</span><strong>{typeof item === 'object' && item !== null ? JSON.stringify(item) : text(item)}</strong></div>{:else}<p>No module-specific values were recorded.</p>{/each}</div>{#if Object.keys(asRecord(selectedModule.config)).length}<details><summary>Full module configuration</summary><pre>{JSON.stringify(selectedModule.config, null, 2)}</pre></details>{/if}
 				{:else if insight.kind === 'metric'}
 					<p>{fieldContext(insight.key)}</p>
 					{#if insight.head === 'posthoc'}
@@ -534,10 +651,12 @@
 						{#if matchingChart(insight.key)}<div class="insight-chart"><PairedMetricPlot points={history} metric={matchingChart(insight.key) ?? ''} title={`Neural ${readable(insight.key)}`} mode="epoch" /></div><p class="inspect-hint">Neural training and validation values are plotted by epoch. The held-out test score above is separate.</p>{:else}<p class="inspect-hint">No neural epoch series was recorded for this metric.</p>{/if}
 					{/if}
 				{:else}<p>{fieldContext(insight.key)}</p><p class="inspect-hint">Value: <strong>{text(detailValue(insight.key))}</strong> · {text(fieldSource(detailFacts(), insight.key).status)} from {text(fieldSource(detailFacts(), insight.key).source)}.</p>{/if}</article>{/if}
-			<div style="grid-column:1/-1">{#if detail?.self_supervised}<SslResults summary={asRecord(detail.self_supervised)} artifactId={String(detailArtifact().artifact_id ?? detail.artifact_id ?? '')} />{/if}</div>{#if detailArtifact().task !== 'embedding'}<article class="training-charts"><div><h3>Neural classifier training history</h3><p class="inspect-hint">{detail.history_provenance ? `These epoch metrics belong to the original neural model ${text(detail.neural_artifact_id ?? derivedLineage().source_model_artifact_id)} on dataset ${text(neuralDatasetId())}. The post-hoc head was fitted separately.` : 'The same epoch metrics used by the live dashboard, preserved in this artifact.'}</p></div>{#if historyLoading}<p class="empty">Loading recorded epoch metrics…</p>{:else if historyError}<p class="empty">{historyError}</p>{:else if chartKeys().length}<label class="history-metric-picker"><span>Plot a metric</span><select bind:value={selectedHistoryMetric}><option value="">Choose any recorded metric</option>{#each chartKeys() as key}<option value={key}>{readable(key)}</option>{/each}</select></label>{#if selectedHistoryMetric}<div class="training-chart"><h4>{readable(selectedHistoryMetric)}</h4><PairedMetricPlot points={history} metric={selectedHistoryMetric} title={readable(selectedHistoryMetric)} mode="epoch" /></div>{/if}<div class="training-chart-grid">{#each ['loss', 'accuracy', 'macro_f1'].filter((key) => chartKeys().includes(key)) as key}<div class="training-chart"><h4>{readable(key)}</h4><PairedMetricPlot points={history} metric={key} title={readable(key)} mode="epoch" /></div>{/each}</div>{#if chartKeys().some((key) => !['loss', 'accuracy', 'macro_f1'].includes(key))}<details><summary>Additional training metrics</summary><div class="training-chart-grid">{#each chartKeys().filter((key) => !['loss', 'accuracy', 'macro_f1'].includes(key)) as key}<div class="training-chart"><h4>{readable(key)}</h4><PairedMetricPlot points={history} metric={key} title={readable(key)} mode="epoch" /></div>{/each}</div></details>{/if}{:else}<p class="empty">No epoch history was recorded for this artifact.</p>{/if}</article>{/if}
+			{#if detailTab === 'history'}
+			{#if detailArtifact().task !== 'embedding'}<article class="training-charts"><div><h3>Neural classifier training history</h3><p class="inspect-hint">{detail.history_provenance ? `These epoch metrics belong to the original neural model ${text(detail.neural_artifact_id ?? derivedLineage().source_model_artifact_id)} on dataset ${text(neuralDatasetId())}. The post-hoc head was fitted separately.` : 'The same epoch metrics used by the live dashboard, preserved in this artifact.'}</p></div>{#if historyLoading}<p class="empty">Loading recorded epoch metrics…</p>{:else if historyError}<p class="empty">{historyError}</p>{:else if chartKeys().length}<label class="history-metric-picker"><span>Plot a metric</span><select bind:value={selectedHistoryMetric}><option value="">Choose any recorded metric</option>{#each chartKeys() as key}<option value={key}>{readable(key)}</option>{/each}</select></label>{#if selectedHistoryMetric}<div class="training-chart"><h4>{readable(selectedHistoryMetric)}</h4><PairedMetricPlot points={history} metric={selectedHistoryMetric} title={readable(selectedHistoryMetric)} mode="epoch" /></div>{/if}<div class="training-chart-grid">{#each ['loss', 'accuracy', 'macro_f1'].filter((key) => chartKeys().includes(key)) as key}<div class="training-chart"><h4>{readable(key)}</h4><PairedMetricPlot points={history} metric={key} title={readable(key)} mode="epoch" /></div>{/each}</div>{#if chartKeys().some((key) => !['loss', 'accuracy', 'macro_f1'].includes(key))}<details><summary>Additional training metrics</summary><div class="training-chart-grid">{#each chartKeys().filter((key) => !['loss', 'accuracy', 'macro_f1'].includes(key)) as key}<div class="training-chart"><h4>{readable(key)}</h4><PairedMetricPlot points={history} metric={key} title={readable(key)} mode="epoch" /></div>{/each}</div></details>{/if}{:else}<p class="empty">No epoch history was recorded for this artifact.</p>{/if}</article>{:else if ssl}<p class="empty">Open Representation pretraining in Architecture to inspect the saved learning curves.</p>{:else}<p class="empty">No epoch history was recorded for this artifact.</p>{/if}
+			{/if}
 
-			{#if detail.posthoc}<article class="insight-panel"><h3>Post-hoc classifier</h3><p class="inspect-hint">Selected on validation embeddings and scored on the held-out test split. The neural model was not retrained.</p><div class="insight-facts"><div><span>Estimator</span><strong>{text(asRecord(detail.posthoc).estimator)}</strong></div><div><span>Representation</span><strong>{text(asRecord(detail.posthoc).representation)}</strong></div><div><span>Scaling</span><strong>{text(asRecord(detail.posthoc).scaling)}</strong></div><div><span>PCA output</span><strong>{asRecord(detail.posthoc).pca_enabled ? `${text(asRecord(detail.posthoc).pca_components)} dimensions` : 'Disabled'}</strong></div><div><span>Calibration</span><strong>{text(asRecord(detail.posthoc).calibration_method ?? asRecord(detail.posthoc).calibration)}</strong></div>{#each Object.entries(asRecord(asRecord(detail.posthoc).selected_parameters)) as [key, item]}<div><span>{readable(key)}</span><strong>{text(item)}</strong></div>{/each}{#each Object.entries(asRecord(asRecord(detail.posthoc).validation_metrics)) as [key, item]}<div><span>Validation {readable(key)}</span><strong>{text(item)}</strong></div>{/each}{#each Object.entries(asRecord(asRecord(detail.posthoc).metrics)) as [key, item]}<div><span>Test {readable(key)}</span><strong>{text(item)}</strong></div>{/each}</div></article>{/if}
-			<details><summary>Complete sealed metadata</summary><pre>{JSON.stringify(detail, null, 2)}</pre></details>{/if}
+			{#if detailTab === 'evaluation' && detail.posthoc}<article class="insight-panel"><h3>Post-hoc classifier</h3><p class="inspect-hint">Selected on validation embeddings and scored on the held-out test split. The neural model was not retrained.</p><div class="insight-facts"><div><span>Estimator</span><strong>{text(asRecord(detail.posthoc).estimator)}</strong></div><div><span>Representation</span><strong>{text(asRecord(detail.posthoc).representation)}</strong></div><div><span>Scaling</span><strong>{text(asRecord(detail.posthoc).scaling)}</strong></div><div><span>PCA output</span><strong>{asRecord(detail.posthoc).pca_enabled ? `${text(asRecord(detail.posthoc).pca_components)} dimensions` : 'Disabled'}</strong></div><div><span>Calibration</span><strong>{text(asRecord(detail.posthoc).calibration_method ?? asRecord(detail.posthoc).calibration)}</strong></div>{#each Object.entries(asRecord(asRecord(detail.posthoc).selected_parameters)) as [key, item]}<div><span>{readable(key)}</span><strong>{text(item)}</strong></div>{/each}{#each Object.entries(asRecord(asRecord(detail.posthoc).validation_metrics)) as [key, item]}<div><span>Validation {readable(key)}</span><strong>{text(item)}</strong></div>{/each}{#each Object.entries(asRecord(asRecord(detail.posthoc).metrics)) as [key, item]}<div><span>Test {readable(key)}</span><strong>{text(item)}</strong></div>{/each}</div></article>{/if}
+			<details hidden={detailTab !== 'provenance'}><summary>Complete sealed metadata</summary><pre>{JSON.stringify(detail, null, 2)}</pre></details>{/if}
 		{#if upgradeOpen}<section class="inference-panel"><div class="panel-head"><div><p class="eyebrow">ARTIFACT UPGRADE</p><h3>Update to latest version</h3><p>Updates this artifact in place, retains its ID, and advances its revision. The prior revision remains recoverable.</p></div><button class="icon-button" aria-label="Close artifact upgrade" on:click={() => upgradeOpen = false}>×</button></div>{#if upgradeError}<p class="inline-error" role="alert">{upgradeError}</p>{/if}{#if upgradeLoading}<p class="inspect-hint" role="status">Loading upgrade requirements and eligible worker pools…</p>{:else if upgradeInfo}{#if !upgradeJob}<p class="inspect-hint">Current artifact {text(upgradeInfo.artifact_id)} · Builder {text(upgradeInfo.current_builder_version)} → {text(upgradeInfo.latest_builder_version)} · artifact revision {text(upgradeInfo.artifact_revision)}.</p>{#if Array.isArray(upgradeInfo.missing_capabilities) && upgradeInfo.missing_capabilities.length}<p class="dataset-notice">This update adds: {text(upgradeInfo.missing_capabilities)}.</p>{/if}{#if !upgradeTrainPools.length}<p class="dataset-notice" role="status">No train-enabled worker pool is available for this update.</p>{/if}{#if Boolean(upgradeInfo.pca_requires_dataset) && !upgradeSourceDataset}<p class="dataset-notice" role="status">The original frozen dataset is not registered, so this PCA update cannot be queued.</p>{/if}<div class="inference-form"><label><span>Model name</span><input bind:value={upgradeName} /></label><label><span>Training worker pool</span><select bind:value={upgradePoolId}><option value="">Choose a pool</option>{#each upgradeTrainPools as pool}<option value={String(pool.pool_id ?? pool.id)}>{text(pool.name ?? pool.pool_id ?? pool.id)}</option>{/each}</select></label>{#if Boolean(upgradeInfo.pca_requires_dataset)}<label><span>Original frozen dataset</span><select bind:value={upgradeDatasetId} disabled={!upgradeSourceDataset}><option value="">Original frozen dataset unavailable</option>{#if upgradeSourceDataset}<option value={String(upgradeSourceDataset.dataset_id ?? upgradeSourceDataset.id)}>{text(upgradeSourceDataset.name ?? upgradeSourceDataset.dataset_id ?? upgradeSourceDataset.id)}</option>{/if}</select></label>{/if}<label><span>Batch size</span><input type="number" min="1" step="1" bind:value={upgradeBatchSize} /></label></div><button disabled={upgradeBusy || !Boolean(upgradeInfo.upgrade_available) || !upgradePoolId || !upgradeTrainPools.length || (Boolean(upgradeInfo.pca_requires_dataset) && (!upgradeDatasetId || !upgradeSourceDataset))} on:click={submitUpgrade}>{upgradeBusy ? 'Queueing…' : upgradeInfo.upgrade_available ? 'Queue update' : 'Already up to date'}</button>{:else}<div class="inference-result"><div><span>Status</span><strong class="status {upgradeStatus(upgradeJob)}">{upgradeStatus(upgradeJob)}</strong></div><div><span>Upgrade job</span><strong>{upgradeJobId(upgradeJob)}</strong></div>{#if upgradeJob.output_artifact_id}<div><span>Updated artifact</span><strong>{text(upgradeJob.output_artifact_id)}</strong></div>{/if}<div class="modal-actions"><button class="secondary small" disabled={upgradeBusy} on:click={refreshUpgrade}>Refresh</button>{#if upgradeJob.output_artifact_id}<button class="secondary small" on:click={() => { upgradeOpen = false; inspect({ artifact_id: upgradeJob?.output_artifact_id }); }}>Inspect updated model</button>{/if}</div></div>{#if upgradeJob.error}<p class="inline-error" role="alert">{text(upgradeJob.error)}</p>{/if}{/if}{/if}</section>{/if}
 		{#if posthocOpen}<section class="inference-panel"><div class="panel-head"><div><p class="eyebrow">POST-HOC CLASSIFIER</p><h3>Fit a head to this model</h3><p>Reuse the sealed neural model. Every estimator produces class probabilities and its own held-out metrics. Linear SVM probabilities use sigmoid calibration.</p></div><button class="icon-button" aria-label="Close post-hoc form" on:click={() => posthocOpen = false}>×</button></div>{#if posthocError}<p class="inline-error" role="alert">{posthocError}</p>{/if}{#if posthocInputsLoading}<p class="inspect-hint" role="status">Loading frozen datasets and training pools…</p>{:else if !posthocDatasetOptions.length || !posthocPoolOptions.length}<p class="inspect-hint" role="status">{!posthocDatasetOptions.length ? "No frozen classification datasets are registered." : "No training worker pool is available."}</p>{/if}{#if !posthocRun}<div class="inference-form"><label><span>New model name</span><input bind:value={posthocName} /></label><label><span>Frozen classification dataset</span><select bind:value={posthocDatasetId}><option value="">Choose a dataset</option>{#each posthocDatasetOptions as dataset}<option value={String(dataset.dataset_id ?? dataset.id)}>{text(dataset.name ?? dataset.dataset_id ?? dataset.id)}</option>{/each}</select></label><label><span>Training worker pool</span><select bind:value={posthocPoolId}><option value="">Choose a pool</option>{#each posthocPoolOptions as pool}<option value={String(pool.pool_id ?? pool.id)}>{text(pool.name ?? pool.pool_id ?? pool.id)}</option>{/each}</select></label><label><span>Split strategy</span><select bind:value={posthocSplitStrategy}><option value="auto">Auto: respect source partitions</option><option value="class_stratified">Class stratified</option><option value="source_partitions">Source partitions only</option></select></label><label><span>Validation %</span><input type="number" min="1" max="98" bind:value={posthocValidationPercent} /></label><label><span>Test %</span><input type="number" min="1" max="98" bind:value={posthocTestPercent} /></label></div><PosthocControls compact settings={posthocSettings} on:change={(event) => posthocSettings = event.detail.settings} /><button disabled={posthocBusy || posthocInputsLoading || !posthocDatasetOptions.length || !posthocPoolOptions.length} on:click={submitPosthoc}>{posthocBusy ? 'Submitting…' : 'Fit post-hoc head'}</button>{:else}<div class="inference-result"><div><span>Status</span><strong class="status {String(posthocRun.job_status ?? posthocRun.status)}">{text(posthocRun.job_status ?? posthocRun.status)}</strong></div><div><span>Run</span><strong>{text(posthocRun.posthoc_run_id)}</strong></div>{#if posthocRun.output_artifact_id}<div><span>New model</span><strong>{text(posthocRun.output_artifact_id)}</strong></div>{/if}<div class="modal-actions"><button class="secondary small" disabled={posthocBusy} on:click={refreshPosthoc}>Refresh</button>{#if posthocRun.output_artifact_id && posthocRun.status === 'indexed'}<button class="secondary small" on:click={() => { posthocOpen = false; inspect({ artifact_id: posthocRun?.output_artifact_id }); }}>Inspect new model</button>{/if}{#if !['indexed', 'completed', 'failed', 'cancelled'].includes(String(posthocRun.status))}<button class="secondary small" disabled={posthocBusy} on:click={cancelPosthoc}>Cancel</button>{/if}</div></div>
 		{#if posthocRun.job_error ?? posthocRun.error}<p class="inline-error" role="alert">{text(posthocRun.job_error ?? posthocRun.error)}</p>{/if}
@@ -547,25 +666,32 @@
 			{#if Number.isFinite(posthocProgressFraction)}<progress max="100" value={Math.max(0, Math.min(100, posthocProgressFraction * 100))} aria-label="Post-hoc classifier fitting progress"></progress>{/if}
 			{#if posthocEvents.length}<ol>{#each [...posthocEvents].reverse().filter((event) => String(event.event_type ?? '').startsWith('worker.posthoc_')).slice(0, 6) as event}<li><span>{text(event.message)}</span><small>{text(event.timestamp ? new Date(String(event.timestamp)).toLocaleTimeString() : '')}</small></li>{/each}</ol>{/if}
 		</section>{/if}{#if posthocCompareRuns.length}<section class="posthoc-progress"><strong>Classifier comparison</strong>{#if posthocCompareError}<p class="inline-error" role="alert">{posthocCompareError}</p>{/if}<ol>{#each posthocCompareRuns as run}<li><span>{text(asRecord(run.posthoc).estimator ?? run.name ?? run.posthoc_run_id)} · {text(run.status)}</span>{#if run.output_artifact_id}<button class="secondary small" on:click={() => inspect({ artifact_id: run.output_artifact_id })}>Inspect</button>{/if}</li>{/each}</ol><div class="modal-actions"><button class="secondary small" disabled={posthocBusy} on:click={refreshComparePosthoc}>Refresh all</button>{#if posthocCompareRuns.some((run) => !['indexed', 'completed', 'failed', 'cancelled'].includes(String(run.status)))}<button class="secondary small" disabled={posthocBusy} on:click={cancelComparePosthoc}>Cancel active</button>{/if}{#if compareArtifactIds().length > 1}<button class="secondary small" on:click={() => oncompare(compareArtifactIds())}>Compare results</button>{/if}</div></section>{/if}</section>{/if}
-	{#if inferenceOpen}<section class="inference-panel"><div class="panel-head"><div><p class="eyebrow">ORCHESTRATED BATCH INFERENCE</p><h3>Run this sealed model</h3><p>The Orchestrator validates and leases this request to an admitted worker; no browser connects to a worker.</p></div><button class="icon-button" aria-label="Close inference form" on:click={() => inferenceOpen = false}>×</button></div>{#if inferenceError}<p class="inline-error" role="alert">{inferenceError}</p>{/if}{#if !inferenceRun}<div class="inference-form"><label><span>Name</span><input bind:value={inferenceName} /></label><label><span>Frozen dataset</span><select bind:value={inferenceDatasetId}><option value="">Choose frozen dataset</option>{#each frozenDatasetOptions as dataset}<option value={String(dataset.dataset_id ?? dataset.id)}>{text(dataset.name ?? dataset.dataset_id ?? dataset.id)}</option>{/each}</select></label><label><span>Inference worker pool</span><select bind:value={inferencePoolId}><option value="">Choose inference pool</option>{#each inferencePoolOptions as pool}<option value={String(pool.pool_id ?? pool.id)}>{text(pool.name ?? pool.pool_id ?? pool.id)}</option>{/each}</select></label><label><span>Dataset split</span><select bind:value={inferenceSplit}><option value="all">All records</option><option value="train">Train</option><option value="validation">Validation</option><option value="test">Test</option></select></label></div><button disabled={inferenceBusy} on:click={submitInference}>{inferenceBusy ? 'Submitting…' : 'Queue inference'}</button>{:else}<div class="inference-result"><div><span>Status</span><strong class="status {inferenceStatus(inferenceRun)}">{inferenceStatus(inferenceRun)}</strong></div><div><span>Run</span><strong>{inferenceId(inferenceRun)}</strong></div><div class="modal-actions"><button class="secondary small" disabled={inferenceBusy} on:click={refreshInference}>Refresh</button>{#if !['completed', 'published', 'failed', 'cancelled', 'canceled'].includes(inferenceStatus(inferenceRun).toLowerCase())}<button class="secondary small" disabled={inferenceBusy} on:click={cancelInference}>Cancel</button>{/if}<a class="secondary small" href={api.inferenceDownloadUrl(inferenceId(inferenceRun))}>Download results</a></div></div>{/if}</section>{/if}</dialog>{/if}
+	{#if inferenceOpen}<section class="inference-panel"><div class="panel-head"><div><p class="eyebrow">ORCHESTRATED BATCH INFERENCE</p><h3>Run this sealed model</h3><p>The Orchestrator validates and leases this request to an admitted worker; no browser connects to a worker.</p></div><button class="icon-button" aria-label="Close inference form" on:click={() => inferenceOpen = false}>×</button></div>{#if inferenceError}<p class="inline-error" role="alert">{inferenceError}</p>{/if}{#if !inferenceRun}<div class="inference-form"><label><span>Name</span><input bind:value={inferenceName} /></label><label><span>Frozen dataset</span><select bind:value={inferenceDatasetId}><option value="">Choose frozen dataset</option>{#each frozenDatasetOptions as dataset}<option value={String(dataset.dataset_id ?? dataset.id)}>{text(dataset.name ?? dataset.dataset_id ?? dataset.id)}</option>{/each}</select></label><label><span>Inference worker pool</span><select bind:value={inferencePoolId}><option value="">Choose inference pool</option>{#each inferencePoolOptions as pool}<option value={String(pool.pool_id ?? pool.id)}>{text(pool.name ?? pool.pool_id ?? pool.id)}</option>{/each}</select></label><label><span>Dataset split</span><select bind:value={inferenceSplit}><option value="all">All records</option><option value="train">Train</option><option value="validation">Validation</option><option value="test">Test</option></select></label></div><button disabled={inferenceBusy} on:click={submitInference}>{inferenceBusy ? 'Submitting…' : 'Queue inference'}</button>{:else}<div class="inference-result"><div><span>Status</span><strong class="status {inferenceStatus(inferenceRun)}">{inferenceStatus(inferenceRun)}</strong></div><div><span>Run</span><strong>{inferenceId(inferenceRun)}</strong></div><div class="modal-actions"><button class="secondary small" disabled={inferenceBusy} on:click={refreshInference}>Refresh</button>{#if !['completed', 'published', 'failed', 'cancelled', 'canceled'].includes(inferenceStatus(inferenceRun).toLowerCase())}<button class="secondary small" disabled={inferenceBusy} on:click={cancelInference}>Cancel</button>{/if}<a class="secondary small" href={api.inferenceDownloadUrl(inferenceId(inferenceRun))}>Download results</a></div></div>{/if}</section>{/if}</section>{/if}
 
 {#if posthocOpen && !posthocRun && !posthocCompareRuns.length}<div class="posthoc-compare-action"><button class="secondary" disabled={posthocBusy || posthocInputsLoading || !posthocDatasetOptions.length || !posthocPoolOptions.length} on:click={comparePosthoc}>{posthocBusy ? 'Submitting comparison…' : 'Compare all four classifiers'}</button><small>Queues four heads with the same dataset, split strategy, seed, scaling, PCA, and calibration settings.</small></div>{/if}
 
 
 
 <style>
+	.model-inspector { margin-top: 1.25rem; max-height: none; overflow: visible; box-shadow: none; }
+	.inspection-page-link { margin: 1.25rem 0 -0.75rem; font-size: .78rem; text-align: right; }
+	.inspection-page-link a { color: var(--teal-dark); font-weight: 700; }
+	.model-inspector > header { position: sticky; top: 0; z-index: 2; padding: .25rem 0 .8rem; background: white; }
+	.model-inspector .icon-button { font-size: 1.25rem; }
+	.model-inspector .detail-grid { grid-template-columns: minmax(0, 1.4fr) minmax(260px, .6fr); }
 	.pretraining-catalog{margin:1rem 0;padding:1.1rem;background:white;border:1px solid var(--line);border-radius:10px}.pretraining-catalog>summary{display:flex;justify-content:space-between;cursor:pointer;color:#1d464c}.pretraining-catalog>summary span{display:grid;gap:.15rem}.pretraining-catalog>summary small{color:var(--muted);font-size:.72rem;font-weight:400}.pretraining-heading,.pretraining-result-heading{display:flex;justify-content:space-between;align-items:start;gap:1rem}.pretraining-heading p{max-width:720px;margin:.8rem 0;color:var(--muted);font-size:.8rem}.pretraining-list{display:grid;gap:.6rem}.pretraining-list article{padding:.8rem;border:1px solid var(--line);border-radius:8px;background:#f9fbfa;min-width:0}.pretraining-result-heading strong,.pretraining-list dd{overflow-wrap:anywhere}.pretraining-list dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:.6rem;margin:.8rem 0}.pretraining-list dt{color:var(--muted);font-size:.68rem;font-weight:700;text-transform:uppercase}.pretraining-list dd{margin:.2rem 0 0;font-size:.75rem}.pretraining-list summary{cursor:pointer;font-size:.75rem;font-weight:700}.pretraining-list pre{max-height:220px;overflow:auto;padding:.7rem;background:#102a35;color:#dceced;border-radius:7px;font-size:.7rem}
 	.catalog-pagination{display:flex;justify-content:flex-end;align-items:center;gap:.5rem;margin:.75rem 0;color:var(--muted);font-size:.75rem}.catalog-pagination span{margin-right:auto}
-	.detail-tabs{display:flex;flex-wrap:wrap;gap:.35rem;margin:1rem 0;border-bottom:1px solid var(--line);padding-bottom:.65rem}.detail-tabs button{padding:.38rem .6rem;color:var(--muted);background:transparent;border:1px solid transparent;font-size:.72rem}.detail-tabs button:hover,.detail-tabs button.active{color:var(--teal-dark);background:var(--teal-soft);border-color:#9bcec5}.model-modal::backdrop{background:rgba(8,29,35,.56)}.model-modal{border:0}.model-modal:has(.detail-tabs button:nth-child(1).active) .head-results,.model-modal:has(.detail-tabs button:nth-child(1).active) .module-map,.model-modal:has(.detail-tabs button:nth-child(1).active) .field-evidence,.model-modal:has(.detail-tabs button:nth-child(1).active) .training-charts,.model-modal:has(.detail-tabs button:nth-child(1).active) .insight-panel,.model-modal:has(.detail-tabs button:nth-child(1).active)>details{display:none}.model-modal:has(.detail-tabs button:nth-child(2).active) .detail-grid,.model-modal:has(.detail-tabs button:nth-child(2).active) .module-map,.model-modal:has(.detail-tabs button:nth-child(2).active) .field-evidence,.model-modal:has(.detail-tabs button:nth-child(2).active) .insight-panel,.model-modal:has(.detail-tabs button:nth-child(2).active)>details{display:none}.model-modal:has(.detail-tabs button:nth-child(3).active) .detail-grid>article:not(.head-results),.model-modal:has(.detail-tabs button:nth-child(3).active) .module-map,.model-modal:has(.detail-tabs button:nth-child(3).active) .field-evidence,.model-modal:has(.detail-tabs button:nth-child(3).active) .training-charts,.model-modal:has(.detail-tabs button:nth-child(3).active)>details{display:none}.model-modal:has(.detail-tabs button:nth-child(4).active) .detail-grid,.model-modal:has(.detail-tabs button:nth-child(4).active) .field-evidence,.model-modal:has(.detail-tabs button:nth-child(4).active) .training-charts,.model-modal:has(.detail-tabs button:nth-child(4).active)>details{display:none}.model-modal:has(.detail-tabs button:nth-child(5).active) .detail-grid,.model-modal:has(.detail-tabs button:nth-child(5).active) .module-map,.model-modal:has(.detail-tabs button:nth-child(5).active) .training-charts,.model-modal:has(.detail-tabs button:nth-child(5).active) .insight-panel{display:none}
+	.detail-tabs{display:flex;flex-wrap:wrap;gap:.35rem;margin:1rem 0;border-bottom:1px solid var(--line);padding-bottom:.65rem}.detail-tabs button{padding:.38rem .6rem;color:var(--muted);background:transparent;border:1px solid transparent;font-size:.72rem}.detail-tabs button:hover,.detail-tabs button.active{color:var(--teal-dark);background:var(--teal-soft);border-color:#9bcec5}.model-inspector::backdrop{background:rgba(8,29,35,.56)}.model-inspector{border:0}
+	.model-inspector [hidden]{display:none}
 
 	.rename-form{display:flex;flex-wrap:wrap;align-items:end;gap:.5rem;margin:.8rem 0;padding:.8rem;border:1px solid var(--line);border-radius:8px;background:#f9fbfa}.rename-form label{display:grid;gap:.25rem;flex:1;min-width:180px}.rename-form label span{font-size:.72rem;font-weight:700}.rename-form .inline-error{flex-basis:100%;margin:0}
 	.posthoc-progress{margin-top:.9rem;padding:.85rem 1rem;border:1px solid var(--line);border-radius:8px;background:#fff}.posthoc-progress>strong{font-size:.8rem}.posthoc-progress p{margin:.4rem 0;color:var(--ink)}.posthoc-progress progress{display:block;width:100%;height:.5rem;accent-color:var(--teal)}.posthoc-progress ol{margin:.65rem 0 0;padding-left:1.25rem;display:grid;gap:.3rem}.posthoc-progress li{font-size:.72rem;color:var(--muted)}.posthoc-progress li small{margin-left:.5rem;color:var(--muted)}
 	.posthoc-compare-action{position:fixed;z-index:21;right:2rem;bottom:2rem;display:grid;gap:.35rem;max-width:360px;padding:.8rem;background:white;border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow)}.posthoc-compare-action small{color:var(--muted);font-size:.7rem}
 	.inference-panel{margin-top:1rem;padding:1rem;border:1px solid #bdebdc;border-radius:9px;background:#f4fbf8}.inference-panel .panel-head{display:flex;justify-content:space-between;gap:1rem}.inference-panel h3{margin:.1rem 0}.inference-panel p{margin:.25rem 0;color:var(--muted);font-size:.8rem}.inference-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem;margin:.8rem 0}.inference-form label{display:grid;gap:.25rem}.inference-form span,.inference-result span{font-size:.67rem;color:var(--muted);font-weight:700;text-transform:uppercase}.inference-result{display:flex;flex-wrap:wrap;align-items:end;gap:1rem;margin-top:.8rem}.inference-result>div{display:grid;gap:.2rem}.inference-result .modal-actions{display:flex;align-items:center;margin-left:auto}.inference-result a{text-decoration:none}@media(max-width:650px){.inference-form{grid-template-columns:1fr}.inference-result .modal-actions{margin-left:0}}
-	.runs-hero { display:flex; justify-content:space-between; gap:2rem; margin:0 0 1.2rem; padding:1.8rem; color:#dceced; background:linear-gradient(120deg,#102a35,#1d4c55); border-radius:14px; }.runs-hero h2{max-width:650px;margin:.1rem 0 .45rem;color:white;font-size:clamp(1.45rem,3vw,2.25rem)}.runs-hero p{max-width:680px;margin:0;color:#b7d1d2}.run-count{display:grid;place-content:center;min-width:130px;text-align:center}.run-count strong{font-size:2rem}.run-count span{font-size:.72rem;color:#9fc6c4}.runs-toolbar,.selection-bar{display:flex;flex-wrap:wrap;align-items:end;gap:.65rem;margin-bottom:.75rem;padding:1rem;background:#fff;border:1px solid var(--line);border-radius:10px}.runs-toolbar label,.selection-bar label{gap:.25rem;min-width:130px}.runs-toolbar label span,.selection-bar label span{font-size:.67rem;color:var(--muted);font-weight:700;text-transform:uppercase}.runs-toolbar .search{flex:1;min-width:220px}.column-picker{position:relative}.column-menu{position:absolute;z-index:4;right:0;top:calc(100% + .4rem);display:grid;gap:.35rem;min-width:220px;max-height:300px;overflow:auto;padding:.7rem;background:white;border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow)}.column-menu label{display:flex;align-items:center;gap:.45rem;font-size:.78rem;font-weight:500}.column-menu input{width:auto;min-height:0}.filter-chips{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.75rem}.filter-chip{padding:.35rem .55rem;color:#17675d;background:var(--teal-soft);font-size:.7rem}.catalog-note{margin:-.25rem 0 .75rem;padding:.55rem .7rem;color:#17675d;background:#edfdf8;border:1px solid #bdebdc;border-radius:7px;font-size:.75rem}.selection-bar{position:sticky;top:.5rem;z-index:3;align-items:center}.selection-bar label{flex:1;min-width:180px}.selection-bar input{min-height:2.15rem}.runs-table-wrap{overflow:auto;background:white;border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}.runs-table-wrap table{min-width:850px}.sort-button{padding:0;color:inherit;background:transparent;font-size:inherit;letter-spacing:inherit;text-transform:inherit}.sort-button:hover{color:var(--teal);background:transparent}.runs-table-wrap tr.selected{background:#edf8f5}.modal-backdrop{position:fixed;z-index:20;inset:0;display:grid;place-items:center;padding:1rem;background:rgba(8,29,35,.56)}.model-modal{width:min(850px,100%);max-height:calc(100vh - 2rem);overflow:auto;padding:1.35rem;background:white;border-radius:14px;box-shadow:0 20px 65px rgba(0,0,0,.25)}.model-modal header,.modal-actions{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.modal-actions{align-items:center}.modal-actions a{text-decoration:none}.model-modal header h2{margin:.1rem 0}.detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem;margin:1rem 0}.detail-grid article,.module-map,.field-evidence{padding:1rem;border:1px solid var(--line);border-radius:9px;background:#f9fbfa}.key-value{display:flex;justify-content:space-between;gap:1rem;padding:.42rem 0;border-bottom:1px solid #e4ebe9;font-size:.78rem}.key-value span{color:var(--muted)}.module-track{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}.field-evidence{margin-top:.8rem}.field-evidence h3{margin:0 0 .25rem}.field-evidence p{margin:.25rem 0 .7rem;color:var(--muted);font-size:.74rem}.field-evidence>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:.45rem}.field-evidence strong{font-size:.68rem}.field-evidence small{color:#17675d;font-size:.65rem}.field-evidence small.inferred{color:#9a5a12}.model-modal details{margin-top:1rem}.model-modal pre{max-height:260px;overflow:auto;padding:.75rem;background:#102a35;color:#dceced;border-radius:7px;font-size:.7rem}@media(max-width:650px){.runs-hero{padding:1.25rem}.run-count{display:none}.detail-grid{grid-template-columns:1fr}.runs-toolbar{align-items:stretch}.runs-toolbar>*{width:100%}}
-	.model-modal{width:min(1080px,100%)}
+	.runs-hero { display:flex; justify-content:space-between; gap:2rem; margin:0 0 1.2rem; padding:1.8rem; color:#dceced; background:linear-gradient(120deg,#102a35,#1d4c55); border-radius:14px; }.runs-hero h2{max-width:650px;margin:.1rem 0 .45rem;color:white;font-size:clamp(1.45rem,3vw,2.25rem)}.runs-hero p{max-width:680px;margin:0;color:#b7d1d2}.run-count{display:grid;place-content:center;min-width:130px;text-align:center}.run-count strong{font-size:2rem}.run-count span{font-size:.72rem;color:#9fc6c4}.runs-toolbar,.selection-bar{display:flex;flex-wrap:wrap;align-items:end;gap:.65rem;margin-bottom:.75rem;padding:1rem;background:#fff;border:1px solid var(--line);border-radius:10px}.runs-toolbar label,.selection-bar label{gap:.25rem;min-width:130px}.runs-toolbar label span,.selection-bar label span{font-size:.67rem;color:var(--muted);font-weight:700;text-transform:uppercase}.runs-toolbar .search{flex:1;min-width:min(220px,100%)}.advanced-filters{background:var(--surface-soft)}.column-picker{position:relative}.column-menu{position:absolute;z-index:4;right:0;top:calc(100% + .4rem);display:grid;gap:.35rem;min-width:220px;max-height:300px;overflow:auto;padding:.7rem;background:white;border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow)}.column-menu label{display:flex;align-items:center;gap:.45rem;font-size:.78rem;font-weight:500}.column-menu input{width:auto;min-height:0}.filter-chips{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.75rem}.filter-chip{padding:.35rem .55rem;color:#17675d;background:var(--teal-soft);font-size:.7rem}.catalog-note{margin:-.25rem 0 .75rem;padding:.55rem .7rem;color:#17675d;background:#edfdf8;border:1px solid #bdebdc;border-radius:7px;font-size:.75rem}.selection-bar{position:sticky;top:.5rem;z-index:3;align-items:center}.selection-bar label{flex:1;min-width:180px}.selection-bar input{min-height:2.15rem}.runs-table-wrap{overflow:auto;background:white;border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}.runs-table-wrap table{min-width:850px}.sort-button{padding:0;color:inherit;background:transparent;font-size:inherit;letter-spacing:inherit;text-transform:inherit}.sort-button:hover{color:var(--teal);background:transparent}.runs-table-wrap tr.selected{background:#edf8f5}.model-inspector{width:min(850px,100%);max-height:calc(100vh - 2rem);overflow:auto;padding:1.35rem;background:white;border-radius:14px;box-shadow:0 20px 65px rgba(0,0,0,.25)}.model-inspector header,.modal-actions{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}.modal-actions{align-items:center}.modal-actions a{text-decoration:none}.model-inspector header h2{margin:.1rem 0}.detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem;margin:1rem 0}.detail-grid article,.module-map,.field-evidence{padding:1rem;border:1px solid var(--line);border-radius:9px;background:#f9fbfa}.key-value{display:flex;justify-content:space-between;gap:1rem;padding:.42rem 0;border-bottom:1px solid #e4ebe9;font-size:.78rem}.key-value span{color:var(--muted)}.module-track{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}.field-evidence{margin-top:.8rem}.field-evidence h3{margin:0 0 .25rem}.field-evidence p{margin:.25rem 0 .7rem;color:var(--muted);font-size:.74rem}.field-evidence>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:.45rem}.field-evidence strong{font-size:.68rem}.field-evidence small{color:#17675d;font-size:.65rem}.field-evidence small.inferred{color:#9a5a12}.model-inspector details{margin-top:1rem}.model-inspector pre{max-height:260px;overflow:auto;padding:.75rem;background:#102a35;color:#dceced;border-radius:7px;font-size:.7rem}@media(max-width:650px){.runs-hero{padding:1.25rem}.run-count{display:none}.detail-grid{grid-template-columns:1fr}.runs-toolbar{align-items:stretch}.runs-toolbar>*{width:100%}}
+	.model-inspector{width:min(1080px,100%)}
 	.history-metric-picker{display:flex;align-items:center;gap:.7rem;margin:.6rem 0 1rem;font-size:.76rem;font-weight:700}.history-metric-picker select{max-width:310px}
-	.detail-grid article:first-child{max-height:520px;overflow:auto}.head-results{grid-column:1/-1}.detail-grid>article:nth-child(2){grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1rem}.detail-grid>article:nth-child(2) h3{grid-column:1/-1}
+	.detail-grid article:first-child{max-height:520px;overflow:auto}.head-results{grid-column:1/-1}.training-data{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1rem}.training-data h3{grid-column:1/-1}
 	.field-evidence>div{max-height:250px;overflow:auto;align-content:start}
 	.inspect-hint{margin:.3rem 0 .7rem;color:var(--muted);font-size:.75rem;line-height:1.45}
 	.evidence-button{width:100%;align-items:center;text-align:left;background:transparent;color:var(--ink);border:0;border-bottom:1px solid #e4ebe9;border-radius:0;font-weight:inherit}
@@ -577,7 +703,7 @@
 	.field-evidence>div>button:hover,.field-evidence>div>button.active{background:#edf8f5;border-color:#76bba8}
 	.metric-head-label{display:inline-block;padding:.2rem .45rem;border-radius:99px;background:#e9f1fc;color:#295b85;font-size:.68rem;font-weight:700;white-space:nowrap}.metric-head-label.posthoc{background:#e6f6ee;color:#1f7657}
 	.head-results-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem;margin-top:.7rem}.head-results-grid.single{grid-template-columns:1fr}.head-result{padding:.75rem;border:1px solid #cbd8e4;border-radius:8px;background:#f3f8fd;min-width:0}.head-result.posthoc-head{border-color:#b7dfce;background:#f2faf6}.head-result h4{margin:0;color:#193954;font-size:.85rem}.head-result.posthoc-head h4{color:#1b6950}.head-result p{font-size:.7rem;color:var(--muted);overflow-wrap:anywhere}.head-result .key-value{width:100%;text-align:left}.dataset-notice{padding:.55rem .7rem;border:1px solid #edd5a7;border-radius:7px;background:#fff9ec;color:#795619;font-size:.72rem}.head-results .empty{font-size:.72rem}
-	@media(max-width:650px){.head-results-grid,.detail-grid>article:nth-child(2){grid-template-columns:1fr}}
+	@media(max-width:650px){.head-results-grid,.training-data{grid-template-columns:1fr}}
 	.insight-panel,.training-charts{margin-top:.8rem;padding:1rem;border:1px solid var(--line);border-radius:9px;background:#f9fbfa}
 	.insight-head{display:flex;justify-content:space-between;align-items:start;gap:1rem}
 	.insight-head h3,.training-charts h3{margin:.1rem 0 .35rem}

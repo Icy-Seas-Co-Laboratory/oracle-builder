@@ -214,6 +214,13 @@ provides the selected stratum as a learned cue; it never hard-masks classes.
 
 ## Create a curated or small test subset
 
+In the web or desktop GUI, open **Training Sets**, select a classification revision,
+enter **Minimum examples per class**, and choose **Freeze filtered copy**. The
+preview shows class and image counts using current accepted labels. The frozen
+copy has its own dataset identity and is registered for training. Its retained
+labels keep their taxonomy mappings and ancestors. The source revision remains
+available for other cutoffs.
+
 `oracle-dataset subset` never alters its source. It creates a new editable
 classification database with a new dataset identity, source provenance, copied
 metadata documents, and reindexed retained labels. It retains current labels;

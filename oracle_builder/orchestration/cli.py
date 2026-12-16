@@ -39,7 +39,7 @@ def load_deployment_profiles(path: str | None) -> tuple[dict[str, PullWorkerDepl
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("each deployment profile must be an object")
-        allowed = {"profile_id", "provider", "orchestrator_url", "credentials_root", "scratch_root", "executors", "registration_token_file", "capabilities", "docker"}
+        allowed = {"profile_id", "provider", "orchestrator_url", "credentials_root", "scratch_root", "executors", "registration_token_file", "capabilities", "docker", "node", "pool_id"}
         unknown = set(entry) - allowed
         if unknown:
             raise ValueError(f"deployment profile has unsupported fields: {', '.join(sorted(unknown))}")
@@ -49,6 +49,7 @@ def load_deployment_profiles(path: str | None) -> tuple[dict[str, PullWorkerDepl
                 credentials_root=entry["credentials_root"], scratch_root=entry["scratch_root"],
                 executors=tuple(entry["executors"]), registration_token_file=entry.get("registration_token_file"),
                 capabilities=dict(entry.get("capabilities", {})),
+                node=entry.get("node", "Orchestrator host"), pool_id=entry.get("pool_id"),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid deployment profile: {exc}") from exc
@@ -58,7 +59,7 @@ def load_deployment_profiles(path: str | None) -> tuple[dict[str, PullWorkerDepl
             docker = entry.get("docker")
             if not isinstance(docker, dict):
                 raise ValueError("Docker deployment profiles require a docker object")
-            allowed_docker = {"image", "network", "docker_executable", "resource_args"}
+            allowed_docker = {"image", "network", "docker_executable", "resource_args", "context"}
             if set(docker) - allowed_docker:
                 raise ValueError("Docker profile has unsupported fields")
             try:
@@ -67,7 +68,7 @@ def load_deployment_profiles(path: str | None) -> tuple[dict[str, PullWorkerDepl
                     credentials_root=profile.credentials_root, scratch_root=profile.scratch_root,
                     registration_token_file=profile.registration_token_file,
                     docker_executable=docker.get("docker_executable", "docker"),
-                    resource_args=tuple(docker.get("resource_args", ())),
+                    resource_args=tuple(docker.get("resource_args", ())), context=docker.get("context"),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"invalid Docker deployment profile: {exc}") from exc
@@ -80,7 +81,8 @@ def load_deployment_profiles(path: str | None) -> tuple[dict[str, PullWorkerDepl
                 profile_id=profile.profile_id, provider=provider_key, orchestrator_url=profile.orchestrator_url,
                 credentials_root=profile.credentials_root, scratch_root=profile.scratch_root,
                 executors=profile.executors, registration_token_file=profile.registration_token_file,
-                capabilities=profile.capabilities,
+                capabilities=profile.capabilities, node=entry.get("node", docker_profile.context or profile.node),
+                pool_id=profile.pool_id,
             )
         elif profile.provider != "local-process":
             raise ValueError("deployment profile provider must be local-process or docker")

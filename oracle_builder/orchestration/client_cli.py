@@ -163,6 +163,9 @@ def build_parser() -> argparse.ArgumentParser:
     start = qs.add_parser("start")
     start.add_argument("queued_run_ids", nargs="+")
     start.add_argument("--worker-pool", required=True, dest="worker_pool_id")
+    move = qs.add_parser("move", help="Move an unstarted run and verify it in another worker pool.")
+    move.add_argument("queued_run_id")
+    move.add_argument("--worker-pool", required=True, dest="worker_pool_id")
 
     specification = commands.add_parser("spec", help="Inspect and queue immutable specifications for worker pools.")
     ss = specification.add_subparsers(dest="command", required=True)
@@ -180,6 +183,9 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("show", "events"):
         command = js.add_parser(name)
         command.add_argument("job_id")
+    js.add_parser("storage-retries", help="Preview failed training units eligible for storage recovery.")
+    retry_storage = js.add_parser("retry-storage", help="Retry selected training units from their checkpoints.")
+    retry_storage.add_argument("job_ids", nargs="+", metavar="JOB_ID")
     command = js.add_parser("commands", help="Inspect durable worker-control receipts.")
     command.add_argument("job_id")
     command = js.add_parser("command", help="Request durable worker control.")
@@ -325,6 +331,15 @@ def _request_for(args: argparse.Namespace, client: OrchestratorClient) -> Any:
         if command == "list": return client.request("GET", "/v1/queued-runs")
         if command == "verify": return client.request("POST", "/v1/queued-runs:verify", body={"queued_run_ids": args.queued_run_ids, "start_after_verification": args.start})
         if command == "start": return client.request("POST", "/v1/queued-runs:start", body={"queued_run_ids": args.queued_run_ids, "worker_pool_id": args.worker_pool_id})
+        if command == "move":
+            queue = client.request("GET", "/v1/queued-runs")
+            run = next((run for run in queue["queued_runs"] if run["queued_run_id"] == args.queued_run_id), None)
+            if run is None:
+                raise ValueError("Queued run was not found")
+            return client.request("POST", f"/v1/queued-runs/{quote(args.queued_run_id)}:move", body={
+                "worker_pool_id": args.worker_pool_id,
+                "expected_specification_id": run["specification_id"],
+            })
     if area == "spec":
         if command == "list": return client.request("GET", "/v1/specifications", query={"experiment_id": args.experiment})
         if command == "show": return client.request("GET", f"/v1/specifications/{quote(args.specification_id)}")
@@ -332,6 +347,8 @@ def _request_for(args: argparse.Namespace, client: OrchestratorClient) -> Any:
         raise AssertionError(f"Unsupported specification command: {command}")
     if area == "job":
         if command == "list": return client.request("GET", "/v1/jobs")
+        if command == "storage-retries": return client.request("GET", "/v1/jobs/storage-retries")
+        if command == "retry-storage": return client.request("POST", "/v1/jobs/storage-retries", body={"job_ids": args.job_ids})
         if command == "commands": return client.request("GET", f"/v1/jobs/{quote(args.job_id)}/commands")
         if command == "command": return client.request("POST", f"/v1/jobs/{quote(args.job_id)}/commands", body={"action": args.action, "command_id": str(uuid.uuid4()), **({"reason": args.reason} if args.reason else {})})
         suffix = "/events" if command == "events" else ""

@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 import traceback
 
+from oracle_builder.storage_capacity import STORAGE_EXHAUSTED_EXIT, is_storage_exhausted
+
 EVENT_PREFIX = 'ORACLE_WORKER_EVENT='
 
 
@@ -24,6 +26,9 @@ def main():
             configuration=Path(request['configuration']) if request.get('configuration') else None,
             staging=Path(request['staging']), emit_event=emit)
     except Exception as exc:
+        if is_storage_exhausted(exc):
+            print(str(exc), file=sys.stderr, flush=True)
+            raise SystemExit(STORAGE_EXHAUSTED_EXIT) from exc
         Path(request['result_path']).write_text(json.dumps({'execution_error': {
             'type': type(exc).__name__, 'message': str(exc)[:1200],
             'traceback': ''.join(traceback.format_tb(exc.__traceback__))[-6000:],

@@ -21,6 +21,7 @@ import uuid
 import threading
 import tarfile
 import zipfile
+from collections import deque
 from importlib import resources
 from contextlib import contextmanager
 from functools import wraps
@@ -33,6 +34,9 @@ import numpy as np
 from PIL import Image
 
 from oracle_data_contracts.datasets import dataset_fingerprint, read_dataset_info, set_dataset_lifecycle
+from oracle_data_contracts.datasets.lifecycle import save_checkpoint
+from oracle_data_contracts.datasets.subset import subset_classification_dataset
+from oracle_builder.storage_capacity import STORAGE_EXHAUSTED, has_storage_capacity, is_storage_exhausted
 from oracle_builder.data.decoders import decode_blob
 from oracle_builder.orchestration.ssl import phase_budgets, seal_phase_budgets, ssl_artifact_summary
 from oracle_builder.config import (
@@ -465,6 +469,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 self.emit_operation_event(operation_id, "freezing", "Freezing training-set revision")
                 result = self.freeze_training_catalog_entry(
                     parameters["catalog_id"],
+                    minimum_class_count=parameters.get("minimum_class_count"),
                     operation_progress=lambda stage, message: self.emit_operation_event(operation_id, stage, message),
                 )
             elif kind == "artifact_reindex": result = self.reindex_artifact_catalog(parameters.get("artifact_ids"))
@@ -1058,7 +1063,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             specification = self.specification(str(row["specification_id"])) if row.get("specification_id") else None
             row["batch_execution"] = (specification or {}).get("parameters", {}).get("queue_execution")
             if (row["batch_execution"] or {}).get("mode") == "verified":
-                row["batch_size"] = row["batch_execution"]["batch_size"]
+                row["batch_size"] = row["latest_verified_batch_size"] or row["batch_execution"]["batch_size"]
         return rows
 
     def queued_run(self, queued_run_id: str) -> dict[str, Any] | None:
@@ -1081,13 +1086,14 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             specification = self.specification(str(row["specification_id"])) if row.get("specification_id") else None
             row["batch_execution"] = (specification or {}).get("parameters", {}).get("queue_execution")
             if (row["batch_execution"] or {}).get("mode") == "verified":
-                row["batch_size"] = row["batch_execution"]["batch_size"]
+                row["batch_size"] = row["latest_verified_batch_size"] or row["batch_execution"]["batch_size"]
         return row
 
     def _queued_run_edit_state(self, row: dict[str, Any]) -> dict[str, Any]:
         with self._connection() as db:
+            can_move, _ = self._queued_run_move_state(db, row)
             jobs = db.execute(
-                "SELECT job_id,status,error,work_unit_json FROM jobs WHERE queued_run_id=? ORDER BY submitted_at DESC, rowid DESC",
+                "SELECT job_id,status,error,work_unit_json,storage_retry_at FROM jobs WHERE queued_run_id=? ORDER BY submitted_at DESC, rowid DESC",
                 (row["queued_run_id"],),
             ).fetchall()
             restartable = False
@@ -1135,9 +1141,13 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         work_unit = latest.get("work_unit") if latest else None
         parameters = work_unit.get("parameters", {}) if isinstance(work_unit, dict) else {}
         segment = parameters.get("execution_segment") if isinstance(parameters, dict) else None
+        execution = parameters.get("queue_execution", {})
         return {
+            "latest_verified_batch_size": execution.get("batch_size") if execution.get("mode") == "verified" else None,
             "can_edit": bool(editable),
+            "can_move": can_move,
             "can_clear": bool(clearable),
+            "waiting_for_storage": bool(jobs and jobs[0]["status"] == "queued" and jobs[0]["storage_retry_at"]),
             "latest_job_status": jobs[0]["status"] if jobs else None,
             "latest_job_error": jobs[0]["error"] if jobs else None,
             "latest_job_id": latest.get("job_id") if latest else None,
@@ -1583,14 +1593,138 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         replacement["replaces_queued_run_id"] = queued_run_id
         return replacement
 
+    def _queued_run_move_state(
+        self, db: sqlite3.Connection, row: sqlite3.Row | dict[str, Any],
+    ) -> tuple[bool, str | None]:
+        """Identify a portable run whose dispatch has never been claimed."""
+        status = row["status"]
+        if status not in {
+            "pending_verification", "ready", "needs_attention", "waiting_for_resources", "queued", "verifying",
+        } or not row["worker_pool_id"]:
+            return False, None
+        jobs = db.execute(
+            """SELECT job_id, specification_id, status, worker_id, started_at,
+                      EXISTS(SELECT 1 FROM worker_leases WHERE worker_leases.job_id=jobs.job_id) AS was_leased
+               FROM jobs WHERE queued_run_id=?
+                 AND status NOT IN ('completed','failed','cancelled','indexed','artifact_invalid',
+                                    'dispatch_failed','succeeded','historical')""",
+            (row["queued_run_id"],),
+        ).fetchall()
+        if len(jobs) > 1 or (not jobs and status in {"queued", "verifying"}):
+            return False, None
+        job_id = None
+        if jobs:
+            job = jobs[0]
+            if (job["status"] != "queued" or job["specification_id"] != row["specification_id"]
+                    or job["was_leased"] or job["worker_id"] or job["started_at"]):
+                return False, None
+            job_id = job["job_id"]
+        execution = db.execute(
+            "SELECT status,current_job_id,completed_epoch,checkpoint_ref_json FROM execution_runs WHERE specification_id=?",
+            (row["specification_id"],),
+        ).fetchone()
+        if execution is not None and (
+            execution["status"] != "queued" or execution["current_job_id"] != job_id
+            or execution["completed_epoch"] or execution["checkpoint_ref_json"]
+        ):
+            return False, None
+        return True, job_id
+
+    def move_queued_run(
+        self, queued_run_id: str, *, worker_pool_id: str, expected_specification_id: str,
+    ) -> dict[str, Any]:
+        """Atomically redirect unclaimed work and verify it on the destination."""
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM queued_runs WHERE queued_run_id=?", (queued_run_id,)).fetchone()
+            if row is None:
+                raise KeyError(queued_run_id)
+            source_pool = row["worker_pool_id"]
+            if not source_pool:
+                raise ValueError("Only portable training runs can be moved")
+            if worker_pool_id != source_pool:
+                if row["specification_id"] != expected_specification_id:
+                    raise ValueError("The queued run changed. Refresh before moving it.")
+                movable, job_id = self._queued_run_move_state(db, row)
+                if not movable:
+                    raise ValueError("Only unstarted training runs without claimed work can be moved")
+                destination = db.execute("SELECT * FROM worker_pools WHERE pool_id=?", (worker_pool_id,)).fetchone()
+                if destination is None:
+                    raise KeyError(worker_pool_id)
+                if not destination["enabled"] or "train" not in json.loads(destination["allowed_actions_json"]):
+                    raise ValueError("Destination pool must be enabled for training")
+                spec = self.specification(row["specification_id"], connection=db)
+                parameters = dict(spec["parameters"])
+                execution = parameters.get("queue_execution") or {}
+                if spec["action"] != "train" or not parameters.get("configuration_artifact") or not execution:
+                    raise ValueError("Only portable training runs can be moved")
+
+                now = _now()
+                spec_id = str(uuid.uuid4())
+                experiment_id = spec["experiment_id"]
+                db.execute(
+                    """INSERT INTO run_specifications(
+                           specification_id,experiment_id,ordinal,name,action,parameters_json,
+                           resources_json,status,created_at,updated_at)
+                       VALUES(?,?,(SELECT MAX(ordinal)+1 FROM run_specifications WHERE experiment_id=?),
+                              ?,'train',?,?,'planned',?,?)""",
+                    (spec_id, experiment_id, experiment_id, row["name"], _json(parameters),
+                     _json(spec["resources"]), now, now),
+                )
+                move = {"source_pool_id": source_pool, "destination_pool_id": worker_pool_id,
+                        "previous_specification_id": row["specification_id"]}
+                if job_id:
+                    db.execute(
+                        """UPDATE jobs SET status='cancelled',remote_status='cancelled',cancel_requested_at=?,
+                           cancelled_at=?,completed_at=?,updated_at=? WHERE job_id=?""",
+                        (now, now, now, now, job_id),
+                    )
+                    self._record_job_event_in_connection(db, job_id, "cancelled", "Queued dispatch moved to another pool", move)
+                db.execute("UPDATE execution_runs SET status='cancelled',updated_at=? WHERE specification_id=?",
+                           (now, row["specification_id"]))
+                db.execute("UPDATE run_specifications SET status='superseded',updated_at=? WHERE specification_id=?",
+                           (now, row["specification_id"]))
+                db.execute(
+                    "UPDATE queued_runs SET worker_pool_id=?,specification_id=? WHERE queued_run_id=?",
+                    (worker_pool_id, spec_id, queued_run_id),
+                )
+                db.execute(
+                    "UPDATE experiments SET plan_json=json_set(plan_json, '$.worker_pool_id', ?),updated_at=? WHERE experiment_id=?",
+                    (worker_pool_id, now, experiment_id),
+                )
+                job = self._queue_verification_in_connection(
+                    db, queued_run_id=queued_run_id, specification_id=spec_id, worker_pool_id=worker_pool_id,
+                    config_sha256=row["resolved_toml_sha256"], start_after_verification=bool(row["start_authorized"]),
+                )
+                self._record_job_event_in_connection(db, job["job_id"], "queue_moved", "Run moved for destination verification", move)
+        return self.queued_run(queued_run_id) or {}
+
+    def _queue_verification_in_connection(
+        self, db: sqlite3.Connection, *, queued_run_id: str, specification_id: str,
+        worker_pool_id: str, config_sha256: str, start_after_verification: bool,
+    ) -> dict[str, Any]:
+        spec = self.specification(specification_id, connection=db)
+        parameters = dict(spec["parameters"])
+        prior = parameters["queue_execution"]
+        # Repeat the original batch policy and regenerate worker-specific evidence.
+        execution = dict(prior.get("requested_policy") or prior)
+        execution["phase"] = "verify"
+        if observations := prior.get("batch_memory_observations"):
+            execution["batch_memory_observations"] = observations
+        parameters["queue_execution"] = execution
+        if "split_manifest" in parameters.get("artifact_inputs", {}):
+            parameters["artifact_inputs"].pop("split_manifest")
+        config_hash = hashlib.sha256(_json({"parameters": parameters, "config_sha256": config_sha256}).encode()).hexdigest()
+        db.execute("UPDATE run_specifications SET parameters_json=?,config_hash=?,status='planned',updated_at=? WHERE specification_id=?",
+                   (_json(parameters), config_hash, _now(), specification_id))
+        db.execute("UPDATE queued_runs SET preflight_status='pending',preflight_report_json=?,start_authorized=?,failure_reason=NULL WHERE queued_run_id=?",
+                   (_json({"ready": False, "reasons": ["Waiting for worker preflight"]}), int(start_after_verification), queued_run_id))
+        return self._enqueue_specification_in_connection(db, specification_id, worker_pool_id)
+
     def verify_queued_runs_for_pool(
         self, *, queued_run_ids: list[str], start_after_verification: bool = False,
     ) -> dict[str, Any]:
-        """Schedule hardware preflight, with explicit optional training consent.
-
-        Selection and job creation are one transaction. No worker can observe
-        a partially authorized batch and repeated requests cannot duplicate work.
-        """
+        """Schedule hardware preflight, with explicit optional training consent."""
         selected = list(dict.fromkeys(queued_run_ids))
         if not selected:
             raise ValueError("Select at least one run to verify")
@@ -1603,18 +1737,11 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                     raise KeyError(queue_id)
                 if row["status"] not in {"pending_verification", "needs_attention", "ready"} or row["start_authorized"]:
                     raise ValueError("Only unstarted runs can be verified")
-                spec = self.specification(row["specification_id"], connection=db)
-                parameters = dict(spec["parameters"])
-                execution = dict(parameters["queue_execution"])
-                # Reverification repeats the originally requested batch policy.
-                execution = dict(execution.get("requested_policy") or execution)
-                execution["phase"] = "verify"
-                parameters["queue_execution"] = execution
-                db.execute("UPDATE run_specifications SET parameters_json=?,status='planned',updated_at=? WHERE specification_id=?",
-                           (_json(parameters), _now(), row["specification_id"]))
-                db.execute("UPDATE queued_runs SET preflight_status='pending',preflight_report_json=?,start_authorized=?,failure_reason=NULL WHERE queued_run_id=?",
-                           (_json({"ready": False, "reasons": ["Waiting for worker preflight"]}), int(start_after_verification), queue_id))
-                jobs.append(self._enqueue_specification_in_connection(db, row["specification_id"], row["worker_pool_id"]))
+                jobs.append(self._queue_verification_in_connection(
+                    db, queued_run_id=queue_id, specification_id=row["specification_id"],
+                    worker_pool_id=row["worker_pool_id"], config_sha256=row["resolved_toml_sha256"],
+                    start_after_verification=start_after_verification,
+                ))
         return {"verification_ids": selected, "dispatched": jobs}
 
     def authorize_queued_runs_for_pool(
@@ -2435,7 +2562,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             raise ValueError("Worker or work unit already has an active lease") from exc
         db.execute("UPDATE registered_workers SET state='leased',last_seen_at=?,updated_at=? WHERE worker_id=?", (now, now, worker["worker_id"]))
         if job_id is not None:
-            db.execute("UPDATE jobs SET status='leased',remote_status='leased',worker_id=?,error=NULL,updated_at=? WHERE job_id=? AND status='queued'", (worker["worker_id"], now, job_id))
+            db.execute("""UPDATE jobs SET status='leased',remote_status='leased',worker_id=?,error=NULL,updated_at=?,
+                retry_count=retry_count+(storage_retry_at IS NOT NULL),storage_retry_at=NULL,storage_failure=0
+                WHERE job_id=? AND status='queued'""", (worker["worker_id"], now, job_id))
             job = db.execute("SELECT work_unit_sha256 FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             ordinal = int(db.execute("SELECT COALESCE(MAX(ordinal),0)+1 FROM execution_attempts WHERE job_id=?", (job_id,)).fetchone()[0])
             db.execute(
@@ -2469,7 +2598,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 worker_token,
                 require_runtime_admission=True,
             )
-            job = db.execute("SELECT job_id,action,work_unit_json,worker_pool_id,status FROM jobs WHERE job_id=?", (work_unit_id,)).fetchone()
+            job = db.execute("SELECT job_id,action,work_unit_json,worker_pool_id,status,storage_retry_at FROM jobs WHERE job_id=?", (work_unit_id,)).fetchone()
             if job is None or job["work_unit_json"] is None:
                 raise KeyError("Sealed work unit was not found")
             active = db.execute("SELECT 1 FROM worker_leases WHERE work_unit_id=? AND status='active'", (work_unit_id,)).fetchone()
@@ -2477,6 +2606,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 raise ValueError("Worker or work unit already has an active lease")
             if job["status"] != "queued" or job["worker_pool_id"] != worker["pool_id"]:
                 raise ValueError("Work unit is not available to this worker pool")
+            if job["storage_retry_at"] is not None:
+                raise ValueError("A storage retry requires polling with a scratch capacity check")
             allowed = set(json.loads(db.execute("SELECT allowed_actions_json FROM worker_pools WHERE pool_id=?", (worker["pool_id"],)).fetchone()[0]))
             unit = json.loads(job["work_unit_json"])
             if job["action"] not in allowed or not self._worker_can_execute_unit(worker, unit):
@@ -2496,7 +2627,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         for row in rows:
             # Once authorized, V2 attempts verify their frozen batch locally.
             # Worker replacement must preserve the committed continuation.
-            if db.execute("SELECT 1 FROM execution_runs WHERE queued_run_id=?", (row['queued_run_id'],)).fetchone():
+            if db.execute("SELECT 1 FROM execution_runs WHERE specification_id=?", (row["specification_id"],)).fetchone():
                 continue
             execution = json.loads(row["parameters_json"]).get("queue_execution", {})
             if execution.get("verified_worker_id") != worker["worker_id"] or execution.get("verified_environment_sha256") == digest:
@@ -2510,7 +2641,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             db.execute("UPDATE queued_runs SET status='needs_attention',preflight_status='invalid',start_authorized=0,failure_reason=?,updated_at=? WHERE queued_run_id=?", (reason, now, row["queued_run_id"]))
             db.execute("UPDATE run_specifications SET status='planned',updated_at=? WHERE specification_id=?", (now, row["specification_id"]))
 
-    def acquire_next_worker_lease(self, *, worker_id: str, worker_token: str, ttl_seconds: int = 60, capabilities: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def acquire_next_worker_lease(self, *, worker_id: str, worker_token: str, ttl_seconds: int = 60, capabilities: dict[str, Any] | None = None,
+                                  storage_ready: bool | None = None) -> dict[str, Any] | None:
         """Atomically select and claim a compatible locally queued work unit.
 
         Push dispatch does not create ``queued`` jobs, so this is deliberately
@@ -2540,8 +2672,25 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 worker = db.execute("SELECT * FROM registered_workers WHERE worker_id=?", (worker_id,)).fetchone()
                 self._invalidate_changed_verifications_in_connection(db, worker)
             allowed = set(json.loads(db.execute("SELECT allowed_actions_json FROM worker_pools WHERE pool_id=?", (worker["pool_id"],)).fetchone()[0]))
-            rows = db.execute("SELECT job_id,action,work_unit_json FROM jobs WHERE status='queued' AND worker_pool_id=? AND work_unit_json IS NOT NULL ORDER BY submitted_at", (worker["pool_id"],)).fetchall()
-            candidate = next((row for row in rows if row["action"] in allowed and self._worker_can_execute_unit(worker, json.loads(row["work_unit_json"]))), None)
+            now = _now()
+            rows = db.execute("""SELECT job_id,action,work_unit_json,storage_retry_at FROM jobs
+                WHERE status='queued' AND worker_pool_id=? AND work_unit_json IS NOT NULL
+                  AND (storage_retry_at IS NULL OR (storage_retry_at<=? AND ?=1))
+                ORDER BY submitted_at""", (worker["pool_id"], now, storage_ready)).fetchall()
+            server_storage_ready = None
+            candidate = None
+            for row in rows if storage_ready is not False else ():
+                if row["action"] not in allowed or not self._worker_can_execute_unit(worker, json.loads(row["work_unit_json"])):
+                    continue
+                if row["storage_retry_at"] is not None:
+                    if server_storage_ready is None:
+                        server_storage_ready = self._publication_storage_ready()
+                    if not server_storage_ready:
+                        probe_at = (datetime.fromisoformat(now) + timedelta(seconds=30)).isoformat()
+                        db.execute("UPDATE jobs SET storage_retry_at=? WHERE job_id=?", (probe_at, row["job_id"]))
+                        continue
+                candidate = row
+                break
             if candidate is None:
                 now = _now()
                 db.execute("UPDATE registered_workers SET state='idle',last_seen_at=?,updated_at=? WHERE worker_id=?", (now, now, worker_id))
@@ -3005,6 +3154,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         event_id: str, event_type: str, message: str, data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append one bounded, idempotent worker progress event."""
+        if event_type == "training_progress" and isinstance(data, dict):
+            data = self._epoch_only_training_progress(data)
         event_id, event_type, message, data = self._worker_event_value(event_id, event_type, message, data)
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3276,6 +3427,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             raise ValueError("archive_sha256 must be a lowercase SHA-256 digest")
         return value
 
+    def _publication_storage_ready(self) -> bool:
+        return has_storage_capacity(self.artifact_root) and has_storage_capacity(self.database.parent)
+
     def _worker_output_upload_root(self) -> Path:
         root = (self.artifact_root / "worker-output-uploads").resolve()
         root.mkdir(parents=True, exist_ok=True)
@@ -3469,7 +3623,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             assembling.unlink(missing_ok=True)
             with self._connection() as db:
                 db.execute("UPDATE worker_output_uploads SET status='uploading',updated_at=? WHERE upload_id=? AND status='assembling'", (_now(), upload_id))
-                if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                if is_storage_exhausted(exc):
                     db.execute("UPDATE jobs SET error=?,updated_at=? WHERE job_id=?",
                                ("Insufficient disk space to stage worker output; retained archive will retry when space is available", _now(), row["job_id"]))
             raise
@@ -3546,6 +3700,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 raise ValueError("Lease expired before output recovery")
             if lease["status"] not in {"publication_pending", "active"} or lease["job_id"] is None:
                 raise ValueError("Lease is not awaiting output recovery")
+            if not self._publication_storage_ready():
+                raise OSError(errno.ENOSPC, "Waiting for storage to resume output publication")
             lease_token = secrets.token_urlsafe(32)
             db.execute(
                 "UPDATE worker_leases SET token_sha256=?,status='active',outcome=NULL,expires_at=?,updated_at=? WHERE lease_id=?",
@@ -3562,7 +3718,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
     def _record_verification_in_connection(self, db: sqlite3.Connection, job: sqlite3.Row, worker_id: str, report: dict[str, Any], now: str, lease_id: str) -> None:
         """Apply a published verification once, also used after crash recovery."""
         queue = db.execute("SELECT * FROM queued_runs WHERE queued_run_id=?", (job["queued_run_id"],)).fetchone()
-        if queue is None or queue["status"] != "verifying" or job["cancel_requested_at"] is not None:
+        if (queue is None or queue["specification_id"] != job["specification_id"]
+                or queue["status"] != "verifying" or job["cancel_requested_at"] is not None):
             return
         execution = json.loads(job["work_unit_json"])["parameters"]["queue_execution"]
         # A V2 queue is only safe to advance when the verifier has produced
@@ -3595,6 +3752,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         parameters = dict(spec["parameters"])
         requested = dict(execution)
         requested.pop("phase", None)
+        prior_batch_memory = requested.pop("batch_memory_observations", None)
         lease_events = db.execute("SELECT data_json FROM job_events WHERE job_id=? AND event_type='leased' ORDER BY sequence DESC", (job["job_id"],)).fetchall()
         issued = next((data for event in lease_events if (data := json.loads(event[0])).get("lease_id") == lease_id), {})
         environment_digest = issued.get("environment_sha256")
@@ -3619,6 +3777,10 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             parameters['queue_execution']['unit_steps'] = report.get('unit_steps', 0)
             parameters['queue_execution']['self_supervised_whole_phase'] = report.get('self_supervised_whole_phase', False)
         evidence = {**report, "worker_id": worker_id, "environment_sha256": environment_digest, "verified_at": now, "job_id": job["job_id"]}
+        observations = self._lease_batch_memory(db, lease_id, prior_batch_memory)
+        if observations:
+            parameters["queue_execution"]["batch_memory_observations"] = observations
+            evidence["batch_memory_observations"] = observations
         db.execute("UPDATE run_specifications SET parameters_json=?,config_hash=?,status='planned',updated_at=? WHERE specification_id=?",
                    (_json(parameters), hashlib.sha256(_json(parameters).encode()).hexdigest(), now, job["specification_id"]))
         db.execute("UPDATE queued_runs SET status='ready',preflight_status='valid',preflight_report_json=?,failure_reason=NULL,updated_at=? WHERE queued_run_id=?",
@@ -3635,7 +3797,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
     @_serialized_output_completion
     def complete_worker_lease(
         self, *, lease_id: str, worker_id: str, worker_token: str, lease_token: str,
-        success: bool, message: str = "Worker completed execution",
+        success: bool, message: str = "Worker completed execution", failure_code: str | None = None,
     ) -> dict[str, Any]:
         """Finalize an acknowledged lease and publish a sealed generic output.
 
@@ -3647,6 +3809,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             raise ValueError("success must be boolean")
         if not isinstance(message, str) or not (message := message.strip()) or len(message) > 2000:
             raise ValueError("completion message must be between 1 and 2000 characters")
+        if failure_code is not None and (success or failure_code != STORAGE_EXHAUSTED):
+            raise ValueError("Invalid worker failure code")
         published_path: Path | None = None
         published_model_artifact_id: str | None = None
         published_inference_artifact_id: str | None = None
@@ -3734,12 +3898,13 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 # the stricter model-run publication and catalog path.
                 is_model_run = not verifying and not checkpointing and job["action"] == "train" and (candidate_path / "artifact.json").is_file()
                 is_inference_result = job["action"] == "infer"
+                if checkpointing:
+                    segment_result = self._read_segment_result(candidate_path, sealed_unit)
                 if sealed_unit.get('schema', {}).get('version') == 2:
-                    self._validate_training_output_inputs(candidate_path, sealed_unit)
+                    self._validate_training_output_inputs(candidate_path, sealed_unit, segment_result)
                 if checkpointing:
                     from oracle_builder.artifacts import validate_run_artifact
                     validator = validate_run_artifact
-                    segment_result = self._read_segment_result(candidate_path, sealed_unit)
                 elif is_model_run:
                     from oracle_builder.artifacts import validate_run_artifact
                     validator = validate_run_artifact
@@ -3842,6 +4007,23 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 (outcome, now, _json(output_ref.to_dict()) if output_ref else None, now, lease_id),
             )
             db.execute("UPDATE registered_workers SET state='idle',last_seen_at=?,updated_at=? WHERE worker_id=?", (now, now, worker_id))
+            if (failure_code == STORAGE_EXHAUSTED and job["action"] == "train"
+                    and sealed_unit.get("schema", {}).get("version") == 2 and not pending_stop):
+                job_id = str(job["job_id"])
+                self._finish_execution_attempt_in_connection(
+                    db, lease_id, status="failed", classification="infrastructure", error=message, now=now,
+                )
+                db.execute("UPDATE jobs SET storage_failure=1 WHERE job_id=?", (job_id,))
+                if job["cancel_requested_at"] is not None or job["retry_count"] >= job["max_retries"]:
+                    self._retry_or_fail_infrastructure_in_connection(db, job_id, lease_id=lease_id, reason=message, now=now)
+                else:
+                    retry_at = (datetime.fromisoformat(now) + timedelta(seconds=30)).isoformat()
+                    db.execute("""UPDATE jobs SET status='queued',remote_status='queued',worker_id=NULL,
+                        error=?,storage_retry_at=?,updated_at=? WHERE job_id=?""", (message, retry_at, now, job_id))
+                    self._record_job_event_in_connection(db, job_id, "waiting_for_storage", message,
+                                                         {"lease_id": lease_id, "retry_at": retry_at, "failure_code": failure_code})
+                self._record_worker_lease_event(db, lease_id, "failed", message, {"failure_code": failure_code})
+                return self._worker_lease_public(db.execute("SELECT * FROM worker_leases WHERE lease_id=?", (lease_id,)).fetchone()) or {}
             if success:
                 db.execute("UPDATE jobs SET status='completed',remote_status='completed',completed_at=?,output_path=NULL,updated_at=? WHERE job_id=?", (now, now, job["job_id"]))
                 if is_inference_result and sealed_unit.get('parameters', {}).get('shard_id'):
@@ -4110,6 +4292,14 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
     def worker_deployment(self, deployment_id: str) -> dict[str, Any] | None:
         return self._deployment(deployment_id)
 
+    def worker_deployment_profiles(self) -> list[dict[str, Any]]:
+        return [
+            {"profile_id": profile.profile_id, "node": profile.node,
+             "actions": list(profile.executors), "pool_id": profile.pool_id}
+            for _, profile in sorted(self.deployment_profiles.items())
+            if profile.provider in self.deployment_providers
+        ]
+
     def worker_deployments(self) -> list[dict[str, Any]]:
         with self._connection() as db:
             return [_row(row) for row in db.execute("SELECT * FROM worker_deployments ORDER BY created_at DESC").fetchall()]  # type: ignore[list-item]
@@ -4122,8 +4312,10 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
 
     def create_worker_deployment(self, *, name: str, pool_id: str, profile_id: str) -> dict[str, Any]:
         profile = self.deployment_profiles.get(profile_id)
-        if profile is None:
+        if profile is None or profile.provider not in self.deployment_providers:
             raise ValueError("worker deployment profile is not configured")
+        if profile.pool_id is not None and profile.pool_id != pool_id:
+            raise ValueError("worker deployment profile is assigned to a different pool")
         pool = self.worker_pool(pool_id)
         if pool is None:
             raise KeyError(f"worker pool does not exist: {pool_id}")
@@ -4132,11 +4324,15 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         unsupported = set(profile.executors) - set(pool["allowed_actions"])
         if unsupported:
             raise ValueError(f"worker pool does not allow actions: {', '.join(sorted(unsupported))}")
-        if not name or len(name) > 120 or any(char in name for char in "\x00\r\n"):
-            raise ValueError("deployment name is invalid")
+        name = self._safe_worker_name(name, "Deployment name")
         deployment_id = f"deploy-{uuid.uuid4().hex}"
         now = _now()
         with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if pool["max_workers"] is not None and db.execute(
+                "SELECT COUNT(*) FROM registered_workers WHERE pool_id=?", (pool_id,),
+            ).fetchone()[0] >= pool["max_workers"]:
+                raise ValueError("worker pool has reached its registration limit")
             try:
                 db.execute("""INSERT INTO worker_deployments(
                     deployment_id,name,pool_id,provider,profile_id,allowed_actions_json,capabilities_json,
@@ -4154,6 +4350,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         profile = self.deployment_profiles.get(str(deployment["profile_id"]))
         if profile is None or profile.provider != deployment["provider"]:
             raise RuntimeError("deployment profile is unavailable; configure it before lifecycle actions")
+        if profile.pool_id is not None and profile.pool_id != deployment["pool_id"]:
+            raise ValueError("worker deployment profile is assigned to a different pool")
         return profile.spec_for(str(deployment["deployment_id"]), str(deployment["name"]), str(deployment["pool_id"]))
 
     def start_worker_deployment(self, deployment_id: str, *, recovery: bool = False) -> dict[str, Any]:
@@ -5055,7 +5253,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 if execution.get("phase") == "verify" and recovered_job["queued_run_id"]:
                     verification_report = json.loads((self.artifact_store.resolve(ref) / "verification.json").read_text(encoding="utf-8"))
                 if recovered_unit.get('schema', {}).get('version') == 2 and recovered_unit.get('phase') in {'initialize', 'train'}:
-                    segment = self._read_segment_result(self.artifact_store.resolve(ref), recovered_unit)
+                    checkpoint = self.artifact_store.resolve(ref)
+                    segment = self._read_segment_result(checkpoint, recovered_unit)
+                    self._validate_training_output_inputs(checkpoint, recovered_unit, segment)
             except (OSError, ValueError, KeyError, json.JSONDecodeError):
                 continue
             with self._connection() as db:
@@ -5420,24 +5620,49 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         return self._sqlite_preview_image(path, item_id, max_size=max_size)
 
     def freeze_training_catalog_entry(
-        self, catalog_id: str, *, operation_progress: Callable[[str, str], None] | None = None,
+        self, catalog_id: str, *, minimum_class_count: int | None = None,
+        operation_progress: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Freeze one explicit SQLite revision, then register its immutable state."""
+        """Freeze a revision or publish a new, filtered classification checkpoint."""
         entry = self.training_catalog_entry(catalog_id)
-        if entry is None: raise KeyError(catalog_id)
+        if entry is None:
+            raise KeyError(catalog_id)
         path = self._training_catalog_sqlite_path(entry)
-        with _sqlite_connection(path) as db:
-            info = read_dataset_info(db)
-            if info["lifecycle"] not in {"working", "frozen"}:
-                raise ValueError(f"Only working datasets can be frozen; this revision is {info['lifecycle']!r}")
-            if info["lifecycle"] == "working":
-                set_dataset_lifecycle(db, "frozen", actor="oracle-orchestrator", details={"catalog_id": catalog_id})
-            db.commit()
+        root_id = entry["root_id"]
+        if minimum_class_count is None:
+            with _sqlite_connection(path) as db:
+                info = read_dataset_info(db)
+                if info["lifecycle"] not in {"working", "frozen"}:
+                    raise ValueError(f"Only working datasets can be frozen; this revision is {info['lifecycle']!r}")
+                if info["lifecycle"] == "working":
+                    set_dataset_lifecycle(db, "frozen", actor="oracle-orchestrator", details={"catalog_id": catalog_id})
+                db.commit()
+        else:
+            if type(minimum_class_count) is not int or minimum_class_count < 1:
+                raise ValueError("Minimum examples per class must be a positive integer")
+            if self._training_catalog_view(entry).get("task") != "classification":
+                raise ValueError("A class cutoff is only available for classification datasets")
+            root_id = next(key for key, root in self.training_catalog_roots.items() if root == self.datasets_root)
+            filename = f"{path.stem[:100]}.min-{minimum_class_count}.{uuid.uuid4().hex}.sqlite"
+            output = self.datasets_root / filename
+            with tempfile.TemporaryDirectory(prefix="oracle-training-subset-") as staging:
+                working = Path(staging) / "filtered-working.db"
+                if operation_progress:
+                    operation_progress("filtering", "Selecting classes that meet the minimum example count")
+                subset_classification_dataset(
+                    path, working, minimum_class_count=minimum_class_count,
+                    accepted_only=True, name=entry["name"],
+                )
+                if operation_progress:
+                    operation_progress("checkpointing", "Saving a frozen copy of the filtered dataset")
+                save_checkpoint(working, output, actor="oracle-orchestrator")
+            path = output
         if operation_progress:
             operation_progress("reconciling", "Updating the training-set catalog")
-        report = self.scan_training_catalog(entry["root_id"])
-        refreshed = next((item for item in report["entries"] if item["catalog_id"] == catalog_id), None)
-        if refreshed is None: raise RuntimeError("Frozen dataset was not returned by catalog reconciliation")
+        report = self.scan_training_catalog(root_id)
+        refreshed = next((item for item in report["entries"] if item["path"] == str(path)), None)
+        if refreshed is None:
+            raise RuntimeError("Frozen dataset was not returned by catalog reconciliation")
         if operation_progress:
             operation_progress("registering", "Registering frozen dataset for training")
         dataset = self.ingest_dataset(path)
@@ -5517,11 +5742,13 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         }
 
     @staticmethod
-    def _evidence_csv(path: Path, *, limit: int = 200) -> list[dict[str, Any]]:
+    def _evidence_csv(path: Path, *, limit: int = 200, tail: bool = False) -> list[dict[str, Any]]:
         """Read a bounded, display-oriented view of a standard evidence table."""
         try:
             with path.open(newline="", encoding="utf-8") as handle:
-                rows = list(islice(csv.DictReader(handle), limit))
+                reader = csv.DictReader(handle)
+                rows = deque(reader, maxlen=limit) if tail else islice(reader, limit)
+                rows = list(rows)
         except OSError:
             return []
         converted: list[dict[str, Any]] = []
@@ -5845,6 +6072,12 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         except OSError:
             pass
         runtime = self._json_file(root / "provenance" / "runtime.json")
+        performance = self._json_file(root / "evaluation" / "performance.json")
+        training_tail = self._evidence_csv(root / "metrics" / "history.csv", limit=1, tail=True)
+        latest_training_epoch = {
+            key: value for key, value in (training_tail[0] if training_tail else {}).items()
+            if key and type(value) in (float, int) and math.isfinite(value)
+        }
         config = self._json_file(root / "config" / "resolved.json")
         contract = self._json_file(root / "model" / "contract.json")
         inspection = self._json_file(root / "model" / "inspection.json")
@@ -5879,7 +6112,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         artifact_result = self._artifact_result(artifact)
         self_supervised = ssl_artifact_summary(root, config or {}, self._json_file(root / "metrics" / "provenance.json"))
         return {"artifact": artifact_result, "facts": self._artifact_facts(artifact_id, artifact_result), "manifest": artifact["manifest"],
-                "runtime": runtime, "config": config, "model_contract": contract, "model_inspection": inspection, "posthoc": posthoc,
+                "runtime": runtime, "performance": performance, "latest_training_epoch": latest_training_epoch,
+                "config": config,
+                "model_contract": contract, "model_inspection": inspection, "posthoc": posthoc,
                 "history_provenance": self._json_file(root / "metrics" / "provenance.json"),
                 "neural_evaluation": neural_evaluation,
                 "neural_dataset_id": neural_dataset_id,
@@ -6107,14 +6342,45 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         "architecture_version": "json_extract(artifact_facts.facts_json, '$.architecture_version')",
     }
 
+    _CATALOG_SOURCE = " FROM artifacts LEFT JOIN artifact_facts USING (artifact_id)"
+    _CATALOG_DATASET_JOIN = (
+        " LEFT JOIN datasets AS catalog_dataset ON catalog_dataset.dataset_id="
+        "COALESCE(artifact_facts.training_set, artifacts.dataset_id)"
+    )
+    _CATALOG_DATES = {"updated_at", "discovered_at", "created_at", "completed_at", "modified_at"}
+    _CATALOG_CHOICE_FIELDS = {
+        "task", "status", "lifecycle", "architecture", "variant", "classifier_type",
+        "training_set", "evaluation_head", "pooling_type", "ssl_enabled", "ssl_method", "posthoc_type",
+    }
+
     def artifact_filter_schema(self) -> dict[str, Any]:
         fields = [
             {"key": key, "label": key.replace("_", " ").title(),
-             "type": "number" if key in {"stem_size", "macro_f1", "loss", "training_seconds", "artifact_size_bytes", "model_size_bytes", "epochs", "ssl_epochs", "completed_ssl_epochs", "supervised_epochs", "parameter_count", "trainable_parameters", "accuracy", "balanced_accuracy", "macro_precision", "macro_recall", "macro_average_precision", "num_classes", "embedding_dim", "metadata_field_count", "architecture_version"} else "datetime" if key in {"updated_at", "discovered_at", "created_at", "completed_at", "modified_at"} else "text",
+             "type": "number" if key in {"stem_size", "macro_f1", "loss", "training_seconds", "artifact_size_bytes", "model_size_bytes", "epochs", "ssl_epochs", "completed_ssl_epochs", "supervised_epochs", "parameter_count", "trainable_parameters", "accuracy", "balanced_accuracy", "macro_precision", "macro_recall", "macro_average_precision", "num_classes", "embedding_dim", "metadata_field_count", "architecture_version"} else "datetime" if key in self._CATALOG_DATES else "text",
              "operators": ["eq", "in", "contains"] if key not in {"stem_size", "macro_f1", "loss", "training_seconds", "artifact_size_bytes", "model_size_bytes", "epochs", "ssl_epochs", "completed_ssl_epochs", "supervised_epochs", "parameter_count", "trainable_parameters", "accuracy", "balanced_accuracy", "macro_precision", "macro_recall", "macro_average_precision", "num_classes", "embedding_dim", "metadata_field_count", "architecture_version", "updated_at", "discovered_at", "created_at", "completed_at", "modified_at"} else ["eq", "gte", "lte"]}
             for key in self._CATALOG_COLUMNS
         ]
         fields.append({"key": "tag", "label": "Tag", "type": "text", "operators": ["eq", "in"]})
+        with self._connection() as db:
+            for field in fields:
+                key = field["key"]
+                if key == "tag":
+                    rows = db.execute("SELECT name,name FROM artifact_tags ORDER BY name COLLATE NOCASE LIMIT 201").fetchall()
+                elif key in self._CATALOG_CHOICE_FIELDS:
+                    column = self._CATALOG_COLUMNS[key]
+                    label = f"COALESCE(catalog_dataset.name, {column})" if key == "training_set" else column
+                    source = self._CATALOG_SOURCE + (self._CATALOG_DATASET_JOIN if key == "training_set" else "")
+                    rows = db.execute(
+                        f"SELECT DISTINCT {column}, {label}{source} WHERE {column} IS NOT NULL AND {column} != '' "
+                        "ORDER BY 2 COLLATE NOCASE, 1 LIMIT 201",
+                    ).fetchall()
+                else:
+                    continue
+                if len(rows) <= 200:
+                    field["options"] = [
+                        {"value": value, "label": ("Yes" if value else "No") if key == "ssl_enabled" else str(label)}
+                        for value, label in rows
+                    ]
         return {"fields": fields, "default_columns": ["name", "status", "architecture", "variant", "classifier_type", "evaluation_head", "training_set", "macro_f1", "accuracy", "epochs", "artifact_size_bytes", "created_at", "tags"]}
 
     def artifact_catalog_query(self, *, filters: dict[str, Any] | None = None, sort: str = "updated_at", order: str = "desc", offset: int = 0, limit: int = 100) -> dict[str, Any]:
@@ -6126,8 +6392,21 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         filters, params, clauses = filters or {}, [], []
         for key, expression in filters.items():
             if key == "search":
-                clauses.append("(LOWER(artifacts.name) LIKE ? OR LOWER(COALESCE(artifacts.architecture, '')) LIKE ? OR LOWER(COALESCE(artifacts.variant, '')) LIKE ? OR LOWER(COALESCE(artifact_facts.training_set, '')) LIKE ?)")
-                params.extend([f"%{str(expression).lower()}%"] * 4)
+                searchable = [
+                    self._CATALOG_COLUMNS[field] for field in (
+                        "name", "artifact_id", "architecture", "variant", "task", "status",
+                        "classifier_type", "training_set", "dataset_id", "evaluation_head", "ssl_method", "posthoc_type",
+                    )
+                ] + ["catalog_dataset.name"]
+                matches = [f"LOWER(CAST({column} AS TEXT)) LIKE ? ESCAPE '!'" for column in searchable]
+                matches.append(
+                    "EXISTS (SELECT 1 FROM artifact_tag_assignments ata JOIN artifact_tags at ON at.tag_id=ata.tag_id "
+                    "WHERE ata.artifact_id=artifacts.artifact_id AND LOWER(at.name) LIKE ? ESCAPE '!')"
+                )
+                for term in str(expression).lower().split(maxsplit=19):
+                    literal = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                    clauses.append("(" + " OR ".join(matches) + ")")
+                    params.extend([f"%{literal}%"] * len(matches))
                 continue
             if key == "tag":
                 values = expression if isinstance(expression, list) else [expression]
@@ -6141,8 +6420,10 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             if isinstance(expression, dict):
                 for operator, value in expression.items():
                     if operator == "eq": clauses.append(f"{column}=?"); params.append(value)
-                    elif operator == "gte": clauses.append(f"{column}>=?"); params.append(value)
-                    elif operator == "lte": clauses.append(f"{column}<=?"); params.append(value)
+                    elif operator in {"gte", "lte"}:
+                        comparison = ">=" if operator == "gte" else "<="
+                        clauses.append(f"julianday({column}){comparison}julianday(?)" if key in self._CATALOG_DATES else f"{column}{comparison}?")
+                        params.append(value)
                     elif operator == "contains": clauses.append(f"LOWER(CAST({column} AS TEXT)) LIKE ?"); params.append(f"%{str(value).lower()}%")
                     else: raise ValueError(f"Unsupported artifact catalog operator: {operator}")
             elif isinstance(expression, list):
@@ -6154,7 +6435,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         direction = "ASC" if order.lower() == "asc" else "DESC"
         offset, limit = max(0, int(offset)), min(max(1, int(limit)), 500)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        source = " FROM artifacts LEFT JOIN artifact_facts USING (artifact_id)"
+        source = self._CATALOG_SOURCE + (self._CATALOG_DATASET_JOIN if "search" in filters else "")
         with self._connection() as db:
             total = int(db.execute("SELECT COUNT(*)" + source + where, params).fetchone()[0])
             rows = db.execute("SELECT artifacts.*,artifact_facts.training_set,artifact_facts.classifier_type,artifact_facts.stem_size,artifact_facts.macro_f1,artifact_facts.loss,artifact_facts.training_seconds,artifact_facts.facts_json" + source + where + f" ORDER BY {sort_column} {direction}, artifacts.artifact_id ASC LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
@@ -6803,11 +7084,67 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             rows = db.execute("SELECT * FROM job_events WHERE job_id=? ORDER BY sequence", (job_id,)).fetchall()
         return [{**dict(row), "data": json.loads(row["data_json"])} for row in rows]
 
+    @staticmethod
+    def _epoch_only_training_progress(data: dict[str, Any]) -> dict[str, Any]:
+        """Omit transient batch metrics from older workers and saved telemetry."""
+        progress = {key: value for key, value in data.items() if key not in {"metrics", "trace", "batches_per_second"}}
+        timing = progress.get("timing")
+        if isinstance(timing, dict):
+            progress["timing"] = {key: value for key, value in timing.items() if key != "batches_per_second"}
+        return progress
+
+    def _predecessor_training_timing(
+        self, db: sqlite3.Connection, job: dict[str, Any],
+    ) -> dict[str, int | float | None]:
+        unit = job.get("work_unit") or {}
+        if unit.get("schema", {}).get("version") != 2 or job["action"] != "train":
+            return {}
+        rows = db.execute("""WITH RECURSIVE predecessors(job_id, work_unit_json) AS (
+                    SELECT job_id,work_unit_json FROM jobs WHERE job_id=? AND status='completed'
+                    UNION ALL
+                    SELECT j.job_id,j.work_unit_json FROM jobs j JOIN predecessors p
+                        ON j.job_id=json_extract(p.work_unit_json, '$.predecessor_work_unit_id')
+                    WHERE j.status='completed'
+                      AND json_extract(j.work_unit_json, '$.sequence') < json_extract(p.work_unit_json, '$.sequence')
+                )
+                SELECT json_extract(j.work_unit_json, '$.phase') AS phase,
+                    (SELECT e.data_json FROM job_events e
+                     WHERE e.job_id=j.job_id AND e.event_type='worker.training_progress'
+                     ORDER BY e.sequence DESC LIMIT 1) AS snapshot
+                FROM predecessors j
+                WHERE json_extract(j.work_unit_json, '$.phase') IN ('train','initialize')""",
+                          (unit.get("predecessor_work_unit_id"),))
+        training_seconds: float | None = None
+        completed_epoch_count = 0
+        completed_epoch_seconds = 0.0
+        phase = unit.get("phase")
+        for row in rows:
+            if not row["snapshot"]:
+                continue
+            snapshot = json.loads(row["snapshot"])
+            timing = snapshot.get("timing")
+            if not isinstance(timing, dict):
+                continue
+            elapsed = timing.get("elapsed_seconds")
+            if type(elapsed) in (float, int) and math.isfinite(elapsed) and elapsed >= 0:
+                training_seconds = (training_seconds or 0) + elapsed
+            if row["phase"] != phase:
+                continue
+            count, seconds = timing.get("completed_epoch_count"), timing.get("completed_epoch_seconds")
+            if type(count) is int and count > 0 and type(seconds) in (float, int) and math.isfinite(seconds) and seconds >= 0:
+                completed_epoch_count += count
+                completed_epoch_seconds += seconds
+        return {
+            "prior_training_seconds": training_seconds,
+            "prior_completed_epoch_count": completed_epoch_count,
+            "prior_completed_epoch_seconds": completed_epoch_seconds if completed_epoch_count else None,
+        }
+
     def job_telemetry(self, job_id: str) -> dict[str, Any]:
         """Compact latest state by event type; the full event ledger stays intact.
 
-        Charts receive the worker's bounded trace and epoch history, rather than
-        every overlapping snapshot accumulated during training.
+        Charts receive epoch history and compact progress instead of every
+        overlapping snapshot accumulated during training.
         """
         job = self.job(job_id)
         if job is None:
@@ -6818,11 +7155,16 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 "(SELECT MAX(sequence) FROM job_events WHERE job_id=? GROUP BY event_type) "
                 "ORDER BY sequence", (job_id, job_id)
             ).fetchall()
+            prior_timing = self._predecessor_training_timing(db, job)
         events = [{key: value for key, value in dict(row).items() if key != "data_json"}
                   | {"data": json.loads(row["data_json"])} for row in rows]
+        for event in events:
+            if event["event_type"] == "worker.training_progress":
+                event["data"] = self._epoch_only_training_progress(event["data"])
         return {"events": events, "trace_scope": "latest_worker_snapshot", "summary": {
             "queue_seconds": self._duration_seconds(job.get("submitted_at"), job.get("started_at")),
             "runtime_seconds": self._duration_seconds(job.get("started_at"), job.get("completed_at") or _now()),
+            **prior_timing,
         }}
 
     def job_timing(self, job_id: str) -> dict[str, Any]:

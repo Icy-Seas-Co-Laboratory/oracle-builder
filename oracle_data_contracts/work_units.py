@@ -416,6 +416,31 @@ class ExecutionEnvelope:
         )
 
 
+def checkpoint_batch_retune_floor(unit: Mapping[str, Any]) -> int | None:
+    """Read the sealed lower bound for retuning at a supervised epoch boundary."""
+    execution = unit.get("parameters", {}).get("queue_execution", {})
+    policy = execution.get("requested_policy") or {}
+    cursor = unit.get("start_cursor", {})
+    minimum = policy.get("minimum_batch_size", 1)
+    batch = execution.get("batch_size")
+    resources = unit.get("resources", {})
+    gpu_count = resources.get("gpu_count", 0)
+    if (
+        unit.get("schema", {}).get("version") == 2
+        and unit.get("phase") == "train"
+        and unit.get("inputs", {}).get("checkpoint") is not None
+        and (type(gpu_count) is int and gpu_count > 0 or bool(resources.get("gpu_ids")))
+        and execution.get("epoch_batch_retune") is True
+        and execution.get("mode") == "verified"
+        and policy.get("mode") == "auto"
+        and "batch_offset" not in cursor
+        and not unit.get("parameters", {}).get("execution_segment", {}).get("max_steps")
+        and type(minimum) is int and type(batch) is int and 0 < minimum < batch
+    ):
+        return minimum
+    return None
+
+
 def parse_work_unit(value: Mapping[str, Any]) -> WorkUnit | WorkUnitV2:
     """Parse either supported immutable work-unit wire contract."""
     if not isinstance(value, Mapping):

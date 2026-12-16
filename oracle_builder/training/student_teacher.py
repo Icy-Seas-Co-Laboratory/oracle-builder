@@ -251,14 +251,9 @@ class SelfSupervisedStatusCallback(keras.callbacks.Callback):
             return
         current = int(batch) + 1
         total = self._steps if self._steps not in (None, -1) else "?"
-        metrics = self._metrics(logs)
-        rendered = " - ".join(
-            f"{name}: {value:.4g}" for name, value in metrics.items()
-        )
-        suffix = f" - {rendered}" if rendered else ""
         self._write(
             f"[self-supervised {self.method} {self._epoch}/{self.epochs}] "
-            f"{current}/{total}{suffix}"
+            f"{current}/{total}"
         )
 
     def on_epoch_end(self, epoch: int, logs=None):

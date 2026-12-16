@@ -31,14 +31,14 @@ from oracle_data_contracts.work_units import WorkUnit, WorkUnitV2
 def _segment_artifact(
     root: Path, *, run_id: str, completed_epoch: int, stop_epoch: int,
     interrupted: bool = False, next_phase: str | None = None, phase: str = "train",
-    pretraining_handoff: dict | None = None,
+    pretraining_handoff: dict | None = None, batch_size: int | None = None,
 ) -> Path:
     root.mkdir(parents=True)
     source = root / "source.toml"
     source.write_text('[run]\ntask = "classification"\nmodel = "simple_cnn"\n', encoding="utf-8")
     config = {
         "run": {"run_id": run_id, "task": "classification", "model": "simple_cnn"},
-        "data": {"input_shape": [8, 8, 1], "num_classes": 2},
+        "data": {"input_shape": [8, 8, 1], "num_classes": 2, **({"batch_size": batch_size} if batch_size else {})},
         "training": {"loss": "sparse_categorical_crossentropy"},
         "dataset": {"dataset_id": str(uuid.uuid4()), "fingerprint_sha256": "a" * 64},
     }
@@ -276,6 +276,65 @@ def _units_for_run(orch, run_id: str):
         for row in rows
         if json.loads(row["work_unit_json"] or "{}").get("run_id") == run_id
     ]
+
+
+def test_retuned_batch_requires_epoch_evidence_and_carries_into_successor(tmp_path, monkeypatch):
+    orch, _worker, initial, lease, credentials = _sequential_lease(tmp_path)
+    device = {"gpu_model": "Small GPU", "driver_version": "580.196.07", "tensorflow_version": "2.21.0",
+              "vram_total_bytes": 8 * 2**30, "vram_free_bytes": 6 * 2**30}
+    earlier = {**device, "batch_size": 8, "peak_bytes": 3 * 2**30}
+    accepted = {**device, "batch_size": 16, "peak_bytes": 4 * 2**30}
+    orch.append_worker_lease_event(
+        **credentials, event_id=str(uuid.uuid4()), event_type="batch_size_resolved",
+        message="Verified replacement batch", data={"batch_memory_observations": [accepted]},
+    )
+    output = _segment_artifact(
+        tmp_path / "retuned", run_id=str(uuid.uuid4()), completed_epoch=2, stop_epoch=2, batch_size=16,
+    )
+    checkpoint = ArtifactRef("job_output", str(uuid.uuid4()), "prior", "c" * 64)
+    monkeypatch.setattr(orch.artifact_store, "resolve", lambda ref: output)
+    unit = initial.to_dict()
+    unit["sequence"] = 1
+    unit["predecessor_work_unit_id"] = str(uuid.uuid4())
+    unit["inputs"]["checkpoint"] = checkpoint.to_dict()
+    unit["resources"] = {"gpu_count": 1}
+    unit["start_cursor"] = {"completed_epoch": 1}
+    unit["stop_boundary"] = {"completed_epoch": 2}
+    unit["parameters"]["execution_segment"].update(start_epoch=1, stop_epoch=2)
+    unit["parameters"]["queue_execution"] = {
+        "mode": "verified", "batch_size": 32, "epoch_batch_retune": True,
+        "requested_policy": {"mode": "auto", "minimum_batch_size": 8, "maximum_batch_size": 64},
+        "batch_memory_observations": [earlier],
+    }
+    result = orch._read_segment_result(output, unit)
+    with pytest.raises(ValueError, match="without a valid epoch retune"):
+        orch._validate_training_output_inputs(output, unit, result)
+    result["batch_retune"] = {
+        "previous_batch_size": 32, "batch_size": 16, "completed_epoch": 1, "reason": "worker_vram",
+    }
+    orch._validate_training_output_inputs(output, unit, result)
+    unit["parameters"]["queue_execution"]["epoch_batch_retune"] = False
+    with pytest.raises(ValueError, match="without a valid epoch retune"):
+        orch._validate_training_output_inputs(output, unit, result)
+    unit["parameters"]["queue_execution"]["epoch_batch_retune"] = True
+
+    work = WorkUnitV2.from_dict(unit)
+    output_ref = ArtifactRef("job_output", initial.work_unit_id, "retuned", directory_content_digest(output))
+    with orch._connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE jobs SET work_unit_json=?,work_unit_sha256=? WHERE job_id=?",
+                   (work.canonical_json(), work.sha256, initial.work_unit_id))
+        original = db.execute("SELECT * FROM jobs WHERE job_id=?", (initial.work_unit_id,)).fetchone()
+        orch._commit_segment_in_connection(
+            db, job=original, lease_id=lease["lease_id"], output_ref=output_ref, result=result,
+            now="2026-11-02T00:00:00+00:00",
+        )
+    successor = _units_for_run(orch, initial.run_id)[-1]["work_unit"]
+    assert successor["phase"] == "finalize"
+    assert successor["inputs"]["checkpoint"] == output_ref.to_dict()
+    assert successor["parameters"]["queue_execution"]["batch_size"] == 16
+    assert successor["parameters"]["queue_execution"]["requested_policy"]["maximum_batch_size"] == 64
+    assert successor["parameters"]["queue_execution"]["batch_memory_observations"] == [earlier, accepted]
 
 
 def test_worker_directive_file_is_consumed_at_the_training_safe_boundary(tmp_path):
@@ -610,3 +669,79 @@ def test_reconciliation_publishes_interrupted_initialization_to_catalog(tmp_path
     entry = orch.pretraining_initialization(manifest["artifact_id"])
     assert entry is not None
     assert entry["artifact_ref"] == ref.to_dict()
+
+
+def test_storage_failure_waits_across_restart_then_leases_same_checkpoint(tmp_path, monkeypatch):
+    orch, worker, unit, _, credentials = _sequential_lease(tmp_path)
+    artifact = _segment_artifact(tmp_path / "artifact", run_id=unit.run_id, completed_epoch=1, stop_epoch=1)
+    _complete_segment(orch, credentials, artifact)
+    identity = {key: worker[key] for key in ("worker_id", "worker_token")}
+    lease = orch.acquire_next_worker_lease(**identity)
+    credentials = {**identity, **{key: lease[key] for key in ("lease_id", "lease_token")}}
+    orch.acknowledge_worker_lease(**credentials)
+    with TestClient(create_app(orch)) as client:
+        response = client.post(
+            f"/v1/worker-leases/{lease['lease_id']}:complete",
+            headers={"Authorization": f"Bearer {worker['worker_token']}"},
+            json={"lease_token": lease["lease_token"], "outcome": "failed",
+                  "error": "Worker scratch exhausted", "failure_code": "storage_exhausted"},
+        )
+    assert response.status_code == 200, response.text
+    job_id = lease["job_id"]
+    assert orch.job(job_id)["status"] == "queued"
+    assert orch.job(job_id)["retry_count"] == 0
+    restarted = Orchestrator(orch.database, workspace_root=tmp_path)
+    assert restarted.acquire_next_worker_lease(**identity, storage_ready=True) is None
+    with restarted._connection() as db:
+        db.execute("UPDATE jobs SET storage_retry_at='2000-01-01' WHERE job_id=?", (job_id,))
+    assert restarted.acquire_next_worker_lease(**identity, storage_ready=False) is None
+    monkeypatch.setattr(restarted, "_publication_storage_ready", lambda: False)
+    assert restarted.acquire_next_worker_lease(**identity, storage_ready=True) is None
+    assert restarted.job(job_id)["retry_count"] == 0
+    with restarted._connection() as db:
+        db.execute("UPDATE jobs SET storage_retry_at='2000-01-01' WHERE job_id=?", (job_id,))
+    monkeypatch.setattr(restarted, "_publication_storage_ready", lambda: True)
+    retry = restarted.acquire_next_worker_lease(**identity, storage_ready=True)
+    assert retry["job_id"] == job_id
+    assert retry["work_unit"] == lease["work_unit"]
+    assert retry["work_unit"]["start_cursor"]["completed_epoch"] == 1
+    assert restarted.job(job_id)["retry_count"] == 1
+
+
+@pytest.mark.parametrize("error,eligible", [
+    ("orchestrator returned 500: Internal Server Error", False),
+    ("Execution child exited with status 1: OSError: [Errno 28] No space left on device", True),
+])
+def test_bulk_storage_retry_requires_explicit_failure_evidence(tmp_path, error, eligible):
+    orch, _, unit, lease, credentials = _sequential_lease(tmp_path)
+    orch.acknowledge_worker_lease(**credentials)
+    orch.complete_worker_lease(**credentials, success=False, message=error)
+    job_id = lease["job_id"]
+    with TestClient(create_app(orch)) as client:
+        candidates = client.get("/v1/jobs/storage-retries").json()["jobs"]
+        assert [job["job_id"] for job in candidates] == ([job_id] if eligible else [])
+        response = client.post("/v1/jobs/storage-retries", json={"job_ids": [job_id]})
+    assert response.status_code == 202
+    assert response.json()["results"][0]["status"] == ("queued" if eligible else "rejected")
+    with orch._connection() as db:
+        assert db.execute("SELECT classification FROM execution_attempts WHERE job_id=?", (job_id,)).fetchone()[0] == "scientific"
+    assert orch.execution_run(unit.run_id)["completed_epoch"] == 0
+
+
+def test_live_telemetry_includes_timing_from_committed_training_unit(tmp_path):
+    orch, _, unit, lease, credentials = _sequential_lease(tmp_path)
+    orch.acknowledge_worker_lease(**credentials)
+    orch.append_worker_lease_event(
+        **credentials, event_id=str(uuid.uuid4()), event_type="training_progress",
+        message="Epoch completed",
+        data={"timing": {"elapsed_seconds": 24.0, "completed_epoch_count": 1,
+                         "completed_epoch_seconds": 21.0}},
+    )
+    artifact = _segment_artifact(tmp_path / "artifact", run_id=unit.run_id, completed_epoch=1, stop_epoch=1)
+    _complete_segment(orch, credentials, artifact)
+    successor = _units_for_run(orch, unit.run_id)[-1]
+    assert successor["job_id"] != lease["job_id"]
+    timing = orch.job_telemetry(successor["job_id"])["summary"]
+    assert timing["prior_training_seconds"] == 24.0
+    assert timing["prior_completed_epoch_count"] == 1
+    assert timing["prior_completed_epoch_seconds"] == 21.0

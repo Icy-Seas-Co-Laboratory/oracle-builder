@@ -106,6 +106,54 @@ fixed process shape from an operator-owned deployment declaration; remote
 providers should translate that declaration to Docker, VM, or Kubernetes
 resources without adding SSH or arbitrary shell access to the Orchestrator.
 
+## Launch a worker from the Web GUI
+
+Open **Workers**, choose a node profile and worker pool, enter a name, and
+select **Launch worker**. The deployment row shows the process status
+separately from worker registration. A running container must still register
+with its pool before it can claim work. A profile can be limited to the pool
+whose join token it uses. The pool must have a free registration slot.
+
+For a remote node, configure an authenticated Docker context for the Docker
+client used by the Orchestrator. If the Orchestrator is containerized, its
+Docker client needs access to that context and any associated credentials.
+On the remote host, provision the worker image and network, create the
+identity and scratch directories, and place the pool join token in a dedicated
+directory readable by the worker container. For a GPU profile, the daemon must
+support `docker run --gpus`, and the image must contain a TensorFlow/CUDA
+runtime compatible with the node's GPU. Use a worker API URL reachable
+from that node that preserves worker bearer authentication. The Web GUI API
+proxy attaches its own operator authorization and is intended for browser
+traffic. Keep each profile ID tied to its original node.
+
+Add a profile to the Orchestrator's profile file, for example:
+
+```json
+{
+  "profile_id": "plankline-9-gpu-0",
+  "node": "Plankline 9",
+  "provider": "docker",
+  "pool_id": "REPLACE_WITH_POOL_UUID",
+  "orchestrator_url": "https://oracle.example.net",
+  "credentials_root": "/var/lib/oracle-worker/credentials",
+  "scratch_root": "/var/lib/oracle-worker/scratch",
+  "registration_token_file": "/var/lib/oracle-worker/bootstrap/pool-token",
+  "executors": ["train", "infer"],
+  "capabilities": {"gpu_ids": "GPU-REPLACE_WITH_UUID", "cpu_capacity": "8"},
+  "docker": {
+    "context": "plankline-9",
+    "image": "oracle-builder/worker:approved",
+    "network": "bridge",
+    "resource_args": ["--gpus", "device=GPU-REPLACE_WITH_UUID"]
+  }
+}
+```
+
+The Orchestrator reads profiles at startup. The browser can discover their
+display name, allowed actions, and pool binding through
+`GET /v1/worker-deployment-profiles`. Launch requests supply the profile ID,
+pool ID, and worker name.
+
 ## Managed deployments
 
 The Orchestrator can own the desired lifecycle of fixed pull-worker profiles.
@@ -172,3 +220,44 @@ initially, and ordered CPU batch steps only where the work unit advertises that
 support. `stop_now` may not create a new checkpoint. Drain and upgrade existing
 V1 workers before enabling resumable work; active V1 jobs keep their original
 contract and are never forcibly rewritten.
+
+## Scratch cleanup
+
+Workers can clone verified cached files on Linux filesystems with copy-on-write
+support. The private copy keeps its own inode, so training can change it without
+changing the cached input. Other filesystems use ordinary copies. For resumed
+training, the worker moves its private checkpoint into the run directory.
+
+The worker releases materialized inputs before packing results. Once the
+checksummed output archive and its recovery record are durable, the worker
+removes the expanded staging tree. A failed publication can still resume from
+the retained archive.
+
+Workers check their local caches once per minute between leases or publication
+attempts. Inactive entries expire after seven days. Under pressure, the worker
+evicts least-recently-used disposable entries toward a 4 GiB free-space target.
+Quarantined artifacts and abandoned cache downloads expire after a day, or
+earlier under pressure. The worker skips cache entries whose locks are in use
+and preserves recovery archives and published artifacts.
+
+## Storage exhaustion recovery
+
+A sequential training unit that runs out of scratch space keeps its last
+committed checkpoint and waits for storage before using its infrastructure
+retry. Upgraded workers report scratch capacity with their lease polls. A
+compatible worker with space can pick up the same unit once the orchestrator's
+artifact and control volumes have space. The minimum capacity check is 1 GiB
+available and 128 free inodes where inode counts are available. The queue
+shows **Waiting for storage** while the retry is held.
+
+When output has already been archived, an HTTP 507 during publication defers
+the upload. The worker retains the archive and resumes the upload with the
+same part hashes after space is available. Training does not run again for
+that publication.
+
+After restoring capacity, use **Retry storage-blocked runs** in the training
+queue to preview and requeue terminal failures with explicit storage evidence.
+From the CLI, preview with `oracle job storage-retries` and pass the
+listed IDs to `oracle job retry-storage JOB_ID [JOB_ID ...]`.
+Deploy the orchestrator upgrade before upgrading workers so it can accept the
+typed failure completions.

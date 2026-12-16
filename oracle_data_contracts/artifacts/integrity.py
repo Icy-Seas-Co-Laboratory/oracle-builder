@@ -13,7 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Iterable, Mapping
+from typing import Any, BinaryIO, Callable, Iterable, Mapping
 
 
 DIRECTORY_MANIFEST_SCHEMA = "oracle.directory-content-manifest"
@@ -185,6 +185,7 @@ def copy_verified_directory(
     destination: str | Path,
     *,
     expected: DirectoryContentManifest | Mapping[str, Any] | None = None,
+    copy_data: Callable[[BinaryIO, BinaryIO], None] | None = None,
 ) -> DirectoryContentManifest:
     """Copy an exact, verified private snapshot.
 
@@ -217,7 +218,10 @@ def copy_verified_directory(
                 if origin.is_symlink() or not origin.is_file():
                     raise ArtifactIntegrityError(f"artifact changed while copying: {entry['path']}")
                 with origin.open("rb") as reader, output.open("xb") as writer:
-                    shutil.copyfileobj(reader, writer, length=_CHUNK_SIZE)
+                    if copy_data is None:
+                        shutil.copyfileobj(reader, writer, length=_CHUNK_SIZE)
+                    else:
+                        copy_data(reader, writer)
         manifest.verify(target)
         return manifest
     except Exception:

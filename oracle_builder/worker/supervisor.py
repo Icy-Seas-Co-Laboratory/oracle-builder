@@ -1,5 +1,6 @@
 """Bounded process-group termination while the parent retains lease control."""
 from __future__ import annotations
+import errno
 import gzip
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 
+from oracle_builder.storage_capacity import STORAGE_EXHAUSTED_EXIT
 from oracle_builder.worker.executor_child import EVENT_PREFIX
 
 
@@ -36,7 +38,10 @@ def _retain_failure_log(scratch: Path) -> Path | None:
                 compressed.write(log.read(_FAILURE_LOG_TAIL_BYTES))
         os.replace(temporary, target)
     except OSError:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
     try:
         for old in sorted(failures.glob('*.log.gz'), key=lambda path: path.stat().st_mtime, reverse=True)[_FAILURE_LOG_LIMIT:]:
@@ -131,16 +136,36 @@ def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     events = queue.Queue(maxsize=256)
     def collect():
-        with (scratch / 'executor.log').open('w') as log:
+        # A full disk must not stop draining stdout or block the child.
+        log = None
+        try:
+            try:
+                log = (scratch / 'executor.log').open('w')
+            except OSError:
+                pass
             for line in process.stdout:
-                log.write(line)
+                if log is not None:
+                    try:
+                        log.write(line)
+                    except OSError:
+                        try:
+                            log.close()
+                        except OSError:
+                            pass
+                        log = None
                 if line.startswith(EVENT_PREFIX):
                     try:
                         event = json.loads(line[len(EVENT_PREFIX):])
                         control.progress(event['event'], event.get('data'))
                         events.put_nowait(event)
-                    except (ValueError, KeyError, queue.Full):
+                    except (ValueError, KeyError, OSError, queue.Full):
                         pass
+        finally:
+            if log is not None:
+                try:
+                    log.close()
+                except OSError:
+                    pass
     reader = threading.Thread(target=collect, daemon=True)
     reader.start()
     telemetry_done = threading.Event()
@@ -163,6 +188,8 @@ def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event,
         control.check()
         reader.join(timeout=1)
         if process.returncode:
+            if process.returncode == STORAGE_EXHAUSTED_EXIT:
+                raise OSError(errno.ENOSPC, 'Execution child ran out of scratch space')
             saved_log = _retain_failure_log(scratch)
             detail = ''
             if result_path.is_file():

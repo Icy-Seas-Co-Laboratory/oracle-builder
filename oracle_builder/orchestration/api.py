@@ -3,13 +3,12 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from collections import defaultdict, deque
 from hashlib import sha256
-import errno
 import hmac
 import os
 import re
 import socket
 import sqlite3
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 import uuid
 import asyncio
 import json
@@ -23,6 +22,7 @@ from starlette.requests import ClientDisconnect
 
 from oracle_data_contracts.artifacts import ArtifactRef
 from oracle_builder.orchestration.service import Orchestrator
+from oracle_builder.storage_capacity import is_storage_exhausted
 
 
 class DatasetIngestRequest(BaseModel):
@@ -193,6 +193,12 @@ class QueuedRunReplacementRequest(BaseModel):
     ssl_epochs: int | None = Field(default=None, ge=1)
 
 
+class QueuedRunMoveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    worker_pool_id: str = Field(min_length=1)
+    expected_specification_id: str = Field(min_length=1)
+
+
 class ArtifactUpgradeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     worker_pool_id: str
@@ -261,6 +267,10 @@ class DraftTrainingPlanRequest(BaseModel):
 
 class TrainingCatalogScanRequest(BaseModel):
     root_id: str | None = None
+
+
+class TrainingCatalogFreezeRequest(BaseModel):
+    minimum_class_count: int | None = Field(default=None, ge=1, strict=True)
 
 
 class TrainingCatalogCompareRequest(BaseModel):
@@ -363,6 +373,11 @@ class WorkerLeaseEventsRequest(WorkerLeaseAcknowledgeRequest):
 class WorkerLeaseCompleteRequest(WorkerLeaseAcknowledgeRequest):
     outcome: str
     error: str | None = Field(default=None, max_length=2000)
+    failure_code: Literal["storage_exhausted"] | None = None
+
+
+class StorageRetryRequest(BaseModel):
+    job_ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class WorkerLeaseResumeOutputRequest(WorkerLeaseRequest):
@@ -643,6 +658,10 @@ def create_app(
     def registered_workers(pool_id: str | None = Query(default=None)) -> dict[str, Any]:
         return {"workers": orchestrator.registered_workers(pool_id=pool_id)}
 
+    @app.get("/v1/worker-deployment-profiles")
+    def worker_deployment_profiles() -> dict[str, Any]:
+        return {"profiles": orchestrator.worker_deployment_profiles()}
+
     @app.get("/v1/worker-deployments")
     def worker_deployments() -> dict[str, Any]:
         return {"deployments": orchestrator.worker_deployments()}
@@ -704,12 +723,13 @@ def create_app(
 
     @app.post("/v1/workers/{worker_id}:lease", response_model=None)
     def acquire_worker_lease(
-        worker_id: str, body: WorkerPollRequest,
+        worker_id: str, body: WorkerPollRequest, storage_ready: bool | None = None,
         authorization: str | None = Header(default=None),
     ) -> Any:
         try:
             lease = orchestrator.acquire_next_worker_lease(
                 worker_id=worker_id, worker_token=worker_bearer(authorization), ttl_seconds=body.ttl_seconds, capabilities=body.capabilities,
+                storage_ready=storage_ready,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Registered worker was not found") from exc
@@ -768,6 +788,14 @@ def create_app(
             raise HTTPException(status_code=404, detail="Job was not found") from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/v1/jobs/storage-retries")
+    def storage_retry_candidates() -> dict[str, Any]:
+        return {"jobs": orchestrator.storage_retry_candidates()}
+
+    @app.post("/v1/jobs/storage-retries", status_code=202)
+    def retry_storage_blocked_jobs(body: StorageRetryRequest) -> dict[str, Any]:
+        return orchestrator.retry_storage_blocked_jobs(body.job_ids)
 
     async def worker_control_request(lease_id, authorization, body, method):
         try:
@@ -1101,6 +1129,10 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (OSError, sqlite3.OperationalError) as exc:
+            if is_storage_exhausted(exc):
+                raise HTTPException(status_code=507, detail="Insufficient disk space; output publication can be retried") from exc
+            raise
 
     @app.get("/v1/worker-output-uploads/{upload_id}")
     def get_worker_output_upload(
@@ -1190,6 +1222,10 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (OSError, sqlite3.OperationalError) as exc:
+            if is_storage_exhausted(exc):
+                raise HTTPException(status_code=507, detail="Insufficient disk space; output publication can be retried") from exc
+            raise
         finally:
             if temporary is not None: temporary.unlink(missing_ok=True)
 
@@ -1212,8 +1248,8 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except OSError as exc:
-            if exc.errno == errno.ENOSPC:
+        except (OSError, sqlite3.OperationalError) as exc:
+            if is_storage_exhausted(exc):
                 raise HTTPException(status_code=507, detail="Insufficient disk space to stage worker output; the retained upload can be retried") from exc
             raise
 
@@ -1254,6 +1290,10 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (OSError, sqlite3.OperationalError) as exc:
+            if is_storage_exhausted(exc):
+                raise HTTPException(status_code=507, detail="Insufficient disk space; output publication can be retried") from exc
+            raise
 
     @app.post("/v1/worker-leases/{lease_id}:complete")
     def complete_worker_lease(
@@ -1271,6 +1311,7 @@ def create_app(
                 worker_token=worker_bearer(authorization),
                 lease_token=body.lease_token,
                 success=body.outcome == "succeeded",
+                failure_code=body.failure_code,
                 message=body.error or ("Worker completed execution" if body.outcome == "succeeded" else "Worker execution failed"),
             )
         except KeyError as exc:
@@ -1279,6 +1320,10 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (OSError, sqlite3.OperationalError) as exc:
+            if is_storage_exhausted(exc):
+                raise HTTPException(status_code=507, detail="Insufficient disk space; output publication can be retried") from exc
+            raise
 
     @app.get("/v1/files/roots")
     def file_roots() -> dict[str, Any]: return {"roots": orchestrator.file_roots()}
@@ -1415,16 +1460,24 @@ def create_app(
         except KeyError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/v1/training-catalog/{catalog_id}:freeze")
-    def freeze_training_catalog_entry(catalog_id: str) -> dict[str, Any]:
-        try: return orchestrator.freeze_training_catalog_entry(catalog_id)
+    def freeze_training_catalog_entry(
+        catalog_id: str, body: TrainingCatalogFreezeRequest | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return orchestrator.freeze_training_catalog_entry(
+                catalog_id, minimum_class_count=body.minimum_class_count if body else None,
+            )
         except KeyError as exc: raise HTTPException(status_code=404, detail="Training catalog entry was not found") from exc
         except (OSError, ValueError) as exc: raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/v1/training-catalog/{catalog_id}:freeze/schedule", status_code=202)
-    async def schedule_training_catalog_freeze(catalog_id: str) -> dict[str, Any]:
+    async def schedule_training_catalog_freeze(
+        catalog_id: str, body: TrainingCatalogFreezeRequest | None = None,
+    ) -> dict[str, Any]:
         if orchestrator.training_catalog_entry(catalog_id) is None:
             raise HTTPException(status_code=404, detail="Training catalog entry was not found")
-        return {"operation": await run_in_threadpool(orchestrator.create_operation, "training_catalog_freeze", {"catalog_id": catalog_id})}
+        parameters = {"catalog_id": catalog_id, **(body.model_dump(exclude_none=True) if body else {})}
+        return {"operation": await run_in_threadpool(orchestrator.create_operation, "training_catalog_freeze", parameters)}
 
     @app.get("/v1/training-catalog/{catalog_id}")
     def training_catalog_entry(catalog_id: str) -> dict[str, Any]:
@@ -1761,6 +1814,15 @@ def create_app(
         try: return orchestrator.replace_queued_run(queued_run_id, **body.model_dump())
         except KeyError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc: raise HTTPException(status_code=409 if "cannot be edited" in str(exc) or "changed while editing" in str(exc) else 422, detail=str(exc)) from exc
+
+    @app.post("/v1/queued-runs/{queued_run_id}:move", status_code=202)
+    def move_queued_run(queued_run_id: str, body: QueuedRunMoveRequest) -> dict[str, Any]:
+        try:
+            return orchestrator.move_queued_run(queued_run_id, **body.model_dump())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Queued run or destination pool was not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/v1/queued-runs:verify", status_code=202)
     def verify_queued_runs(body: QueueVerifyRequest) -> dict[str, Any]:

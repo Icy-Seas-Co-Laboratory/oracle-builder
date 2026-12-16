@@ -35,6 +35,12 @@ def _family_and_version(metadata: dict[str, Any], path: Path) -> tuple[str, str]
     version = next((str(values[key]).strip() for values in (custom, metadata)
                     for key in ("training_set_version", "dataset_version") if values.get(key)), "")
     version = version or filename_tail or str(metadata.get("version") or metadata.get("revision_id") or "unversioned")
+    derived = custom.get("derived_from")
+    selection = derived.get("selection") if isinstance(derived, dict) else None
+    if isinstance(selection, dict) and selection.get("accepted_only") and isinstance(selection.get("minimum_class_count"), int):
+        cutoff = selection["minimum_class_count"]
+        revision = str(metadata["revision_id"])[:8]
+        version = f"Min {cutoff} examples · {revision}"
     return family, version
 
 

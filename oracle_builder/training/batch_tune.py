@@ -19,6 +19,10 @@ from typing import Any
 _RESULT_PREFIX = "ORACLE_BATCH_TUNE_RESULT="
 
 
+class BatchMemoryExhausted(RuntimeError):
+    """The smallest candidate exceeded the device's available memory."""
+
+
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Calibrate a safe Oracle Builder training batch size.")
     parser.add_argument("--config", required=True)
@@ -211,6 +215,8 @@ def tune(
         candidate *= 2
 
     if largest < 1:
+        if failure_ceiling is not None:
+            raise BatchMemoryExhausted("The smallest requested batch did not fit in GPU memory")
         raise RuntimeError("No batch size completed a forward/backward probe")
     if selected is not None:
         return {
@@ -276,6 +282,8 @@ def main() -> int:
         )
     except Exception as error:
         result = {"ready": False, "reasons": [f"{type(error).__name__}: {error}"]}
+        if isinstance(error, BatchMemoryExhausted):
+            result["failure_code"] = "batch_memory_exhausted"
     print(_RESULT_PREFIX + json.dumps(result, sort_keys=True), flush=True)
     return 0 if result["ready"] else 2
 

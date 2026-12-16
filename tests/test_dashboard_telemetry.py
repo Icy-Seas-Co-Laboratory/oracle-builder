@@ -18,7 +18,10 @@ def test_compact_telemetry_retains_latest_per_type_without_changing_ledger(tmp_p
     assert [event['sequence'] for event in compact['events']] == [1, 3]
     assert all('data_json' not in event for event in compact['events'])
     assert compact['events'][-1]['data']['history'][0]['epoch'] == 1
+    assert 'trace' not in compact['events'][-1]['data']
+    assert 'metrics' not in compact['events'][-1]['data']
     assert len(orchestrator.job_events('run')) == 3
+    assert 'trace' in orchestrator.job_events('run')[-1]['data']
     assert compact['summary'] == {'queue_seconds': None, 'runtime_seconds': None}
     with pytest.raises(KeyError):
         orchestrator.job_telemetry('missing')

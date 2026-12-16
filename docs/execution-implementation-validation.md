@@ -13,9 +13,11 @@ Date: 2026-09-29. Changes are in the working tree; no deployment is implied.
 - Worker parents own independent heartbeats, long-poll directives, lease
   deadlines, and child process-group termination. Pause, yield, stop, restart,
   and resume have durable receipts. Stop/restart fences uncommitted output.
-- Compatible replacement workers recheck capacity at the frozen training batch;
-  migration cannot silently change batch size. Inputs, split identities,
-  checkpoints, and output bytes are validated at consumption/publication.
+- Compatible replacement workers recheck capacity at the checkpointed batch.
+  Automatically sized supervised runs can reduce it after a GPU memory failure
+  at a supported epoch boundary, with the change recorded in the checkpoint.
+  Inputs, split identities, checkpoints, and output bytes are validated at
+  consumption and publication.
 - New ROI assignments prioritize deterministic per-class split coverage, with
   optional explicit group isolation. Imported partitions are retained and
   validated; infeasible coverage fails verification. Evaluation does not

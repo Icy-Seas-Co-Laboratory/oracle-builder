@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -75,6 +76,10 @@ def reusable_representation_cache(
             manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
         if warm:
             # Complete immutable caches allow parallel downstream fits.
+            try:
+                os.utime(cached, None)
+            except OSError:
+                pass  # A copied cache hit remains usable without refreshing its age.
             release_file_lock(lock)
             yield
             return
@@ -96,6 +101,7 @@ def reusable_representation_cache(
                     if target.exists():
                         shutil.rmtree(target)
                     temporary.replace(target)
+                    os.utime(cached, None)
                 except OSError as exc:
                     # An optional cache must neither fail a completed fit nor
                     # replace the original training failure with a cache error.

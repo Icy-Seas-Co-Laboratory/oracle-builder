@@ -602,6 +602,7 @@ h2 { font-weight: 700; }
 
 .topbar { position: sticky; z-index: 5; top: 0; min-height: 78px; padding: .9rem clamp(1.25rem, 3.5vw, 3rem); background: rgba(255,255,255,.94); }
 .workspace { max-width: 1600px; padding: 1.15rem clamp(1.25rem, 3.5vw, 3rem) 3rem; }
+.workspace:has(.live-dashboard) { max-width: none; }
 .system-pill { padding: .38rem .58rem; font-size: .68rem; }
 .panel, .stat-grid article { border-radius: 8px; box-shadow: var(--shadow); }
 .panel { margin-bottom: .8rem; padding: 1rem; }

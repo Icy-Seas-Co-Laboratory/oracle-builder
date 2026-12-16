@@ -124,3 +124,22 @@ def test_queue_verification_requires_explicit_start_flag(capsys):
     _, output, _ = invoke(capsys, ['queue', 'start', 'run-1', '--worker-pool', 'pool'])
     assert output['path'] == '/v1/queued-runs:start'
     assert output['body'] == {'queued_run_ids': ['run-1'], 'worker_pool_id': 'pool'}
+
+
+def test_queue_move_uses_displayed_specification_as_precondition(capsys, monkeypatch):
+    request = FakeClient.request
+
+    def queue_request(self, method, path, *, body=None, query=None):
+        response = request(self, method, path, body=body, query=query)
+        if method == "GET":
+            return {"queued_runs": [{"queued_run_id": "run-1", "specification_id": "initial-spec"}]}
+        return response
+
+    monkeypatch.setattr(FakeClient, "request", queue_request)
+    code, _, client = invoke(capsys, ["queue", "move", "run-1", "--worker-pool", "destination"])
+    assert code == 0
+    assert client.calls == [
+        ("GET", "/v1/queued-runs", None, None),
+        ("POST", "/v1/queued-runs/run-1:move",
+         {"worker_pool_id": "destination", "expected_specification_id": "initial-spec"}, None),
+    ]

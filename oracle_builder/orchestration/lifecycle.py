@@ -385,11 +385,19 @@ class PullWorkerDeploymentProfile:
     registration_token_file: str | None = None
     capabilities: Mapping[str, str] = field(default_factory=dict)
 
+    node: str = "Orchestrator host"
+    pool_id: str | None = None
+
     def __post_init__(self) -> None:
         if not self.profile_id or any(char.isspace() or char == "\x00" for char in self.profile_id):
             raise ValueError("profile_id must be a non-empty token")
         if not self.provider or any(char.isspace() or char == "\x00" for char in self.provider):
             raise ValueError("provider must be a non-empty token")
+        if not isinstance(self.node, str) or not self.node.strip() or len(self.node) > 120 or not self.node.isprintable():
+            raise ValueError("deployment node must be a printable display name")
+        if self.pool_id is not None and (not isinstance(self.pool_id, str) or not self.pool_id
+                                        or any(char.isspace() for char in self.pool_id)):
+            raise ValueError("deployment pool_id must be a non-empty token")
         if not Path(self.credentials_root).is_absolute() or not Path(self.scratch_root).is_absolute():
             raise ValueError("deployment profile roots must be absolute")
 
@@ -419,6 +427,7 @@ class DockerPullWorkerProfile:
     registration_token_file: str | None = None
     docker_executable: str = "docker"
     resource_args: tuple[str, ...] = ()
+    context: str | None = None
 
     def __post_init__(self) -> None:
         if not self.image or any(char.isspace() or char == "\x00" for char in self.image):
@@ -427,6 +436,9 @@ class DockerPullWorkerProfile:
             raise ValueError("Docker network must be non-empty and contain no whitespace")
         if not self.docker_executable or any(char.isspace() or char == "\x00" for char in self.docker_executable):
             raise ValueError("docker_executable must be a fixed executable name")
+        if self.context is not None and (not isinstance(self.context, str) or not self.context or not self.context[0].isalnum()
+                or any(not (char.isascii() and (char.isalnum() or char in "_.-")) for char in self.context)):
+            raise ValueError("Docker context must be a configured context name")
         for value in (self.credentials_root, self.scratch_root, self.registration_token_file):
             if value is not None and (not Path(value).is_absolute() or "\x00" in value):
                 raise ValueError("Docker profile paths must be absolute")
@@ -459,32 +471,41 @@ class DockerPullWorkerProvider:
             raise ValueError("worker_id must contain only letters, digits, dashes, or underscores for Docker")
         return f"oracle-worker-{worker_id}"
 
+    def _docker_command(self, *arguments: str) -> tuple[str, ...]:
+        context = ("--context", self.profile.context) if self.profile.context else ()
+        return (self.profile.docker_executable, *context, *arguments)
+
+    def _host_path(self, value: str) -> Path:
+        # The daemon resolves bind paths on its own host. Local symlinks have
+        # no bearing on a remote node's filesystem.
+        return Path(os.path.normpath(value)) if self.profile.context else Path(value).resolve()
+
     def _container_paths(self, spec: PullWorkerSpec) -> tuple[str, str, str | None]:
-        credentials = Path(spec.credentials_file).resolve()
-        scratch = Path(spec.scratch_root).resolve()
-        credentials_root = Path(self.profile.credentials_root).resolve()
-        scratch_root = Path(self.profile.scratch_root).resolve()
+        credentials = self._host_path(spec.credentials_file)
+        scratch = self._host_path(spec.scratch_root)
+        credentials_root = self._host_path(self.profile.credentials_root)
+        scratch_root = self._host_path(self.profile.scratch_root)
         if not credentials.is_relative_to(credentials_root) or not scratch.is_relative_to(scratch_root):
             raise ValueError("pull-worker spec paths are outside this Docker profile")
         token: str | None = None
         if spec.registration_token_file:
             configured = self.profile.registration_token_file
-            if not configured or Path(spec.registration_token_file).resolve() != Path(configured).resolve():
+            if not configured or self._host_path(spec.registration_token_file) != self._host_path(configured):
                 raise ValueError("registration token file is not approved by this Docker profile")
-            token = "/oracle/secrets/registration-token"
+            token = self._host_path(configured).name
         return f"/oracle/credentials/{credentials.name}", f"/oracle/scratch/{scratch.name}", token
 
     def command_for(self, spec: PullWorkerSpec) -> tuple[str, ...]:
         name = self._container_name(spec.worker_id)
         credentials_path, scratch_path, token_path = self._container_paths(spec)
-        credential_root = str(Path(self.profile.credentials_root).resolve())
-        scratch_root = str(Path(self.profile.scratch_root).resolve())
-        command = [self.profile.docker_executable, "run", "--detach", "--name", name, "--network", self.profile.network]
+        credential_root = str(self._host_path(self.profile.credentials_root))
+        scratch_root = str(self._host_path(self.profile.scratch_root))
+        command = list(self._docker_command("run", "--detach", "--name", name, "--network", self.profile.network))
         command.extend(self.profile.resource_args)
         command.extend(("--mount", f"type=bind,src={credential_root},dst=/oracle/credentials",
                         "--mount", f"type=bind,src={scratch_root},dst=/oracle/scratch"))
         if token_path:
-            token_parent = str(Path(self.profile.registration_token_file or "").resolve().parent)
+            token_parent = str(self._host_path(self.profile.registration_token_file or "").parent)
             command.extend(("--mount", f"type=bind,src={token_parent},dst=/oracle/secrets,readonly"))
         worker = ["oracle-worker", "--orchestrator-url", spec.orchestrator_url, "--pool-id", spec.pool_id,
                   "--name", spec.name or spec.worker_id, "--credentials-file", credentials_path,
@@ -494,44 +515,53 @@ class DockerPullWorkerProvider:
         for key, value in sorted(spec.capabilities.items()):
             worker.extend(("--capability", f"{key}={value}"))
         # This script is constant; no user/profile values are interpolated.
-        bootstrap = "if [ -f /oracle/secrets/registration-token ]; then export ORACLE_BUILDER_WORKER_REGISTRATION_TOKEN=\"$(cat /oracle/secrets/registration-token)\"; fi; exec \"$@\""
-        command.extend((self.profile.image, "sh", "-ec", bootstrap, "oracle-worker-entry", *worker))
+        bootstrap = (
+            'token_file=$1; shift; if [ -n "$token_file" ] && [ -f "/oracle/secrets/$token_file" ]; then '
+            'export ORACLE_BUILDER_WORKER_REGISTRATION_TOKEN="$(cat "/oracle/secrets/$token_file")"; fi; exec "$@"'
+        )
+        command.extend((self.profile.image, "sh", "-ec", bootstrap, "oracle-worker-entry", token_path or "", *worker))
         return tuple(command)
 
-    def _run(self, command: tuple[str, ...], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-        return self._runner(command, check=check, capture_output=True, text=True)
+    def _run(self, command: tuple[str, ...], *, check: bool = True, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+        try:
+            return self._runner(command, check=check, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Docker did not respond before the operation deadline") from None
 
     def start(self, spec: PullWorkerSpec) -> WorkerStatus:
         name = self._container_name(spec.worker_id)
         existing = self._run(
-            (self.profile.docker_executable, "inspect", "--format", "{{.State.Status}}", name),
-            check=False,
+            self._docker_command("inspect", "--format", "{{.State.Status}}", name),
+            check=False, timeout=10,
         )
         state = existing.stdout.strip() if existing.returncode == 0 else ""
         if state == "running":
             return WorkerStatus(spec.worker_id, "running", None, f"docker://{name}")
         if state in {"created", "exited", "dead"}:
             try:
-                self._run((self.profile.docker_executable, "start", name))
+                self._run(self._docker_command("start", name))
                 return WorkerStatus(spec.worker_id, "running", None, f"docker://{name}", datetime.now(UTC).isoformat(), None)
             except subprocess.CalledProcessError:
                 # A failed containerd task can leave the deterministic Docker
                 # container present but impossible to start. Remove only this
                 # stopped, profile-owned container and recreate it below.
-                self._run((self.profile.docker_executable, "rm", "--force", name))
-        result = self._run(self.command_for(spec))
+                self._run(self._docker_command("rm", "--force", name))
+        try:
+            self._run(self.command_for(spec))
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Docker could not launch the worker (exit {exc.returncode}); check the node profile and daemon") from None
         return WorkerStatus(spec.worker_id, "running", None, f"docker://{name}", datetime.now(UTC).isoformat(), None)
 
     def stop(self, worker_id: str, *, timeout_seconds: float = 10.0) -> WorkerStatus:
         if timeout_seconds < 0:
             raise ValueError("timeout_seconds cannot be negative")
         name = self._container_name(worker_id)
-        self._run((self.profile.docker_executable, "stop", "--time", str(int(timeout_seconds)), name))
+        self._run(self._docker_command("stop", "--time", str(int(timeout_seconds)), name), timeout=timeout_seconds + 30)
         return WorkerStatus(worker_id, "stopped", None, f"docker://{name}", exit_code=0)
 
     def status(self, worker_id: str) -> WorkerStatus | None:
         name = self._container_name(worker_id)
-        result = self._run((self.profile.docker_executable, "inspect", "--format", "{{.State.Status}}", name), check=False)
+        result = self._run(self._docker_command("inspect", "--format", "{{.State.Status}}", name), check=False, timeout=10)
         if result.returncode:
             return None
         state = result.stdout.strip()

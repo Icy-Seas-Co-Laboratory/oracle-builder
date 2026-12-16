@@ -4,8 +4,10 @@ import io
 import hashlib
 import json
 import sqlite3
+import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -38,12 +40,17 @@ def queue_setup(tmp_path):
     return orch, pool, worker, queue
 
 
-def finish_verification(orch, worker, *, batch_size=4, success=True, report_overrides=None):
+def finish_verification(orch, worker, *, batch_size=4, success=True, report_overrides=None, batch_memory=None):
     lease = orch.acquire_next_worker_lease(worker_id=worker["worker_id"], worker_token=worker["worker_token"])
     assert lease and lease["work_unit"]["parameters"]["queue_execution"]["phase"] == "verify"
     credentials = {key: lease[key] for key in ("lease_id", "lease_token")}
     credentials.update(worker_id=worker["worker_id"], worker_token=worker["worker_token"])
     orch.acknowledge_worker_lease(**credentials)
+    if batch_memory:
+        orch.append_worker_lease_event(
+            **credentials, event_id=str(uuid.uuid4()), event_type="batch_size_resolved",
+            message="Measured training-batch VRAM", data={"batch_memory_observations": batch_memory},
+        )
     if success:
         execution = lease["work_unit"]["parameters"]["queue_execution"]
         report = {"ready": True, "batch_size": batch_size, "work_unit_id": lease["job_id"],
@@ -366,6 +373,147 @@ def test_edit_queued_run_reseals_settings_and_preserves_original(queue_setup):
         assert blocked.status_code == 409
 
 
+def test_move_unleased_training_keeps_queue_identity_and_reverifies_on_destination(queue_setup):
+    orch, source, source_worker, queue = queue_setup
+    queued = queue(batch_size_mode="auto", maximum_batch_size=24)
+    queue_id = queued["queued_run_id"]
+    old_spec_id = queued["specification_id"]
+    orch.verify_queued_runs_for_pool(queued_run_ids=[queue_id], start_after_verification=True)
+    source_memory = {
+        "gpu_model": "Source GPU", "driver_version": "580.196.07", "tensorflow_version": "2.21.0",
+        "vram_total_bytes": 8 * 2**30, "vram_free_bytes": 7 * 2**30,
+        "batch_size": 8, "peak_bytes": 3 * 2**30,
+    }
+    finish_verification(orch, source_worker, batch_size=8, batch_memory=[source_memory])
+    original = orch.queued_run(queue_id)
+    old_job_id = original["latest_job_id"]
+    assert original["status"] == "queued" and original["can_move"]
+    assert orch.execution_run(old_spec_id)["status"] == "queued"
+    before = orch.specification(old_spec_id)
+    target = orch.create_worker_pool(name="destination", allowed_actions=["train"])
+    worker = orch.register_worker(
+        pool_id=target["pool_id"], name="Destination verifier", registration_token=target["registration_token"],
+        capabilities=source_worker["capabilities"],
+    )
+    payload = {"worker_pool_id": target["pool_id"], "expected_specification_id": old_spec_id}
+    with TestClient(create_app(orch)) as client:
+        result = client.post(f"/v1/queued-runs/{queue_id}:move", json=payload)
+        assert result.status_code == 202, result.text
+        moved = result.json()
+        retried = client.post(f"/v1/queued-runs/{queue_id}:move", json=payload)
+        assert retried.status_code == 202 and retried.json()["latest_job_id"] == moved["latest_job_id"]
+        stale = client.post(f"/v1/queued-runs/{queue_id}:move", json={**payload, "worker_pool_id": source["pool_id"]})
+        assert stale.status_code == 409
+
+    assert moved["queued_run_id"] == queue_id
+    assert moved["worker_pool_id"] == target["pool_id"]
+    assert moved["status"] == "verifying" and moved["start_authorized"]
+    assert moved["specification_id"] != old_spec_id
+    assert moved["resolved_toml_sha256"] == original["resolved_toml_sha256"]
+    assert orch.job(old_job_id)["status"] == "cancelled"
+    assert orch.execution_run(old_spec_id)["status"] == "cancelled"
+    assert orch.specification(old_spec_id)["parameters"] == before["parameters"]
+    assert orch.specification(old_spec_id)["status"] == "superseded"
+    assert orch.acquire_next_worker_lease(worker_id=source_worker["worker_id"], worker_token=source_worker["worker_token"]) is None
+
+    lease = finish_verification(orch, worker, batch_size=4)
+    verification = lease["work_unit"]
+    assert verification["inputs"] == {"input": before["parameters"]["artifact_inputs"]["input"]}
+    assert verification["configuration"] == before["parameters"]["configuration_artifact"]
+    assert verification["parameters"]["queue_execution"]["maximum_batch_size"] == 24
+    assert verification["parameters"]["queue_execution"]["batch_memory_observations"] == [source_memory]
+    trained = orch.queued_run(queue_id)
+    assert trained["status"] == "queued" and trained["batch_size"] == 4
+    job = orch.job(trained["latest_job_id"])
+    assert job["worker_pool_id"] == target["pool_id"]
+    execution = job["work_unit"]["parameters"]["queue_execution"]
+    assert execution["verified_worker_id"] == worker["worker_id"]
+    assert execution["batch_memory_observations"] == [source_memory]
+    assert "batch_memory_observations" not in execution["requested_policy"]
+    assert orch.execution_run(moved["specification_id"])["status"] == "queued"
+
+
+def test_move_unstarted_run_does_not_authorize_training(queue_setup):
+    orch, _source, source_worker, queue = queue_setup
+    original = queue(batch_size=4)
+    target = orch.create_worker_pool(name="destination", allowed_actions=["train"])
+    worker = orch.register_worker(
+        pool_id=target["pool_id"], name="Destination verifier", registration_token=target["registration_token"],
+        capabilities=source_worker["capabilities"],
+    )
+    moved = orch.move_queued_run(
+        original["queued_run_id"], worker_pool_id=target["pool_id"],
+        expected_specification_id=original["specification_id"],
+    )
+    assert moved["status"] == "verifying" and not moved["start_authorized"]
+    finish_verification(orch, worker)
+    assert orch.queued_run(original["queued_run_id"])["status"] == "ready"
+    assert len(orch.jobs()) == 1
+
+
+def test_move_rejects_claimed_work_and_rolls_back_if_dispatch_fails(queue_setup, monkeypatch):
+    orch, source, worker, queue = queue_setup
+    original = queue(batch_size=4)
+    queue_id = original["queued_run_id"]
+    orch.verify_queued_runs_for_pool(queued_run_ids=[queue_id], start_after_verification=True)
+    finish_verification(orch, worker)
+    job_id = orch.queued_run(queue_id)["latest_job_id"]
+    target = orch.create_worker_pool(name="destination", allowed_actions=["train"])
+    inference_pool = orch.create_worker_pool(name="infer-only", allowed_actions=["infer"])
+    args = {"expected_specification_id": original["specification_id"]}
+    with pytest.raises(ValueError, match="enabled for training"):
+        orch.move_queued_run(queue_id, worker_pool_id=inference_pool["pool_id"], **args)
+
+    def fail_verification(*args, **kwargs):
+        raise ValueError("dispatch failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(orch, "_queue_verification_in_connection", fail_verification)
+        with pytest.raises(ValueError, match="dispatch failed"):
+            orch.move_queued_run(queue_id, worker_pool_id=target["pool_id"], **args)
+
+    assert orch.job(job_id)["status"] == "queued"
+    assert orch.execution_run(original["specification_id"])["status"] == "queued"
+    assert orch.queued_run(queue_id)["worker_pool_id"] == source["pool_id"]
+    lease = orch.acquire_next_worker_lease(worker_id=worker["worker_id"], worker_token=worker["worker_token"])
+    assert lease["job_id"] == job_id
+    assert not orch.queued_run(queue_id)["can_move"]
+    with pytest.raises(ValueError, match="without claimed work"):
+        orch.move_queued_run(queue_id, worker_pool_id=target["pool_id"], **args)
+    assert orch.job(job_id)["status"] == "leased"
+
+
+def test_move_and_source_claim_cannot_both_win(queue_setup):
+    orch, source, worker, queue = queue_setup
+    original = queue(batch_size=4)
+    queue_id = original["queued_run_id"]
+    orch.verify_queued_runs_for_pool(queued_run_ids=[queue_id], start_after_verification=True)
+    finish_verification(orch, worker)
+    target = orch.create_worker_pool(name="destination", allowed_actions=["train"])
+    barrier = Barrier(2)
+
+    def claim():
+        barrier.wait(timeout=5)
+        return orch.acquire_next_worker_lease(worker_id=worker["worker_id"], worker_token=worker["worker_token"])
+
+    def move():
+        barrier.wait(timeout=5)
+        try:
+            return orch.move_queued_run(queue_id, worker_pool_id=target["pool_id"],
+                                        expected_specification_id=original["specification_id"])
+        except ValueError as exc:
+            assert "without claimed work" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        claim_result = executor.submit(claim)
+        move_result = executor.submit(move)
+        lease, moved = claim_result.result(), move_result.result()
+    assert (lease is None) != (moved is None)
+    final = orch.queued_run(queue_id)
+    assert final["worker_pool_id"] == (source["pool_id"] if lease else target["pool_id"])
+
+
 def test_failed_legacy_queue_row_can_be_replaced(queue_setup):
     orch, pool, worker, queue = queue_setup
     queued = queue(batch_size=4)
@@ -428,6 +576,26 @@ def test_published_verification_recovers_after_completion_transaction_crash(queu
     assert len(orch.jobs()) == 2
     assert orch.reconcile_worker_publications() == 0
     assert len(orch.jobs()) == 2
+
+
+def test_verification_carries_gpu_memory_evidence_into_sealed_training(queue_setup):
+    orch, _pool, worker, queue = queue_setup
+    run = queue(batch_size_mode="auto", maximum_batch_size=64)
+    queue_id = run["queued_run_id"]
+    measurement = {
+        "gpu_model": "Example GPU", "driver_version": "580.196.07", "tensorflow_version": "2.21.0",
+        "vram_total_bytes": 8 * 2**30, "vram_free_bytes": 7 * 2**30,
+        "batch_size": 16, "peak_bytes": 4 * 2**30,
+    }
+    orch.verify_queued_runs_for_pool(queued_run_ids=[queue_id], start_after_verification=True)
+    finish_verification(orch, worker, batch_size=16, batch_memory=[
+        measurement, {**measurement, "peak_bytes": -1},
+    ])
+    restarted = Orchestrator(orch.database, workspace_root=orch.workspace_root, artifact_root=orch.artifact_root)
+    row = restarted.queued_run(queue_id)
+    assert row["preflight_report"]["batch_memory_observations"] == [measurement]
+    training = restarted.job(row["latest_job_id"])["work_unit"]
+    assert training["parameters"]["queue_execution"]["batch_memory_observations"] == [measurement]
 
 
 def test_cancelled_verification_cannot_autostart(queue_setup):

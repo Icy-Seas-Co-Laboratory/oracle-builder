@@ -263,3 +263,47 @@ def test_worker_archive_flattens_checkpoint_hardlinks_to_regular_files(tmp_path)
     target.mkdir()
     orchestrator._extract_worker_output_archive(archive, target)
     assert (target / 'latest.keras').read_bytes() == b'model'
+
+
+def test_disk_full_part_can_resume_without_reexecuting(tmp_path, monkeypatch):
+    orch, worker, lease, credentials = _leased(tmp_path)
+    archive = _archive()
+    digest = hashlib.sha256(archive).hexdigest()
+    upload = orch.create_worker_output_upload(**credentials, archive_size=len(archive),
+                                              archive_sha256=digest, part_size=len(archive))
+    upload_id = upload["upload_id"]
+    part_path = f"/v1/worker-output-uploads/{upload_id}/parts/0"
+    headers = {
+        "Authorization": f"Bearer {worker['worker_token']}",
+        "X-Oracle-Lease-Token": lease["lease_token"],
+        "X-Oracle-Part-SHA256": digest,
+        "Content-Range": f"bytes 0-{len(archive) - 1}/{len(archive)}",
+    }
+    original_upload = orch.upload_worker_output_part
+
+    def full_disk(**kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with TestClient(create_app(orch)) as client:
+        monkeypatch.setattr(orch, "upload_worker_output_part", full_disk)
+        assert client.put(part_path, headers=headers, content=archive).status_code == 507
+        auth = {"Authorization": headers["Authorization"]}
+        lease_path = f"/v1/worker-leases/{lease['lease_id']}"
+        assert client.post(f"{lease_path}:defer-output", headers=auth,
+                           json={"lease_token": lease["lease_token"]}).status_code == 200
+        monkeypatch.setattr(orch, "_publication_storage_ready", lambda: False)
+        assert client.post(f"{lease_path}:resume-output", headers=auth,
+                           json={"worker_id": worker["worker_id"]}).status_code == 507
+        assert orch.job(lease["job_id"])["status"] == "publication_pending"
+
+        monkeypatch.setattr(orch, "_publication_storage_ready", lambda: True)
+        monkeypatch.setattr(orch, "upload_worker_output_part", original_upload)
+        response = client.post(f"{lease_path}:resume-output", headers=auth, json={"worker_id": worker["worker_id"]})
+        headers["X-Oracle-Lease-Token"] = response.json()["lease_token"]
+        assert client.put(part_path, headers=headers, content=archive).status_code == 200
+        body = {"lease_token": response.json()["lease_token"]}
+        assert client.post(f"/v1/worker-output-uploads/{upload_id}:finalize", headers=auth, json=body).status_code == 200
+        assert client.post(f"{lease_path}:complete", headers=auth, json={**body, "outcome": "succeeded"}).status_code == 200
+
+    with orch._connection() as db:
+        assert db.execute("SELECT count(*) FROM execution_attempts WHERE job_id=?", (lease["job_id"],)).fetchone()[0] == 1

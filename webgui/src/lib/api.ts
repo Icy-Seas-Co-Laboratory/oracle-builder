@@ -83,9 +83,10 @@ export const api = {
 	health: (options?: ApiRequestOptions) => request<RecordValue>('/health/ready', options),
 	workerPools: () => request<{ pools: RecordValue[] }>('/v1/worker-pools'),
 	createWorkerPool: (body: { name: string; allowed_actions: string[]; max_workers?: number }) => request<RecordValue>('/v1/worker-pools', { method: 'POST', body: JSON.stringify(body) }),
+	workerDeploymentProfiles: () => request<{ profiles: RecordValue[] }>('/v1/worker-deployment-profiles'),
 	workerDeployments: () => request<{ deployments: RecordValue[] }>('/v1/worker-deployments'),
 	createWorkerDeployment: (body: { name: string; pool_id: string; profile_id: string }) => request<RecordValue>('/v1/worker-deployments', { method: 'POST', body: JSON.stringify(body) }),
-	startWorkerDeployment: (id: string) => request<RecordValue>(`/v1/worker-deployments/${encodeURIComponent(id)}:start`, { method: 'POST' }),
+	startWorkerDeployment: (id: string) => request<RecordValue>(`/v1/worker-deployments/${encodeURIComponent(id)}:start`, { method: 'POST' }, 120_000),
 	stopWorkerDeployment: (id: string, timeoutSeconds = 10) => request<RecordValue>(`/v1/worker-deployments/${encodeURIComponent(id)}:stop`, { method: 'POST', body: JSON.stringify({ timeout_seconds: timeoutSeconds }) }),
 	reconcileWorkerDeployments: () => request<{ deployments: RecordValue[] }>('/v1/worker-deployments:reconcile', { method: 'POST' }),
 	registeredWorkers: (poolId?: string) => request<{ workers: RecordValue[] }>(`/v1/workers${poolId ? `?pool_id=${encodeURIComponent(poolId)}` : ''}`),
@@ -95,11 +96,16 @@ export const api = {
 	queuedRuns: () => request<{ queued_runs: RecordValue[] }>('/v1/queued-runs'),
 	renameQueuedRun: (id: string, name: string) => request<RecordValue>(`/v1/queued-runs/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
 	replaceQueuedRun: (id: string, body: RecordValue) => request<RecordValue>(`/v1/queued-runs/${encodeURIComponent(id)}:replace`, { method: 'POST', body: JSON.stringify(body) }, 960_000),
+	moveQueuedRun: (id: string, workerPoolId: string, expectedSpecificationId: string) => request<RecordValue>(`/v1/queued-runs/${encodeURIComponent(id)}:move`, {
+		method: 'POST', body: JSON.stringify({ worker_pool_id: workerPoolId, expected_specification_id: expectedSpecificationId })
+	}),
 	artifactReplicas: (status?: 'pending' | 'replicated' | 'failed') => request<{ replications: RecordValue[] }>(`/v1/artifact-replicas${status ? `?status=${status}` : ''}`),
 	jobTelemetry: (id: string) => request<{ events: RecordValue[]; summary: RecordValue }>(`/v1/jobs/${encodeURIComponent(id)}/telemetry`),
 	jobEvents: (id: string) => request<{ events: RecordValue[] }>(`/v1/jobs/${id}/events`),
 	jobCommands: (id: string) => request<{ commands: RecordValue[] }>(`/v1/jobs/${encodeURIComponent(id)}/commands`),
 	issueJobCommand: (id: string, body: { action: 'pause' | 'yield' | 'stop_now' | 'restart' | 'resume'; reason?: string; command_id?: string }) => request<{ command: RecordValue }>(`/v1/jobs/${encodeURIComponent(id)}/commands`, { method: 'POST', body: JSON.stringify(body) }),
+	storageRetryCandidates: () => request<{ jobs: { job_id: string; name: string; completed_epoch: number }[] }>('/v1/jobs/storage-retries'),
+	retryStorageBlockedJobs: (jobIds: string[]) => request<{ results: { job_id: string; status: string; reason?: string }[] }>('/v1/jobs/storage-retries', { method: 'POST', body: JSON.stringify({ job_ids: jobIds }) }),
 	restartFailedJob: (id: string) => request<{ job: RecordValue }>(`/v1/jobs/${encodeURIComponent(id)}:restart`, { method: 'POST' }),
 	cancelJob: (id: string) => request<RecordValue>(`/v1/jobs/${encodeURIComponent(id)}:cancel`, { method: 'POST' }),
 	workerHeartbeat: (id: string) => request<{ heartbeat: RecordValue | null }>(`/v1/workers/${encodeURIComponent(id)}/heartbeat`),
@@ -200,7 +206,11 @@ export const api = {
 		return request<RecordValue>(`/v1/training-catalog/${encodeURIComponent(id)}/previews?${search}`);
 	},
 	freezeTrainingCatalogEntry: (id: string) => request<RecordValue>(`/v1/training-catalog/${encodeURIComponent(id)}:freeze`, { method: 'POST' }),
-	scheduleTrainingCatalogFreeze: (id: string) => request<RecordValue>(`/v1/training-catalog/${encodeURIComponent(id)}:freeze/schedule`, { method: 'POST' }),
+	scheduleTrainingCatalogFreeze: (id: string, minimumClassCount?: number) =>
+		request<RecordValue>(`/v1/training-catalog/${encodeURIComponent(id)}:freeze/schedule`, {
+			method: 'POST',
+			body: minimumClassCount === undefined ? undefined : JSON.stringify({ minimum_class_count: minimumClassCount })
+		}),
 	trainingCatalogComparison: (ids: string[]) => request<RecordValue>('/v1/training-catalog:compare', { method: 'POST', body: JSON.stringify({ catalog_ids: ids }) }),
 	createComparison: (body: RecordValue) => request<RecordValue>('/v1/comparisons', { method: 'POST', body: JSON.stringify(body) }),
 	createComparisonGroup: (body: RecordValue) => request<RecordValue>('/v1/comparison-groups', { method: 'POST', body: JSON.stringify(body) }),

@@ -661,15 +661,22 @@ def test_dataset_previews_and_artifact_inspector_are_bounded(tmp_path):
     # artifact has been catalogued; production runs seal them before scanning.
     (tmp_path / "artifacts" / "artifact" / "metrics" / "history.csv").write_text("epoch,loss,accuracy\n0,1.0,0.5\n1,0.5,0.9\n")
     (tmp_path / "artifacts" / "artifact" / "model" / "model_summary.txt").write_text("Model: test\n")
+    performance = {"batch_size": 8, "benchmark": {"approximate_sample_latency_ms": 1.25}}
+    (tmp_path / "artifacts" / "artifact" / "evaluation" / "performance.json").write_text(json.dumps(performance))
     assert orchestrator.artifact_history(artifact["artifact_id"])["columns"] == ["epoch", "loss", "accuracy"]
     assert orchestrator.artifact_detail(artifact["artifact_id"])["architecture"]["available"]
     with TestClient(create_app(orchestrator)) as client:
         assert client.get(f"/v1/datasets/{dataset['dataset_id']}/detail").status_code == 200
         assert client.get(f"/v1/datasets/{dataset['dataset_id']}/previews/{previews['items'][0]['item_id']}").headers["content-type"] == "image/jpeg"
         assert client.get(f"/v1/artifacts/{artifact['artifact_id']}/history").json()["rows"][1]["accuracy"] == 0.9
+        detail_payload = client.get(f"/v1/artifacts/{artifact['artifact_id']}/detail").json()
+        assert detail_payload["performance"] == performance
+        assert detail_payload["latest_training_epoch"] == {"epoch": 1, "loss": 0.5, "accuracy": 0.9}
 
 
 def test_model_catalog_tags_and_versioned_v2_drafts(tmp_path):
+    from oracle_builder.data.sqlite_dataset import create_synthetic_classification
+
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = workspace / "source.toml"
@@ -691,6 +698,19 @@ def test_model_catalog_tags_and_versioned_v2_drafts(tmp_path):
     assert orchestrator.artifact_catalog_query(filters={"artifact_size_bytes": {"gte": 1}}, sort="artifact_size_bytes")["total"] == 1
     assert orchestrator.artifact_detail(artifact["artifact_id"])["facts"]["macro_f1"] == 0.81
     assert {"stem_size", "artifact_size_bytes", "epochs", "parameter_count", "accuracy", "created_at"} <= {field["key"] for field in orchestrator.artifact_filter_schema()["fields"]}
+
+    dataset_path = orchestrator.datasets_root / "samples.sqlite"
+    create_synthetic_classification(dataset_path, n=4, shape=(8, 8, 1), classes=2)
+    dataset = orchestrator.ingest_dataset(dataset_path)
+    with orchestrator._connection() as db:
+        db.execute("UPDATE datasets SET name='Arctic samples' WHERE dataset_id=?", (dataset["dataset_id"],))
+        db.execute("UPDATE artifact_facts SET training_set=? WHERE artifact_id=?", (dataset["dataset_id"], artifact["artifact_id"]))
+    schema = {field["key"]: field for field in orchestrator.artifact_filter_schema()["fields"]}
+    assert schema["training_set"]["options"] == [{"value": dataset["dataset_id"], "label": "Arctic samples"}]
+    assert schema["tag"]["options"] == [{"value": "baseline", "label": "baseline"}, {"value": "reviewed", "label": "reviewed"}]
+    assert orchestrator.artifact_catalog_query(filters={"search": "ARCTIC reviewed", "classifier_type": "linear"})["total"] == 1
+    assert orchestrator.artifact_catalog_query(filters={"search": "ARCTIC reviewed", "classifier_type": "other"})["total"] == 0
+    assert orchestrator.artifact_catalog_query(filters={"search": "%"})["total"] == 0
 
     draft = orchestrator.create_model_draft(name="V2 baseline")
     assert draft["architecture"]["version"] == 2

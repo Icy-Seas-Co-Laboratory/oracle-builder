@@ -89,3 +89,24 @@ save_predictions = false
                                     artifact_id=manifest["artifact_id"], run_id=manifest["run_id"])
     assert state["pretraining_completed"] is True
     assert state["pretraining_handoff"]["source_artifact_id"] == source_id
+
+    original_split = json.loads((imported / "protocol" / "splits.json").read_text())["fingerprint_sha256"]
+    from oracle_builder.saving.load_test import _load_keras_model
+
+    old_model = _load_keras_model(imported / state["model_path"], compile=True)
+    old_iterations = int(old_model.optimizer.iterations.numpy())
+    assert run_training(TrainingRequest(
+        resume=str(imported), input=str(database), segment_start_epoch=1,
+        segment_stop_epoch=2, resume_batch_size=1,
+    )) == 0
+    resolved = read_run_config(imported)
+    assert resolved["data"]["batch_size"] == 1
+    updated = validate_recovery_state(imported, resolved, artifact_id=manifest["artifact_id"], run_id=manifest["run_id"])
+    assert updated["completed_epoch"] == 2
+    new_model = _load_keras_model(imported / updated["model_path"], compile=True)
+    assert int(new_model.optimizer.iterations.numpy()) == old_iterations + 4
+    assert json.loads((imported / "protocol" / "splits.json").read_text())["fingerprint_sha256"] == original_split
+    result = json.loads((imported / "segment-result.json").read_text())
+    assert result["batch_retune"] == {
+        "previous_batch_size": 2, "batch_size": 1, "completed_epoch": 1, "reason": "worker_vram",
+    }

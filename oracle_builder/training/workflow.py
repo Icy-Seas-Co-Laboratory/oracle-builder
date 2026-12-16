@@ -111,6 +111,7 @@ def _run_training(request: TrainingRequest) -> int:
         pretraining_source_artifact_id=request.pretraining_source_artifact_id,
     )
     resume_state = None
+    batch_retune = None
     is_resume = bool(args.resume)
     is_segment = bool(
         args.finalize_only
@@ -194,6 +195,21 @@ def _run_training(request: TrainingRequest) -> int:
                     "Segment start cursor does not match the committed checkpoint "
                     f"({args.segment_start_epoch} requested, {recovered_epoch} committed)"
                 )
+        if request.resume_batch_size is not None:
+            previous_batch = config["data"]["batch_size"]
+            if (resume_state.get("cursor") is not None
+                    or config.get("classification", {}).get("stratification", {}).get("enabled")
+                    or request.resume_batch_size >= previous_batch):
+                raise ValueError("Batch retuning requires a smaller batch at a non-stratified epoch boundary")
+            batch_retune = {
+                "previous_batch_size": previous_batch,
+                "batch_size": request.resume_batch_size,
+                "completed_epoch": int(resume_state["completed_epoch"]),
+                "reason": "worker_vram",
+            }
+            # The original config has already authenticated the recovery snapshot.
+            # Keep its model, optimizer, callback state and pinned split.
+            config["data"]["batch_size"] = request.resume_batch_size
         if manifest["lifecycle"] == "sealed":
             reopen_run_artifact(run_dir, reason="resume from validated recovery snapshot")
         update_run_artifact(run_dir, status="running")
@@ -772,6 +788,13 @@ def _run_training(request: TrainingRequest) -> int:
                 validate_recovery_state,
             )
 
+            if batch_retune:
+                checkpoint_epoch = json.loads(layout.recovery_state.read_text(encoding="utf-8"))["completed_epoch"]
+                if checkpoint_epoch == batch_retune["completed_epoch"]:
+                    # A pause before the first completed epoch leaves the old
+                    # snapshot authoritative, including its original batch size.
+                    config["data"]["batch_size"] = batch_retune["previous_batch_size"]
+                    batch_retune = None
             state = validate_recovery_state(
                 run_dir, config,
                 artifact_id=config["artifact"]["artifact_id"], run_id=run_id,
@@ -792,6 +815,9 @@ def _run_training(request: TrainingRequest) -> int:
                 "interrupted": decision.command in {"pause", "yield", "stop", "restart"},
                 "command": decision.command,
             }
+            if batch_retune:
+                result["batch_retune"] = batch_retune
+                write_run_config(run_dir, config)
             if isinstance(state.get("cursor"), dict):
                 result["cursor"].update({
                     key: value for key, value in state["cursor"].items()
