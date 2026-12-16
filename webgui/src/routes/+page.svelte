@@ -34,15 +34,15 @@
 	let serverLogsLoading = false;
 	let serverLogsError = '';
 
-	const pageMeta: { id: Page; number: string; title: string; detail: string }[] = [
-		{ id: 'models', number: '01', title: 'Model Runs', detail: 'Catalog & inspect' },
-		{ id: 'comparison', number: '02', title: 'Comparison', detail: 'Compare evidence' },
-		{ id: 'datasets', number: '03', title: 'Training Sets', detail: 'Browse sources' },
-		{ id: 'construction', number: '04', title: 'Construction', detail: 'Compose a model' },
-		{ id: 'queue', number: '05', title: 'Queue', detail: 'Validate & schedule' },
-		{ id: 'workers', number: '06', title: 'Workers', detail: 'Remote execution fleet' },
-		{ id: 'dashboard', number: '07', title: 'Live Dashboard', detail: 'Watch jobs & workers' },
-		{ id: 'operations', number: '08', title: 'Operations', detail: 'Demo health & recovery' }
+	const pageMeta: { id: Page; title: string }[] = [
+		{ id: 'models', title: 'Model Runs' },
+		{ id: 'comparison', title: 'Comparison' },
+		{ id: 'datasets', title: 'Training Sets' },
+		{ id: 'construction', title: 'Construction' },
+		{ id: 'queue', title: 'Queue' },
+		{ id: 'workers', title: 'Workers' },
+		{ id: 'dashboard', title: 'Live Dashboard' },
+		{ id: 'operations', title: 'Operations' }
 	];
 	const navigationGroups: { label: string; pages: Page[] }[] = [
 		{ label: 'PREPARE', pages: ['datasets'] },
@@ -124,6 +124,7 @@
 
 	onMount(() => {
 		const removeDesktopDownloadInterception = installDesktopDownloadInterception();
+		if (window.location.hash === '#comparison') comparisonIds = new URLSearchParams(window.location.search).getAll('artifact');
 		syncPageFromLocation();
 		coordinator = new OperationalRefreshCoordinator(
 			(signal, reason) => refresh(!(reason === 'initial' || reason === 'manual'), signal, reason),
@@ -141,17 +142,17 @@
 	});
 </script>
 
-<svelte:head><title>{pageMeta.find((page) => page.id === activePage)?.title ?? 'Workspace'} · Oracle Builder</title><meta name="description" content="A scientific workspace for model evidence, data, and reproducible training." /></svelte:head>
+<svelte:head><title>{pageMeta.find((page) => page.id === activePage)?.title ?? 'Workspace'} · Oracle Builder</title></svelte:head>
 
 <div class="app-shell">
 	<aside class="app-sidebar">
-		<button class="brand" on:click={() => navigate('models')} aria-label="Oracle Builder home"><img class="brand-mark" src={asset('/brand/oracle-builder-mark.webp')} alt="" /><span><strong>Oracle Builder</strong><small>Scientific model workspace</small></span></button>
-		<div class="sidebar-group"><nav class="workflow-nav" aria-label="Primary navigation">{#each navigationGroups as group}<p class="nav-label">{group.label}</p>{#each group.pages as pageId}{@const page = pageMeta.find((item) => item.id === pageId)!}<button class:active={activePage === page.id} on:click={() => navigate(page.id)}><span class="nav-step">{page.number}</span><span><strong>{page.title}</strong><small>{page.detail}</small></span>{#if page.id === 'models' && artifacts.length}<i>{artifacts.length}</i>{:else if page.id === 'queue' && activeJobCount}<i>{activeJobCount}</i>{/if}</button>{/each}{/each}</nav></div>
+		<button class="brand" on:click={() => navigate('models')} aria-label="Oracle Builder home"><img class="brand-mark" src={asset('/brand/oracle-builder-mark.webp')} alt="" /><strong>Oracle Builder</strong></button>
+		<div class="sidebar-group"><nav class="workflow-nav" aria-label="Primary navigation">{#each navigationGroups as group}<p class="nav-label">{group.label}</p>{#each group.pages as pageId}{@const page = pageMeta.find((item) => item.id === pageId)!}<button class:active={activePage === page.id} on:click={() => navigate(page.id)}><strong>{page.title}</strong>{#if page.id === 'models' && artifacts.length}<i>{artifacts.length}</i>{:else if page.id === 'queue' && activeJobCount}<i>{activeJobCount}</i>{/if}</button>{/each}{/each}</nav></div>
 		<div class="sidebar-context"><p class="nav-label">SYSTEM</p><dl><div><dt>Models</dt><dd>{artifacts.length}</dd></div><div><dt>Frozen data</dt><dd>{datasets.filter((dataset) => dataset.lifecycle === 'frozen').length}</dd></div><div><dt>Active jobs</dt><dd>{activeJobCount}</dd></div></dl></div>
 		<div class="sidebar-bottom"><div class="side-foot"><span class:offline={!serviceReady} class="pulse"></span>{loading ? 'Updating workspace…' : serviceReady ? 'Control plane connected' : 'Control plane unavailable'}<button class="server-logs-button" on:click={openServerLogs}>Service logs</button></div></div>
 	</aside>
 	<div class="app-frame">
-		<header class="topbar"><div><p class="eyebrow">{pageMeta.find((page) => page.id === activePage)?.number} · {pageMeta.find((page) => page.id === activePage)?.title}</p><h1>{pageMeta.find((page) => page.id === activePage)?.detail}</h1></div><div class="topbar-actions"><span class="computer-pill" title={`Computer: ${computerName || 'Unavailable'}`}><span>Computer</span><strong>{computerName || 'Unavailable'}</strong></span><span class:online={serviceReady} class="system-pill"><i></i>{loading ? 'Connecting…' : serviceReady ? 'Orchestrator ready' : 'Orchestrator unavailable'}</span><button class="quiet-button" on:click={() => void coordinator?.trigger('manual', true)} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button></div></header>
+		<header class="topbar compact-topbar"><div><h1>{pageMeta.find((page) => page.id === activePage)?.title}</h1></div><div class="topbar-actions"><span class="computer-pill" title={`Computer: ${computerName || 'Unavailable'}`}><span>Computer</span><strong>{computerName || 'Unavailable'}</strong></span><span class:online={serviceReady} class="system-pill"><i></i>{loading ? 'Connecting…' : serviceReady ? 'Orchestrator ready' : 'Orchestrator unavailable'}</span><button class="quiet-button" on:click={() => void coordinator?.trigger('manual', true)} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button></div></header>
 		<main class="workspace">
 			{#if refreshFailure}<TransientBanner message={refreshFailure} title="Refresh interrupted" tone="error" ondismiss={() => refreshFailure = ''} />{/if}
 			{#if failure}<TransientBanner message={failure} title="Action needed" tone="error" ondismiss={() => failure = ''} />{/if}
@@ -171,3 +172,10 @@
 <DesktopDownloadShelf />
 
 {#if serverLogsOpen}<div class="server-logs-backdrop" role="presentation" on:click={(event) => event.target === event.currentTarget && (serverLogsOpen = false)}><div class="server-logs-modal" role="dialog" aria-modal="true" aria-labelledby="server-logs-title" tabindex="-1"><header><div><p class="eyebrow">CONTROL PLANE HEALTH</p><h2 id="server-logs-title">Oracle Builder service logs</h2><p>Bounded operational logs from the Orchestrator and Web GUI.</p></div><div><button class="secondary small" disabled={serverLogsLoading} on:click={loadServerLogs}>{serverLogsLoading ? 'Refreshing…' : 'Refresh'}</button><button class="icon-button" aria-label="Close server logs" on:click={() => serverLogsOpen = false}>×</button></div></header>{#if serverLogsLoading && !serverLogs.length}<p class="empty">Loading service logs…</p>{:else if serverLogsError}<p class="server-logs-error">{serverLogsError}</p>{:else}<div class="server-log-grid">{#each serverLogs as log}<article><header><div><h3>{String(log.name ?? log.service ?? 'Service')}</h3><small>{log.available ? `${String(log.line_count ?? 0)} recent lines · ${String(log.updated_at ?? 'timestamp unavailable')}` : 'Unavailable'}</small></div><span class:available={Boolean(log.available)}>{log.available ? 'Available' : 'Unavailable'}</span></header>{#if log.available}<pre>{String(log.text ?? '') || 'No log output yet.'}</pre>{:else}<p>{String(log.message ?? 'No log file was found for this service.')}</p>{/if}</article>{/each}</div>{/if}</div></div>{/if}
+
+<style>
+	.compact-topbar { min-height: 0; padding-block: .65rem; }
+	.compact-topbar h1 { margin: 0; font-size: 1.35rem; }
+	.workflow-nav button { grid-template-columns: minmax(0, 1fr) auto; min-height: 2rem; padding-block: .42rem; }
+	.brand { margin-bottom: .6rem; }
+</style>

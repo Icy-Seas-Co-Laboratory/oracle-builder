@@ -709,6 +709,7 @@ def test_model_catalog_tags_and_versioned_v2_drafts(tmp_path):
     assert schema["training_set"]["options"] == [{"value": dataset["dataset_id"], "label": "Arctic samples"}]
     assert schema["tag"]["options"] == [{"value": "baseline", "label": "baseline"}, {"value": "reviewed", "label": "reviewed"}]
     assert orchestrator.artifact_catalog_query(filters={"search": "ARCTIC reviewed", "classifier_type": "linear"})["total"] == 1
+    assert orchestrator.artifact_catalog_query(filters={"search": "arctic"})["artifacts"][0]["dataset_name"] == "Arctic samples"
     assert orchestrator.artifact_catalog_query(filters={"search": "ARCTIC reviewed", "classifier_type": "other"})["total"] == 0
     assert orchestrator.artifact_catalog_query(filters={"search": "%"})["total"] == 0
 

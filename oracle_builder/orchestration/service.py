@@ -6435,10 +6435,12 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         direction = "ASC" if order.lower() == "asc" else "DESC"
         offset, limit = max(0, int(offset)), min(max(1, int(limit)), 500)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        source = self._CATALOG_SOURCE + (self._CATALOG_DATASET_JOIN if "search" in filters else "")
+        searching = "search" in filters
+        source = self._CATALOG_SOURCE + (self._CATALOG_DATASET_JOIN if searching else "")
+        dataset_name = ",catalog_dataset.name AS dataset_name" if searching else ""
         with self._connection() as db:
             total = int(db.execute("SELECT COUNT(*)" + source + where, params).fetchone()[0])
-            rows = db.execute("SELECT artifacts.*,artifact_facts.training_set,artifact_facts.classifier_type,artifact_facts.stem_size,artifact_facts.macro_f1,artifact_facts.loss,artifact_facts.training_seconds,artifact_facts.facts_json" + source + where + f" ORDER BY {sort_column} {direction}, artifacts.artifact_id ASC LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+            rows = db.execute("SELECT artifacts.*,artifact_facts.training_set,artifact_facts.classifier_type,artifact_facts.stem_size,artifact_facts.macro_f1,artifact_facts.loss,artifact_facts.training_seconds,artifact_facts.facts_json" + dataset_name + source + where + f" ORDER BY {sort_column} {direction}, artifacts.artifact_id ASC LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
         values = []
         for row in rows:
             artifact = _row(row)
@@ -6446,7 +6448,11 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 facts = {**(artifact.get("facts") if isinstance(artifact.get("facts"), dict) else {}), **{key: artifact.get(key) for key in ("training_set", "classifier_type", "stem_size", "macro_f1", "loss", "training_seconds")}}
                 result = self._artifact_result(artifact)
                 facts = self._scoped_metric_facts(facts, result)
-                values.append({**result, **facts, "evaluation_head": result["evaluation_head"], "timing": self._artifact_runtime(artifact["artifact_id"]), "tags": self.tags_for_artifact(artifact["artifact_id"])})
+                values.append({
+                    **result, **facts, **({"dataset_name": artifact["dataset_name"]} if searching else {}),
+                    "evaluation_head": result["evaluation_head"], "timing": self._artifact_runtime(artifact["artifact_id"]),
+                    "tags": self.tags_for_artifact(artifact["artifact_id"]),
+                })
         return {"artifacts": values, "total": total, "offset": offset, "limit": limit, "sort": sort, "order": direction.lower()}
 
     def tags(self) -> list[dict[str, Any]]:

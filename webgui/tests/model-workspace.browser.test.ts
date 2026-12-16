@@ -101,9 +101,7 @@ it('switches model detail sections and replaces settings when changing architect
 		{ id: 'encoder', label: 'Convolutional encoder', config: { filter_count: 32 } }
 	] } });
 	vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
-	mounted.push(mount(ModelRunsView, { target: document.body }));
-	await vi.waitFor(() => expect(document.querySelector('.runs-table-wrap tbody tr')).toBeTruthy());
-	click(document.body, 'Details');
+	mounted.push(mount(ModelRunsView, { target: document.body, props: { inspectorOnly: true, focusArtifactId: artifact.artifact_id } }));
 	await vi.waitFor(() => expect(document.querySelector('.training-data')).toBeTruthy());
 	const inspector = document.querySelector<HTMLElement>('.model-inspector')!;
 	const sections = inspector.querySelector('.detail-tabs')!;
@@ -111,7 +109,6 @@ it('switches model detail sections and replaces settings when changing architect
 	expect(inspector.querySelector<HTMLElement>('.module-map')?.hidden).toBe(true);
 	expect(document.querySelector('dialog')).toBeNull();
 	expect(inspector.querySelector('.ssl-results')).toBeNull();
-	expect(document.querySelector<HTMLAnchorElement>('.inspection-page-link a')).toHaveProperty('pathname', '/models/artifact-1');
 
 	const writeText = vi.fn().mockResolvedValue(undefined);
 	Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
@@ -174,7 +171,8 @@ it('renders a focused inspector without the catalog for a shareable artifact rou
 	await vi.waitFor(() => expect(document.querySelector('.model-inspector')).toBeTruthy());
 	expect(document.querySelector('.runs-table-wrap')).toBeNull();
 	expect(document.querySelector('.model-inspector')?.textContent).toContain('Shared model');
-	expect(document.querySelector('.inspection-page-link')).toBeNull();
+	expect(document.querySelector('.model-inspector h1')?.textContent).toBe('Shared model');
+	expect(catalogMock.artifactCatalogQuery).not.toHaveBeenCalled();
 	expect(catalogMock.artifactDetail).toHaveBeenCalledWith(artifact.artifact_id);
 	Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
 	const copy = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
@@ -286,4 +284,48 @@ it('searches the entire catalog and combines search with dropdown and numeric fi
 	}));
 	click(document.body, 'Clear filters');
 	await vi.waitFor(() => expect(catalogMock.artifactCatalogQuery.mock.lastCall?.[0].filters).toEqual({ search: 'arctic reviewed' }));
+});
+
+
+it('finds models by dataset name when an older catalog searches dataset IDs only', async () => {
+	const artifact = { artifact_id: 'model-legacy', name: 'ResNet run', dataset_id: 'frozen-id' };
+	apiMock.datasets.mockResolvedValue({ datasets: [{ dataset_id: 'frozen-id', name: 'training_enhansed_subset' }] });
+	apiMock.pretrainingInitializations.mockResolvedValue({ initializations: [] });
+	catalogMock.artifactFilterSchema.mockResolvedValue({ fields: [] });
+	catalogMock.artifactCatalogQuery.mockImplementation(async ({ filters }) => {
+		if (filters.search) return { artifacts: [], total: 0 };
+		return { artifacts: [artifact], total: 1 };
+	});
+	mounted.push(mount(ModelRunsView, { target: document.body }));
+	await vi.waitFor(() => expect(document.querySelector('.runs-table-wrap tbody tr')).toBeTruthy());
+	const search = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+	search.value = 'enhansed';
+	search.dispatchEvent(new Event('input', { bubbles: true }));
+	await vi.waitFor(() => expect(catalogMock.artifactCatalogQuery.mock.lastCall?.[0]).toMatchObject({
+		offset: 0, filters: { dataset_id: ['frozen-id'] }
+	}));
+	await vi.waitFor(() => expect(document.querySelector('.runs-table-wrap tbody')?.textContent).toContain('ResNet run'));
+	const details = document.querySelector<HTMLAnchorElement>('.runs-table-wrap a')!;
+	expect(details.textContent).toContain('Details');
+	expect(details.pathname).toBe('/models/model-legacy');
+	expect(details.search).toBe('?search=enhansed');
+	expect(document.querySelector('.model-inspector')).toBeNull();
+});
+
+it('keeps the catalog visible while previewing a different model', async () => {
+	const artifacts = [
+		{ artifact_id: 'first', name: 'First classifier', architecture: 'resnet' },
+		{ artifact_id: 'second', name: 'Second classifier', architecture: 'simple_cnn' }
+	];
+	apiMock.datasets.mockResolvedValue({ datasets: [] });
+	apiMock.pretrainingInitializations.mockResolvedValue({ initializations: [] });
+	catalogMock.artifactFilterSchema.mockResolvedValue({ fields: [] });
+	catalogMock.artifactCatalogQuery.mockResolvedValue({ artifacts, total: 2 });
+	mounted.push(mount(ModelRunsView, { target: document.body }));
+	await vi.waitFor(() => expect(document.querySelector('#model-preview h2')?.textContent).toBe('First classifier'));
+	click(document.body, 'Second classifier');
+	await vi.waitFor(() => expect(document.querySelector('#model-preview h2')?.textContent).toBe('Second classifier'));
+	expect(document.querySelector('#model-preview a')?.getAttribute('href')).toBe('/models/second');
+	expect(document.querySelectorAll('.runs-table-wrap tbody tr')).toHaveLength(2);
+	expect(catalogMock.artifactDetail).not.toHaveBeenCalled();
 });

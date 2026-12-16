@@ -29,6 +29,14 @@ The old `/v1/models` resident HTTP inference API and `oracle-serve` push protoco
 path-based model import, and remote-job refresh API are retired. They must not
 be used by new scripts or deployments.
 
+## Model Runs
+
+Search the catalog by model name, architecture, training dataset, or tag. Use
+**Advanced filters** for field-specific conditions. Focus a row or click its
+model name to see the dataset and scores in the preview beneath the table.
+**Details** opens a shareable model page with evaluation, learning curves,
+architecture, and provenance.
+
 ## Inference
 
 Batch inference is supported through the Orchestrator API, `oracle inference`

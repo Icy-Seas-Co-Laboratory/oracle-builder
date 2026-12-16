@@ -704,7 +704,6 @@ tbody tr.selected { background: #eff6ff; }
    component-local styles predate the shared theme, so the selectors below are
    intentionally contextual: the operational UI remains visually consistent
    while those components retain their self-contained layout rules. */
-.workspace .runs-hero,
 .workspace .parameter-estimate,
 .workspace .training-plan {
 	padding: 1rem 1.1rem !important;
@@ -714,14 +713,11 @@ tbody tr.selected { background: #eff6ff; }
 	border-radius: 8px !important;
 	box-shadow: none !important;
 }
-.workspace .runs-hero h2,
 .workspace .parameter-estimate h2 { color: #f8fbff !important; }
-.workspace .runs-hero p,
 .workspace .parameter-estimate p,
 .workspace .parameter-estimate label,
 .workspace .training-plan span,
 .workspace .training-plan small { color: #b8c9e8 !important; }
-.workspace .run-count span { color: #bfdbfe !important; }
 .workspace .draft-rail > button { color: #334155 !important; background: #fff !important; border-color: #e1e7ef !important; border-radius: 6px !important; }
 .workspace .draft-rail > button.active,
 .workspace .draft-rail > button:hover { color: #1d4ed8 !important; background: #eff6ff !important; border-color: #bfdbfe !important; }
@@ -730,9 +726,6 @@ tbody tr.selected { background: #eff6ff; }
 .workspace .choice-tabs button.active { color: #1d4ed8 !important; background: #eff6ff !important; border-color: #93c5fd !important; }
 .workspace .training-summary { padding: .65rem !important; background: #f8fbff !important; border-color: #d9e7fb !important; border-radius: 6px !important; }
 
-.workspace .runs-toolbar,
-.workspace .selection-bar,
-.workspace .runs-table-wrap,
 .workspace .comparison-surface,
 .workspace .catalog-toolbar,
 .workspace .catalog-detail,
