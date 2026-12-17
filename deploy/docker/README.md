@@ -15,7 +15,7 @@ are replaceable.
 | --- | --- | --- |
 | Caddy | TLS, public routing | named Caddy certificate/config volumes |
 | Web GUI | UI and server-side authenticated `/api` proxy | none |
-| Orchestrator | API, SQLite, artifacts, leases, catalogs | `${ORACLE_DOCKER_DATA_ROOT}` |
+| Orchestrator | API, SQLite, artifacts, leases, catalogs, loopback resident inference | `${ORACLE_DOCKER_DATA_ROOT}` |
 | `oracle-worker` | pull-only training/inference compute | disposable scratch under the data root |
 
 The worker does not publish a port and no browser or CLI connects to it.
@@ -25,6 +25,13 @@ reach the Orchestrator at `http://orchestrator:8110`. Start this stack first.
 The Docker socket is mounted only into the Orchestrator because it owns the
 fixed-profile worker lifecycle. If that authority is unacceptable, remove the
 socket/profile mount and run workers from an external orchestrator instead.
+
+The Orchestrator container starts the private inference runtime on loopback and
+waits for its health endpoint before starting the public API. If either process
+exits, the container restart policy restarts both. The internal bearer token is
+generated at startup and stays inside the container. For a GPU deployment,
+attach a GPU to the Orchestrator and set `ORACLE_RESIDENT_REQUIRE_GPU=1` so the
+runtime fails startup if TensorFlow cannot see the device.
 
 ## 1. Prepare the host
 

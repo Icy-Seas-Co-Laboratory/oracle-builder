@@ -282,3 +282,24 @@ From the CLI, preview with `oracle job storage-retries` and pass the
 listed IDs to `oracle job retry-storage JOB_ID [JOB_ID ...]`.
 Deploy the orchestrator upgrade before upgrading workers so it can accept the
 typed failure completions.
+
+
+## Resident inference on GPU workers
+
+Launch one inference-capable pull worker per GPU and expose only that GPU to
+the worker container. Upgraded workers automatically offer resident inference
+when idle. They connect outbound to the Orchestrator, receive a leased model
+reference, and download it using the lease's artifact grant. Separate GPUs
+serve independent requests concurrently. If a compatible batch job is waiting,
+resident inference finishes its current request, unloads the model, and gives
+the worker back to the batch scheduler. A warm allocation also releases its
+GPU after an idle interval.
+
+Resident allocations appear on Workers in the lease list and count as active
+leases on Live Dashboard. The lease tracks the GPU and worker. It has no
+published artifact because the predictions are returned to the API caller.
+
+For Docker deployments with upgraded GPU workers, set
+`ORACLE_RESIDENT_FLEET_ONLY=1` on the Orchestrator so the built-in loopback
+runtime does not reserve a GPU alongside those workers. Keep the worker-side
+inference capability enabled in the pools that should serve resident requests.

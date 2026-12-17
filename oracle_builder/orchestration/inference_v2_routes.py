@@ -32,6 +32,9 @@ def register_inference_v2_routes(
     role_tokens_configured: bool,
 ) -> None:
     """Expose one public boundary; runtime URLs and file paths stay private."""
+    from oracle_builder.orchestration.resident_fleet import register_resident_workers
+
+    fleet = register_resident_workers(app, orchestrator)
     runtime_url = runtime_url.rstrip("/") if runtime_url else None
     if runtime_url:
         parsed_url = urlsplit(runtime_url)
@@ -71,6 +74,8 @@ def register_inference_v2_routes(
         return f"{runtime_url}/internal/v2/models/{artifact_id}:{action}"
 
     async def forward(artifact: dict[str, Any], action: str, payload: bytes | None = None, *, method: str = "POST") -> httpx.Response:
+        if fleet.slots or not runtime_url:
+            return await fleet.forward(artifact, action, payload)
         target = runtime_target(str(artifact["artifact_id"]), action)
         headers = {
             "Authorization": f"Bearer {runtime_token}",
@@ -191,7 +196,8 @@ def register_inference_v2_routes(
             return
         try:
             artifact = eligible(artifact_id, websocket.headers.get("x-artifact-fingerprint"))
-            runtime_target(artifact_id, "predict")
+            if not fleet.slots and runtime_url:
+                runtime_target(artifact_id, "predict")
         except HTTPException as exc:
             await websocket.close(code=1008 if exc.status_code < 500 else 1013, reason=str(exc.detail))
             return

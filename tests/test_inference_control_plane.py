@@ -213,3 +213,74 @@ def test_parallel_gpu_shards_claim_independently_and_join_once(tmp_path, cancel)
     merge = orch.acquire_next_worker_lease(**cpu)
     assert merge["work_unit"]["parameters"]["merge_item_ids"] == ["a", "b", "c"]
     assert orch.inference_run(run_id)["job_id"] == merge["work_unit"]["work_unit_id"]
+
+
+def test_resident_requests_use_two_gpu_leases_and_yield_to_batch(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    from oracle_data_contracts.inference_v2 import V2_NPZ_MEDIA_TYPE
+
+    orch, model_id, _ = _ready_orchestrator(tmp_path)
+    pool = orch.create_worker_pool(name="Resident GPUs", allowed_actions=["infer"])
+
+    def register(gpu):
+        return orch.register_worker(
+            pool_id=pool["pool_id"], name=gpu, registration_token=pool["registration_token"],
+            capabilities={"actions": ["infer"], "gpu_ids": [gpu], "resident_inference_v1": True},
+        )
+
+    gpu_workers = [register("GPU-first"), register("GPU-second")]
+
+    with TestClient(create_app(orch)) as client, ThreadPoolExecutor(max_workers=2) as requests, ExitStack() as sockets:
+        connections = [
+            sockets.enter_context(client.websocket_connect(
+                f"/v1/workers/{worker['worker_id']}/resident",
+                headers={"Authorization": f"Bearer {worker['worker_token']}"},
+            ))
+            for worker in gpu_workers
+        ]
+        url = f"/v2/inference/models/{model_id}"
+        first = requests.submit(client.get, url)
+        first_start = connections[0].receive_json()
+        assert first_start["type"] == "start"
+        assert first_start["model_ref"]["artifact_id"] == model_id
+
+        second = requests.submit(client.post, url + ":predict", content=b"fixture-input",
+                                 headers={"Content-Type": V2_NPZ_MEDIA_TYPE})
+        second_start = connections[1].receive_json()
+        assert second_start["type"] == "start"
+
+        leases = [lease for lease in orch.worker_leases() if lease["status"] == "active"]
+        assert {lease["gpu_id"] for lease in leases} == {"GPU-first", "GPU-second"}
+        assert all(lease["activity"] == "resident_inference" for lease in leases)
+        assert all(orch.job(lease["job_id"])["parameters"]["resident_inference"] for lease in leases)
+
+        for connection in connections:
+            connection.send_json({"type": "ready"})
+        assert connections[0].receive_json() == {"type": "request", "action": "describe", "payload": False}
+        assert connections[1].receive_json() == {"type": "request", "action": "predict", "payload": True}
+        assert connections[1].receive_bytes() == b"fixture-input"
+
+        run = orch.create_inference_run(
+            name="batch", model_artifact_id=model_id, dataset_id="dataset-1",
+            worker_pool_id=pool["pool_id"], resources={"gpu_count": 1},
+        )
+        orch.start_inference_run(run["inference_run_id"])
+        connections[0].send_json({"status": 200})
+        connections[0].send_bytes(b'{"capabilities":{"request_task":"classification"}}')
+        connections[1].send_json({"status": 200})
+        connections[1].send_bytes(b"fixture-output")
+        assert first.result(timeout=5).json()["capabilities"]["request_task"] == "classification"
+        predicted = second.result(timeout=5)
+        assert predicted.status_code == 200
+        assert predicted.headers["content-type"] == V2_NPZ_MEDIA_TYPE
+        assert predicted.content == b"fixture-output"
+
+        for connection in connections:
+            assert connection.receive_json()["type"] == "stop"
+            connection.send_json({"type": "stopped"})
+            assert connection.receive()["type"] == "websocket.close"
+        gpu = gpu_workers[0]
+        claimed = orch.acquire_next_worker_lease(worker_id=gpu["worker_id"], worker_token=gpu["worker_token"])
+        assert claimed["job_id"] == run["inference_run_id"]

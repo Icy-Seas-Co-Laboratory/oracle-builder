@@ -1934,7 +1934,14 @@ class PullWorkerLoop:
                 if lease is None:
                     if once:
                         break
-                    stop.wait(self.poll_interval_seconds)
+                    if self.capabilities.get("resident_inference_v1") and capacity.get("storage_ready", True):
+                        from oracle_builder.worker.resident_session import offer_resident_session
+
+                        self.runtime.close_resident_inference()
+                        if not offer_resident_session(self.runtime, credentials):
+                            stop.wait(self.poll_interval_seconds)
+                    else:
+                        stop.wait(self.poll_interval_seconds)
                     continue
                 try:
                     self.runtime.run_lease(worker_id=credentials.worker_id, worker_token=credentials.worker_token,

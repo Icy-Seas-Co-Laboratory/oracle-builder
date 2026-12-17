@@ -27,4 +27,5 @@ FROM base AS orchestrator
 # No Docker daemon runs in this container.
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --chmod=755 deploy/docker/orchestrator-entrypoint.sh /usr/local/bin/oracle-orchestrator-container
+COPY deploy/docker/orchestrator-supervisor.py /usr/local/bin/oracle-orchestrator-supervisor.py
 ENTRYPOINT ["/usr/local/bin/oracle-orchestrator-container"]

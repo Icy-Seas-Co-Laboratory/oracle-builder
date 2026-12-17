@@ -1,6 +1,6 @@
 [package]
 name = "oracle-builder-desktop"
-version = "0.4.1"
+version = "0.4.2"
 description = "Oracle Builder desktop application"
 authors = ["Oracle Builder contributors"]
 edition = "2021"

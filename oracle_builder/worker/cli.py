@@ -110,6 +110,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     capabilities["worker_control_v1"] = True
     if "infer" in registry.actions:
         capabilities["inference_shards_v1"] = True
+        gpu_ids = capabilities.get("gpu_ids", [])
+        if isinstance(gpu_ids, list) and len(gpu_ids) == 1 and gpu_ids[0] != "-1":
+            capabilities["resident_inference_v1"] = True
     capabilities["execution_instance_id"] = str(uuid.uuid4())
     if "train" in registry.actions:
         from oracle_builder import __version__

@@ -168,7 +168,7 @@
 	$: stats = [
 		{ kind: 'runs', title: 'Training runs', value: trainingJobs.length, note: `${verificationJobs.length} verifying separately`, accent: 'teal' },
 		{ kind: 'queue', title: 'Waiting for a worker', value: waitingJobs.length, note: `${readyRuns.length} verified · ready to start`, accent: 'amber' },
-		{ kind: 'workers', title: 'Workers in use', value: `${busyWorkers.length} / ${workers.length}`, note: `${activeLeases.length} active leases`, accent: 'blue' },
+		{ kind: 'workers', title: 'Workers in use', value: `${busyWorkers.length} / ${workers.length}`, note: `${activeLeases.length} active leases · ${activeLeases.filter((lease) => lease.activity === 'resident_inference').length} resident inference`, accent: 'blue' },
 		{ kind: 'alerts', title: 'Worker alerts', value: unavailableWorkers.length, note: unavailableWorkers.length ? 'Inspect heartbeat details' : 'No worker alerts reported', accent: unavailableWorkers.length ? 'red' : 'teal' }
 	];
 

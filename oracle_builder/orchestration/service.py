@@ -136,9 +136,10 @@ def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
 from oracle_builder.orchestration.worker_control import WorkerControlMixin
 from oracle_builder.orchestration.sequential import SequentialExecutionMixin
 from oracle_builder.orchestration.inference_sharding import InferenceShardingMixin
+from oracle_builder.orchestration.resident_leases import ResidentLeaseMixin
 
 
-class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardingMixin):
+class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardingMixin, ResidentLeaseMixin):
     """SQLite control plane for Oracle Builder artifacts and compute requests."""
 
     def __init__(
@@ -2661,6 +2662,12 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 require_runtime_admission=True,
             )
             self._expire_worker_leases_in_connection(db, _now())
+            if db.execute(
+                """SELECT 1 FROM worker_leases l JOIN jobs j USING(job_id) WHERE l.worker_id=?
+                   AND l.status='active' AND json_extract(j.parameters_json,'$.resident_inference')=1""",
+                (worker_id,),
+            ).fetchone():
+                return None
             if capabilities is not None:
                 if not isinstance(capabilities, dict):
                     raise ValueError("Worker capabilities must be an object")
@@ -4281,7 +4288,17 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
 
     def worker_leases(self, *, worker_id: str | None = None) -> list[dict[str, Any]]:
         with self._connection() as db:
-            rows = db.execute("SELECT l.*,a.attempt_id,a.ordinal AS generation FROM worker_leases l LEFT JOIN execution_attempts a ON a.lease_id=l.lease_id " + ("WHERE l.worker_id=? " if worker_id else "") + "ORDER BY l.created_at DESC", (worker_id,) if worker_id else ()).fetchall()
+            rows = db.execute(
+                """SELECT l.*,a.attempt_id,a.ordinal AS generation,
+                          CASE WHEN json_extract(j.parameters_json,'$.resident_inference')=1
+                               THEN 'resident_inference' END AS activity,
+                          CASE WHEN json_extract(j.parameters_json,'$.resident_inference')=1
+                               THEN json_extract(j.resources_json,'$.gpu_ids[0]') END AS gpu_id
+                   FROM worker_leases l LEFT JOIN execution_attempts a ON a.lease_id=l.lease_id
+                   LEFT JOIN jobs j ON j.job_id=l.job_id """
+                + ("WHERE l.worker_id=? " if worker_id else "") + "ORDER BY l.created_at DESC",
+                (worker_id,) if worker_id else (),
+            ).fetchall()
         return [self._worker_lease_public(row) for row in rows if row is not None]  # type: ignore[list-item]
 
     # Pull-worker lifecycle ---------------------------------------------
