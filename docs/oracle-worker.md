@@ -175,6 +175,21 @@ display name, allowed actions, and pool binding through
 `GET /v1/worker-deployment-profiles`. Launch requests supply the profile ID,
 pool ID, and worker name.
 
+## Manage workers and pools from the Web GUI
+
+Open **Workers** with an operator token on a secured Orchestrator.
+
+- **Worker deployments** starts and stops managed worker processes through
+  their configured node profiles. Stopping a deployment cancels automatic
+  restart. If a worker is busy, pause new work and wait for its leases to
+  finish before stopping the process to avoid interrupting the current job.
+- **Worker pools** pauses or resumes admission for an entire pool. Queued
+  work waits while admission is paused, and workers can finish their leases.
+- **Registered workers** pauses or resumes admission for a single worker,
+  including workers launched outside the Orchestrator. The process lifecycle
+  of an externally launched worker stays with its launcher. Resuming a pool
+  preserves the pause state of individual workers.
+
 ## Managed deployments
 
 The Orchestrator can own the desired lifecycle of fixed pull-worker profiles.
@@ -294,6 +309,12 @@ serve independent requests concurrently. If a compatible batch job is waiting,
 resident inference finishes its current request, unloads the model, and gives
 the worker back to the batch scheduler. A warm allocation also releases its
 GPU after an idle interval.
+
+An upgraded Orchestrator and worker can send one additional request for the
+same model while a prediction is active. The worker can receive and decode
+that request while the GPU is busy. The resident runtime controls model
+execution, and the worker returns both responses in request order. Older
+workers continue to receive one request at a time.
 
 Resident allocations appear on Workers in the lease list and count as active
 leases on Live Dashboard. The lease tracks the GPU and worker. It has no

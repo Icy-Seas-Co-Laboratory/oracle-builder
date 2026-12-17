@@ -14,6 +14,7 @@ from oracle_builder.classification.evidence import IdentityEvidenceIndex
 from oracle_builder.data.decoders import (
     prepare_classification_input,
 )
+from oracle_builder.inference.image_contract_v2 import classification_input_capabilities
 from oracle_builder.classification.metadata import enabled as auxiliary_features_enabled, vector as auxiliary_feature_vector
 from oracle_builder.classification.stratification import stratum_for_array
 from oracle_builder.data.sqlite_dataset import prepare_segmentation_input
@@ -681,6 +682,17 @@ class InferenceBundle:
 
     def _prepare_classification(self, item: InferenceItem) -> np.ndarray:
         raw = item.inputs["image"].values
+        capabilities = classification_input_capabilities(self.config)
+        missing = set(capabilities["required_inputs"]) - item.inputs.keys()
+        unexpected = item.inputs.keys() - set(capabilities["required_inputs"] + capabilities["optional_inputs"])
+        if missing:
+            raise ValueError(f"Artifact requires input(s): {', '.join(sorted(missing))}")
+        if unexpected:
+            raise ValueError(f"Artifact does not accept input(s): {', '.join(sorted(unexpected))}")
+        overrides = item.metadata.get("feature_values", {})
+        undeclared = overrides.keys() - {spec["name"] for spec in capabilities["auxiliary_inputs"]}
+        if undeclared:
+            raise ValueError(f"Artifact does not declare feature(s): {', '.join(sorted(undeclared))}")
         promotion = self.config.get("promotion", {})
         embedded_preprocessing = bool(
             promotion.get("preprocessing", {}).get("embedded", False)
@@ -693,7 +705,9 @@ class InferenceBundle:
                 prepared = prepared[..., None]
         else:
             prepared = prepare_classification_input(
-                raw, self.config["data"]["input_shape"], self.config
+                raw, self.config["data"]["input_shape"], self.config,
+                refined_mask=item.inputs["refined_mask"].values if "refined_mask" in item.inputs else None,
+                gradient=item.inputs["gradient"].values if "gradient" in item.inputs else None,
             )
         image = np.asarray(prepared)
         stratification = self.config.get("classification", {}).get("stratification", {})

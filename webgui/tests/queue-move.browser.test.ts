@@ -13,9 +13,15 @@ const apiMock = vi.hoisted(() => ({
 	pretrainingInitializations: vi.fn(),
 	workerDeploymentProfiles: vi.fn(),
 	workerDeployments: vi.fn(),
-	moveQueuedRun: vi.fn()
+	moveQueuedRun: vi.fn(),
+	setWorkerPoolAdmission: vi.fn(),
+	setWorkerAdmission: vi.fn(),
+	startWorkerDeployment: vi.fn(),
+	stopWorkerDeployment: vi.fn()
 }));
 vi.mock('$lib/api', () => ({ api: apiMock }));
+const confirmAction = vi.hoisted(() => vi.fn());
+vi.mock('$lib/confirm', () => ({ confirmAction }));
 
 import WorkerFleetView from '$lib/WorkerFleetView.svelte';
 
@@ -104,4 +110,58 @@ it('keeps the fleet table mounted and ignores background refresh events', async 
 	expect(document.body.textContent).not.toContain('Loading worker fleet');
 	finish({ workers: [] });
 	await tick();
+});
+
+it('pauses and resumes pool and worker admission and stops or starts a deployment', async () => {
+	const pool = { pool_id: 'gpu', name: 'GPU pool', enabled: 1, accepting_work: 1, allowed_actions: ['train'] };
+	const worker = { worker_id: 'worker', pool_id: 'gpu', name: 'GPU worker', state: 'leased',
+		accepting_work: 1, last_seen_at: new Date().toISOString() };
+	const deployment = { deployment_id: 'dep', pool_id: 'gpu', profile_id: 'node', name: 'GPU process',
+		state: 'running', desired_state: 'running' };
+	apiMock.workerPools.mockResolvedValue({ pools: [pool] });
+	apiMock.registeredWorkers.mockResolvedValue({ workers: [worker] });
+	apiMock.workerLeases.mockResolvedValue({ leases: [{ lease_id: 'lease', worker_id: 'worker', status: 'active' }] });
+	apiMock.queuedRuns.mockResolvedValue({ queued_runs: [] });
+	apiMock.workerDeploymentProfiles.mockResolvedValue({ profiles: [{ profile_id: 'node', actions: ['train'] }] });
+	apiMock.workerDeployments.mockResolvedValue({ deployments: [deployment] });
+	apiMock.setWorkerPoolAdmission.mockImplementation(async (_id, state: boolean) => ({ accepting_work: state }));
+	apiMock.setWorkerAdmission.mockImplementation(async (_id, state: boolean) => ({ accepting_work: state }));
+	apiMock.stopWorkerDeployment.mockImplementation(async () => {
+		const result = { ...deployment, state: 'stopped', desired_state: 'stopped' };
+		apiMock.workerDeployments.mockResolvedValue({ deployments: [result] });
+		return result;
+	});
+	apiMock.startWorkerDeployment.mockImplementation(async () => {
+		apiMock.workerDeployments.mockResolvedValue({ deployments: [deployment] });
+		return deployment;
+	});
+	confirmAction.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+	mounted.push(mount(WorkerFleetView, { target: document.body, props: { mode: 'workers' } }));
+	const button = (label: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+
+	await vi.waitFor(() => expect(button('Pause pool GPU pool')).toBeTruthy());
+	button('Pause pool GPU pool')!.click();
+	await vi.waitFor(() => expect(button('Resume pool GPU pool')).toBeTruthy());
+	expect(apiMock.setWorkerPoolAdmission).toHaveBeenCalledWith('gpu', false);
+	expect(document.body.textContent).toContain('Pool paused');
+
+	button('Pause worker GPU worker')!.click();
+	await vi.waitFor(() => expect(button('Resume worker GPU worker')).toBeTruthy());
+	expect(apiMock.setWorkerAdmission).toHaveBeenCalledWith('worker', false);
+	button('Resume pool GPU pool')!.click();
+	await vi.waitFor(() => expect(button('Pause pool GPU pool')).toBeTruthy());
+	expect(button('Resume worker GPU worker')).toBeTruthy();
+	button('Resume worker GPU worker')!.click();
+	await vi.waitFor(() => expect(button('Pause worker GPU worker')).toBeTruthy());
+
+	button('Stop GPU process')!.click();
+	await vi.waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
+	expect(apiMock.stopWorkerDeployment).not.toHaveBeenCalled();
+	await vi.waitFor(() => expect(button('Stop GPU process')?.disabled).toBe(false));
+	button('Stop GPU process')!.click();
+	await vi.waitFor(() => expect(button('Start GPU process')).toBeTruthy());
+	expect(apiMock.stopWorkerDeployment).toHaveBeenCalledWith('dep');
+	button('Start GPU process')!.click();
+	await vi.waitFor(() => expect(button('Stop GPU process')).toBeTruthy());
+	expect(apiMock.startWorkerDeployment).toHaveBeenCalledWith('dep');
 });

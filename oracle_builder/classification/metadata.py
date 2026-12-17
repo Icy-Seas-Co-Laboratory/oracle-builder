@@ -55,6 +55,8 @@ def validate_feature_specs(config: dict[str, Any]) -> None:
             raise ValueError(
                 "Auxiliary feature transform must be none, identity, log, log1p, sqrt, or inverse"
             )
+        if "unit" in spec and (not isinstance(spec["unit"], str) or not spec["unit"].strip()):
+            raise ValueError("Auxiliary feature unit must be a nonempty string")
         if str(spec.get("missing", "error")).lower() not in {"error", "mean", "zero"}:
             raise ValueError("Auxiliary feature missing must be error, mean, or zero")
 
@@ -77,6 +79,12 @@ def _nested(metadata: dict[str, Any], dotted_path: str) -> Any:
 
 def raw_value(spec: dict[str, Any], metadata: dict[str, Any], original_shape: Any) -> float:
     source = str(spec["source"])
+    overrides = metadata.get("feature_values", {})
+    if spec["name"] in overrides:
+        value = overrides[spec["name"]]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"Auxiliary feature {spec['name']!r} override is not a finite number")
+        return float(value)
     height, width = _original_hw(original_shape)
     if source == "roi.original_width_px":
         value = width
@@ -86,6 +94,8 @@ def raw_value(spec: dict[str, Any], metadata: dict[str, Any], original_shape: An
         value = height * width
     elif source == "roi.aspect_ratio":
         value = width / height
+    elif "feature_values" in metadata:
+        raise KeyError(source)
     else:
         value = _nested(metadata, source.removeprefix("metadata."))
     try:
@@ -151,6 +161,8 @@ def vector(config: dict[str, Any], metadata: dict[str, Any], original_shape: Any
         try:
             value = transform(raw_value(spec, metadata, original_shape), spec)
         except (KeyError, ValueError):
+            if spec["name"] in metadata.get("feature_values", {}):
+                raise
             missing = str(spec.get("missing", "error")).lower()
             if missing == "error":
                 raise

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 import numpy as np
 
+from oracle_builder.inference.image_contract_v2 import classification_input_capabilities
 from oracle_builder.artifacts import validate_run_artifact
 from oracle_builder.evaluation.segmentation_targets import CANDIDATE_DELTA, segmentation_target_mode
 from oracle_builder.inference.contracts import InferenceItem, InferenceResultSet
@@ -534,7 +535,7 @@ class ResidentInferenceRuntime:
         return {
             "model_task": task,
             "request_task": "classification",
-            "required_inputs": ["image"],
+            **classification_input_capabilities(bundle.config),
             "default_outputs": (
                 ["class_probabilities", "primary_decision", "diagnostics"]
                 if task == "classification" else ["embedding", "embedding_normalized"]

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 import numpy as np
+from oracle_data_contracts.inference_v2 import update_feature_input_hash
 
 
 INFERENCE_ITEM_SCHEMA = "oracle_builder.inference_item"
@@ -121,14 +122,15 @@ class InferenceItem:
         image: Any,
         *,
         candidate_mask: Any | None = None,
+        refined_mask: Any | None = None,
+        gradient: Any | None = None,
         item_id: str | None = None,
         request_id: str | None = None,
         source: SourceReference | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> "InferenceItem":
-        inputs = {"image": ArrayPayload(np.asarray(image))}
-        if candidate_mask is not None:
-            inputs["candidate_mask"] = ArrayPayload(np.asarray(candidate_mask))
+        arrays = {"image": image, "candidate_mask": candidate_mask, "refined_mask": refined_mask, "gradient": gradient}
+        inputs = {name: ArrayPayload(np.asarray(value)) for name, value in arrays.items() if value is not None}
         return cls(
             inputs=inputs,
             item_id=item_id or new_uuid(),
@@ -143,6 +145,7 @@ class InferenceItem:
         for role, payload in sorted(self.inputs.items()):
             digest.update(role.encode("utf-8"))
             digest.update(bytes.fromhex(payload.sha256 or ""))
+        update_feature_input_hash(digest, self.metadata)
         return digest.hexdigest()
 
     def to_dict(self, *, include_data: bool = True) -> dict[str, Any]:

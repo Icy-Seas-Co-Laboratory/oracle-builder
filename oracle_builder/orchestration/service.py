@@ -59,6 +59,7 @@ from oracle_builder.orchestration.lifecycle import (
     PullWorkerDeploymentProfile,
     PullWorkerLifecycleProvider,
     WorkerProvider,
+    WorkerStatus,
 )
 from oracle_builder.orchestration.storage import ArtifactStore, LocalArtifactStore
 from oracle_builder.orchestration.work_units import LocalPathWorkUnitAdapter, build_work_unit
@@ -118,6 +119,14 @@ def _serialized_output_completion(method):
         lease_id = str(uuid.UUID(kwargs["lease_id"]))
         lock_path = self._worker_output_upload_root() / f"lease-{lease_id}.lock"
         with self._worker_output_file_lock(lock_path):
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
+def _serialized_deployment_lifecycle(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._deployment_lifecycle_lock:
             return method(self, *args, **kwargs)
     return wrapped
 
@@ -234,6 +243,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             self.training_catalog_roots["uploads"] = uploaded_datasets
         connect(self.database).close()
         self._lease_sleep_lock = threading.Lock()
+        self._deployment_lifecycle_lock = threading.RLock()
         self._lease_last_wall = datetime.now(timezone.utc)
         self._lease_last_awake = awake_monotonic()
         self._operation_stop: threading.Event | None = None
@@ -2281,6 +2291,30 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 pool.pop("registration_token_sha256", None)
         return [pool for pool in result if pool is not None]
 
+    def set_worker_pool_admission(self, pool_id: str, *, accepting_work: bool) -> dict[str, Any]:
+        return self._set_fleet_admission("worker_pools", "pool_id", pool_id, accepting_work)
+
+    def set_worker_admission(self, worker_id: str, *, accepting_work: bool) -> dict[str, Any]:
+        return self._set_fleet_admission("registered_workers", "worker_id", worker_id, accepting_work)
+
+    def _set_fleet_admission(
+        self, table: str, id_column: str, identity: str, accepting_work: bool,
+    ) -> dict[str, Any]:
+        with self._connection() as db:
+            row = db.execute(
+                f"UPDATE {table} SET accepting_work=?, updated_at=? WHERE {id_column}=? "
+                f"RETURNING {id_column}, accepting_work, updated_at",
+                (int(accepting_work), _now(), identity),
+            ).fetchone()
+        if row is None:
+            raise KeyError(identity)
+        return {id_column: identity, "accepting_work": bool(row["accepting_work"]), "updated_at": row["updated_at"]}
+
+    @staticmethod
+    def _worker_accepts_work(db: sqlite3.Connection, worker: sqlite3.Row) -> bool:
+        pool = db.execute("SELECT accepting_work FROM worker_pools WHERE pool_id=?", (worker["pool_id"],)).fetchone()
+        return bool(worker["accepting_work"] and pool and pool["accepting_work"])
+
     def runtime_admission(self) -> dict[str, Any]:
         with self._connection() as db:
             row = db.execute("SELECT open,updated_at FROM runtime_admission_gate WHERE singleton=1").fetchone()
@@ -2408,10 +2442,16 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             self._require_runtime_admission_open(db)
         return worker
 
-    def authenticate_worker(self, *, worker_id: str, worker_token: str) -> dict[str, Any]:
+    def authenticate_worker(
+        self, *, worker_id: str, worker_token: str, require_work_admission: bool = False,
+    ) -> dict[str, Any]:
         """Authenticate a pull worker without exposing its stored credential."""
         with self._connection() as db:
-            worker = self._authenticate_registered_worker(db, worker_id, worker_token)
+            worker = self._authenticate_registered_worker(
+                db, worker_id, worker_token, require_runtime_admission=require_work_admission,
+            )
+            if require_work_admission and not self._worker_accepts_work(db, worker):
+                raise ValueError("Worker or pool is paused")
         result = _row(worker) or {}
         result.pop("auth_token_sha256", None)
         return result
@@ -2602,6 +2642,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 worker_token,
                 require_runtime_admission=True,
             )
+            if not self._worker_accepts_work(db, worker):
+                raise ValueError("Worker or pool is paused")
             job = db.execute("SELECT job_id,action,work_unit_json,worker_pool_id,status,storage_retry_at FROM jobs WHERE job_id=?", (work_unit_id,)).fetchone()
             if job is None or job["work_unit_json"] is None:
                 raise KeyError("Sealed work unit was not found")
@@ -2662,6 +2704,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 require_runtime_admission=True,
             )
             self._expire_worker_leases_in_connection(db, _now())
+            if not self._worker_accepts_work(db, worker):
+                db.execute("UPDATE registered_workers SET last_seen_at=? WHERE worker_id=?", (_now(), worker_id))
+                return None
             if db.execute(
                 """SELECT 1 FROM worker_leases l JOIN jobs j USING(job_id) WHERE l.worker_id=?
                    AND l.status='active' AND json_extract(j.parameters_json,'$.resident_inference')=1""",
@@ -4407,6 +4452,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             raise ValueError("worker deployment profile is assigned to a different pool")
         return profile.spec_for(str(deployment["deployment_id"]), str(deployment["name"]), str(deployment["pool_id"]))
 
+    @_serialized_deployment_lifecycle
     def start_worker_deployment(self, deployment_id: str, *, recovery: bool = False) -> dict[str, Any]:
         deployment = self._deployment(deployment_id)
         if deployment is None:
@@ -4449,6 +4495,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         self._record_deployment_event(deployment_id, "started", "Worker deployment started", self._worker_status_payload(status))
         return self._deployment(deployment_id)  # type: ignore[return-value]
 
+    @_serialized_deployment_lifecycle
     def stop_worker_deployment(self, deployment_id: str, *, timeout_seconds: float = 10.0) -> dict[str, Any]:
         deployment = self._deployment(deployment_id)
         if deployment is None:
@@ -4456,13 +4503,19 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         provider = self.deployment_providers.get(str(deployment["provider"]))
         if provider is None:
             raise RuntimeError("worker deployment provider is unavailable")
-        status = provider.stop(deployment_id, timeout_seconds=timeout_seconds)
+        try:
+            status = provider.stop(deployment_id, timeout_seconds=timeout_seconds)
+        except KeyError:
+            if provider.status(deployment_id) is not None:
+                raise
+            status = WorkerStatus(deployment_id, "stopped", None, deployment.get("endpoint"))
         now = _now()
         with self._connection() as db:
             db.execute("UPDATE worker_deployments SET desired_state='stopped',state=?,endpoint=?,error=NULL,restart_attempts=0,next_restart_at=NULL,last_started_at=NULL,last_reconciled_at=?,updated_at=? WHERE deployment_id=?", (status.state, status.endpoint, now, now, deployment_id))
         self._record_deployment_event(deployment_id, "stopped", "Worker deployment stopped", self._worker_status_payload(status))
         return self._deployment(deployment_id)  # type: ignore[return-value]
 
+    @_serialized_deployment_lifecycle
     def reconcile_worker_deployments(self) -> list[dict[str, Any]]:
         """Reconcile providers and retry desired-running deployments with backoff."""
         reconciled: list[dict[str, Any]] = []

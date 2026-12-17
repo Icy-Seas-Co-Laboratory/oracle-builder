@@ -156,3 +156,46 @@ def test_remote_worker_profile_is_listed_safely_and_launches_on_its_context(tmp_
     assert f"type=bind,src={remote_root / 'credentials'},dst=/oracle/credentials" in started
     assert "https://control.example/worker-api" in started
     assert "gpu_ids=GPU-remote" in started
+
+
+def test_fleet_admission_mutations_require_an_operator_token(tmp_path):
+    import hashlib
+
+    orchestrator, _ = _orchestrator(tmp_path)
+    pool = orchestrator.create_worker_pool(name="GPU", allowed_actions=["train"])
+    worker = orchestrator.register_worker(
+        pool_id=pool["pool_id"], name="pull worker", registration_token=pool["registration_token"],
+    )
+    operator = "operator-token"
+    app = create_app(orchestrator, role_tokens={"operator": hashlib.sha256(operator.encode()).hexdigest()})
+    with TestClient(app) as client:
+        for path in (f"/v1/worker-pools/{pool['pool_id']}/admission",
+                     f"/v1/worker-admission/{worker['worker_id']}"):
+            body = {"accepting_work": False}
+            assert client.post(path, json=body).status_code == 401
+            assert client.post(path, json=body, headers={
+                "Authorization": f"Bearer {worker['worker_token']}",
+            }).status_code == 401
+            response = client.post(path, json=body, headers={"Authorization": f"Bearer {operator}"})
+            assert response.status_code == 200
+            assert response.json()["accepting_work"] is False
+            assert not any("token" in key for key in response.json())
+    assert not orchestrator.worker_pool(pool["pool_id"])["accepting_work"]
+    assert not orchestrator.registered_worker(worker["worker_id"])["accepting_work"]
+
+
+def test_stop_cancels_restart_when_provider_has_no_instance(tmp_path):
+    orchestrator, provider = _orchestrator(tmp_path)
+    pool = orchestrator.create_worker_pool(name="GPU", allowed_actions=["train"])
+    deployment = orchestrator.create_worker_deployment(name="GPU one", pool_id=pool["pool_id"], profile_id="gpu")
+    identity = deployment["deployment_id"]
+    orchestrator.start_worker_deployment(identity)
+
+    def missing(worker_id, **_):
+        raise KeyError(worker_id)
+
+    provider.stop = missing
+    stopped = orchestrator.stop_worker_deployment(identity)
+    assert stopped["desired_state"] == "stopped"
+    orchestrator.reconcile_worker_deployments()
+    assert len(provider.started) == 1

@@ -32,7 +32,7 @@ class ResidentLeaseMixin:
             if worker is None or worker["state"] == "disabled":
                 return True
             pool = db.execute("SELECT * FROM worker_pools WHERE pool_id=?", (worker["pool_id"],)).fetchone()
-            if pool is None or not pool["enabled"]:
+            if pool is None or not pool["enabled"] or not pool["accepting_work"] or not worker["accepting_work"]:
                 return True
             actions = set(json.loads(pool["allowed_actions_json"]))
             rows = db.execute(
@@ -51,6 +51,8 @@ class ResidentLeaseMixin:
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             worker = self._authenticate_registered_worker(db, worker_id, worker_token, require_runtime_admission=True)
+            if not self._worker_accepts_work(db, worker):
+                raise ValueError("Worker or pool is paused")
             capabilities = json.loads(worker["capabilities_json"])
             gpu_id = resident_gpu({"capabilities": capabilities})
             actions = db.execute("SELECT allowed_actions_json FROM worker_pools WHERE pool_id=?", (worker["pool_id"],)).fetchone()

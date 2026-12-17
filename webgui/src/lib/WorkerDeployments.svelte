@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api, ApiRequestError, type RecordValue } from '$lib/api';
+	import { confirmAction } from '$lib/confirm';
 	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
 
 	export let pools: RecordValue[] = [];
@@ -78,6 +79,25 @@
 		}
 	}
 
+	async function stop(deployment: RecordValue) {
+		if (busy) return;
+		busy = true;
+		try {
+			if (!await confirmAction(`Stop ${String(deployment.name)}? Active work may need recovery. Pause new work and wait for active leases to finish if you want to drain the worker first.`, 'Stop worker')) return;
+			feedback = '';
+			launchError = '';
+			await api.stopWorkerDeployment(String(deployment.deployment_id));
+			feedback = `Stopped ${String(deployment.name)}.`;
+			onchanged(feedback);
+			await load();
+		} catch (cause) {
+			launchError = cause instanceof Error ? cause.message : 'Could not stop this worker.';
+			await load();
+		} finally {
+			busy = false;
+		}
+	}
+
 	onMount(() => {
 		void load();
 		return subscribeOperationalRefresh((reason) => { if (reason === 'manual' && !busy) void load(); });
@@ -86,7 +106,7 @@
 
 <section class="panel deployments">
 	<div class="panel-head">
-		<h2>Launch a worker</h2>
+		<h2>Worker deployments</h2>
 	</div>
 	{#if loadError}
 		<p class="deployment-error" role="alert">{loadError}</p>
@@ -137,7 +157,14 @@
 							<td>{pools.find((item) => item.pool_id === deployment.pool_id)?.name ?? deployment.pool_id}</td>
 							<td class="process-state">{deployment.state}<small>{deployment.error ?? ''}</small></td>
 							<td>{registration(deployment, workers)}</td>
-							<td>{#if deployment.state !== 'running' && configured}<button class="secondary small" disabled={busy} on:click={() => launch(deployment)}>Start</button>{:else}—{/if}</td>
+							<td>
+								{#if deployment.state === 'running' || deployment.desired_state === 'running'}
+									<button class="secondary small" disabled={busy} aria-label={`Stop ${deployment.name}`} on:click={() => stop(deployment)}>Stop</button>
+								{/if}
+								{#if deployment.state !== 'running' && configured}
+									<button class="secondary small" disabled={busy} aria-label={`Start ${deployment.name}`} on:click={() => launch(deployment)}>Start</button>
+								{:else if deployment.state !== 'running' && deployment.desired_state !== 'running'}—{/if}
+							</td>
 						</tr>
 					{/each}
 				</tbody>

@@ -292,6 +292,11 @@ class RuntimeAdmissionRequest(BaseModel):
     open: bool
 
 
+class FleetAdmissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    accepting_work: bool = Field(strict=True)
+
+
 class WorkerDeploymentRequest(BaseModel):
     """Profile reference only; paths, secrets, images and commands are server configuration."""
     model_config = ConfigDict(extra="forbid")
@@ -645,6 +650,21 @@ def create_app(
     @app.get("/v1/worker-pools/{pool_id}")
     def worker_pool(pool_id: str) -> dict[str, Any]:
         return required(orchestrator.worker_pool(pool_id), "Worker pool")
+
+    @app.post("/v1/worker-pools/{pool_id}/admission")
+    def set_worker_pool_admission(pool_id: str, body: FleetAdmissionRequest) -> dict[str, Any]:
+        try:
+            return orchestrator.set_worker_pool_admission(pool_id, accepting_work=body.accepting_work)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Worker pool was not found") from exc
+
+    # This is an operator route, outside the pull-worker credential namespace.
+    @app.post("/v1/worker-admission/{worker_id}")
+    def set_worker_admission(worker_id: str, body: FleetAdmissionRequest) -> dict[str, Any]:
+        try:
+            return orchestrator.set_worker_admission(worker_id, accepting_work=body.accepting_work)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Registered worker was not found") from exc
 
     @app.get("/v1/runtime-admission")
     def runtime_admission() -> dict[str, Any]:

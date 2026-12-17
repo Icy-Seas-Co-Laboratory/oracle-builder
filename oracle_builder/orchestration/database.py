@@ -265,6 +265,7 @@ CREATE TABLE IF NOT EXISTS managed_worker_events (
 CREATE TABLE IF NOT EXISTS worker_pools (
   pool_id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
   enabled INTEGER NOT NULL DEFAULT 1, allowed_actions_json TEXT NOT NULL,
+  accepting_work INTEGER NOT NULL DEFAULT 1 CHECK(accepting_work IN (0,1)),
   registration_token_sha256 TEXT NOT NULL, max_workers INTEGER,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
@@ -282,6 +283,7 @@ CREATE TABLE IF NOT EXISTS registered_workers (
   worker_id TEXT PRIMARY KEY, pool_id TEXT NOT NULL REFERENCES worker_pools(pool_id) ON DELETE CASCADE,
   name TEXT NOT NULL, endpoint TEXT, capabilities_json TEXT NOT NULL,
   auth_token_sha256 TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT,
+  accepting_work INTEGER NOT NULL DEFAULT 1 CHECK(accepting_work IN (0,1)),
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   UNIQUE(pool_id, name)
 );
@@ -512,6 +514,13 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
     for column, data_type in migrations.items():
         if column not in existing:
             connection.execute(f"ALTER TABLE jobs ADD COLUMN {column} {data_type}")
+    for table in ("worker_pools", "registered_workers"):
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        if "accepting_work" not in columns:
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN accepting_work INTEGER NOT NULL DEFAULT 1 "
+                "CHECK(accepting_work IN (0,1))"
+            )
     lease_columns = {row[1] for row in connection.execute("PRAGMA table_info(worker_leases)")}
     lease_migrations = {
         # The staging attempt is control-plane allocated and never supplied by

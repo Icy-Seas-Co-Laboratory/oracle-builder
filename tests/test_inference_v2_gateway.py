@@ -65,7 +65,9 @@ def test_resident_worker_keeps_model_between_polls_then_yields(monkeypatch):
         with client.websocket_connect("/v1/workers/worker/resident", headers={"Authorization": "Bearer token"}) as ws:
             first = executor.submit(client.post, "/predict")
             assert ws.receive_json()["type"] == "start"
-            ws.send_json({"type": "ready"})
+            # The worker can advertise lookahead even when the next request
+            # arrives only after this response has already been emitted.
+            ws.send_json({"type": "ready", "lookahead": True})
             assert ws.receive_json()["type"] == "request"
             ws.send_json({"status": 200})
             ws.send_bytes(b"first")
@@ -83,6 +85,51 @@ def test_resident_worker_keeps_model_between_polls_then_yields(monkeypatch):
             assert ws.receive_json()["type"] == "stop"
             ws.send_json({"type": "stopped"})
             assert finished.wait(timeout=2)
+
+
+def test_resident_worker_prepares_one_next_frame_while_current_frame_runs(monkeypatch):
+    """Lookahead transfers one frame early but preserves public result order."""
+    monkeypatch.setattr(resident_fleet, "_POLL_SECONDS", 0.02)
+    orchestrator = SimpleNamespace(
+        authenticate_worker=lambda **_: {"state": "idle", "capabilities": {
+            "resident_inference_v1": True, "actions": ["infer"], "gpu_ids": ["0"],
+        }},
+        resident_should_yield=lambda _: False,
+        resident_stop_requested=lambda _: False,
+        start_resident_lease=lambda **_: {
+            "lease": {"lease_id": "lease", "lease_token": "lease-token"}, "model_ref": {}, "gpu_id": "0",
+        },
+        resident_lease_ready=lambda _: None,
+        finish_resident_lease=lambda *args, **kwargs: None,
+    )
+    app = FastAPI()
+    fleet = resident_fleet.register_resident_workers(app, orchestrator)
+
+    @app.post("/predict")
+    async def predict():
+        return (await fleet.forward(ARTIFACT, "predict", b"frame")).content.decode()
+
+    with TestClient(app) as client, ThreadPoolExecutor(2) as executor:
+        with client.websocket_connect("/v1/workers/worker/resident", headers={"Authorization": "Bearer token"}) as ws:
+            first = executor.submit(client.post, "/predict")
+            assert ws.receive_json()["type"] == "start"
+            ws.send_json({"type": "ready", "lookahead": True})
+            assert ws.receive_json() == {"type": "request", "action": "predict", "payload": True}
+            assert ws.receive_bytes() == b"frame"
+
+            second = executor.submit(client.post, "/predict")
+            assert ws.receive_json() == {"type": "request", "action": "predict", "payload": True}
+            assert ws.receive_bytes() == b"frame"
+
+            # The staged response cannot be released before this first result.
+            ws.send_json({"type": "result", "status": 200})
+            ws.send_bytes(b"first")
+            assert first.result(timeout=2).json() == "first"
+            ws.send_json({"type": "result", "status": 200})
+            ws.send_bytes(b"second")
+            assert second.result(timeout=2).json() == "second"
+            assert ws.receive_json()["type"] == "stop"
+            ws.send_json({"type": "stopped"})
 
 
 class _Catalog:

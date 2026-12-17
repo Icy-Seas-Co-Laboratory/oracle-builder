@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ DEFAULT_MAX_ARRAY_BYTES = 128 * 1024 * 1024
 DEFAULT_MAX_TOTAL_ARRAY_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 MAX_CLIENT_OUTPUT_BYTES = 32 * 1024 * 1024
-_INPUTS = {"classification": frozenset({"image"}), "mask_refinement": frozenset({"image", "candidate_mask"})}
+_INPUTS = {"classification": frozenset({"image", "refined_mask", "gradient"}), "mask_refinement": frozenset({"image", "candidate_mask"})}
 _OUTPUTS = {
     "classification": frozenset({"class_probabilities", "primary_decision", "embedding", "embedding_normalized", "knn", "prototype_similarity", "secondary_heads", "cluster_evidence", "diagnostics"}),
     "mask_refinement": frozenset({"mask", "probability_map", "logits", "delta_mask", "delta_probability_map"}),
@@ -89,16 +90,43 @@ class InferenceItem:
         if not self.request_id: raise ValueError("request_id cannot be empty")
         if "image" not in self.inputs: raise ValueError("InferenceItem.inputs must contain an 'image' payload")
     @classmethod
-    def from_array(cls, image: Any, *, candidate_mask: Any | None = None, item_id: str | None = None, request_id: str | None = None, source: SourceReference | None = None, metadata: dict[str, Any] | None = None) -> "InferenceItem":
-        inputs = {"image": ArrayPayload(np.asarray(image))}
-        if candidate_mask is not None: inputs["candidate_mask"] = ArrayPayload(np.asarray(candidate_mask))
-        return cls(inputs=inputs, item_id=item_id or str(uuid.uuid4()), request_id=request_id or str(uuid.uuid4()), source=source, metadata=dict(metadata or {}))
+    def from_array(
+        cls, image: Any, *, candidate_mask: Any | None = None,
+        refined_mask: Any | None = None, gradient: Any | None = None,
+        item_id: str | None = None, request_id: str | None = None,
+        source: SourceReference | None = None, metadata: dict[str, Any] | None = None,
+    ) -> "InferenceItem":
+        arrays = {"image": image, "candidate_mask": candidate_mask, "refined_mask": refined_mask, "gradient": gradient}
+        inputs = {name: ArrayPayload(np.asarray(value)) for name, value in arrays.items() if value is not None}
+        return cls(
+            inputs=inputs, item_id=item_id or str(uuid.uuid4()),
+            request_id=request_id or str(uuid.uuid4()), source=source, metadata=dict(metadata or {}),
+        )
     @property
     def input_sha256(self) -> str:
         digest = hashlib.sha256()
         for role, payload in sorted(self.inputs.items()):
             digest.update(role.encode("utf-8")); digest.update(bytes.fromhex(payload.sha256 or ""))
+        update_feature_input_hash(digest, self.metadata)
         return digest.hexdigest()
+
+
+def update_feature_input_hash(digest: Any, metadata: dict[str, Any]) -> None:
+    """Attest the model-facing scalar overrides without changing legacy array hashes."""
+    if "feature_values" not in metadata:
+        return
+    values = metadata["feature_values"]
+    if not isinstance(values, dict) or any(
+        not isinstance(name, str) or not name.strip() or type(value) not in (int, float)
+        or (isinstance(value, float) and not math.isfinite(value))
+        or (isinstance(value, int) and value.bit_length() > 1023)
+        for name, value in values.items()
+    ):
+        raise V2InferenceTransportError("feature_values must map feature names to finite numeric scalars")
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    digest.update(b"\x00oracle-feature-values-v1\x00")
+    digest.update(encoded.encode("utf-8"))
+
 
 @dataclass(frozen=True)
 class V2ResponseOptions:
@@ -130,6 +158,10 @@ class V2InferenceRequest:
             if extra: raise V2InferenceTransportError(f"Unsupported {self.task} inputs: {', '.join(sorted(extra))}")
             if "image" not in item.inputs: raise V2InferenceTransportError("Every inference item requires an image input")
             _json_object(item.metadata, "item metadata")
+            if "feature_values" in item.metadata:
+                if self.task != "classification":
+                    raise V2InferenceTransportError("feature_values are supported only for classification")
+                update_feature_input_hash(hashlib.sha256(), item.metadata)
         self.response_options.resolved_outputs(self.task)
 
 def _validate_task(task: str) -> None:
@@ -171,19 +203,56 @@ def _checked_array(archive: Any, key: str, desc: dict[str, Any], *, max_array_by
     try: value = ArrayPayload(values, asset_id=str(desc["asset_id"]), media_type=str(desc.get("media_type", "application/x-npy")), sha256=str(desc["sha256"]))
     except (KeyError, TypeError, ValueError) as exc: raise V2InferenceTransportError(f"NPZ array {key!r} failed identity verification") from exc
     return value, remaining_total_bytes - values.nbytes
-def _encode_npz(manifest: dict[str, Any], arrays: dict[str, np.ndarray]) -> bytes:
-    buffer = io.BytesIO(); np.savez_compressed(buffer, manifest=_manifest_array(manifest), **arrays); return buffer.getvalue()
+def _encode_npz(
+    manifest: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+    *,
+    compression: int = zipfile.ZIP_DEFLATED,
+    compresslevel: int | None = None,
+) -> bytes:
+    """Encode a standard NPZ archive using an explicitly selected ZIP codec.
+
+    ``ZIP_STORED`` and ``ZIP_DEFLATED`` are both supported by NumPy's NPZ
+    reader.  Limiting this public encoder to those methods keeps the wire
+    format broadly compatible while allowing latency-sensitive callers to
+    avoid request-side DEFLATE work.
+    """
+    if compression not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
+        raise ValueError("NPZ compression must be ZIP_STORED or ZIP_DEFLATED")
+    if compresslevel is not None:
+        if compression != zipfile.ZIP_DEFLATED:
+            raise ValueError("compresslevel is only valid with ZIP_DEFLATED")
+        if isinstance(compresslevel, bool) or not isinstance(compresslevel, int) or not 0 <= compresslevel <= 9:
+            raise ValueError("DEFLATE compresslevel must be an integer between 0 and 9")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=compression, compresslevel=compresslevel) as archive:
+        for key, value in {"manifest": _manifest_array(manifest), **arrays}.items():
+            with archive.open(f"{key}.npy", "w") as member:
+                np.save(member, np.asarray(value), allow_pickle=False)
+    return buffer.getvalue()
 def _validate_limits(*limits: int) -> None:
     if any(not isinstance(value, int) or value < 1 for value in limits): raise ValueError("Transport byte limits must be positive integers")
 
-def encode_v2_inference_request(request: V2InferenceRequest) -> bytes:
+def encode_v2_inference_request(
+    request: V2InferenceRequest,
+    *,
+    compression: int = zipfile.ZIP_DEFLATED,
+    compresslevel: int | None = None,
+) -> bytes:
+    """Encode a V2 request as NPZ with an optional compatible ZIP setting.
+
+    The default is unchanged from :func:`numpy.savez_compressed`.  Clients may
+    use ``compression=zipfile.ZIP_STORED`` or low-level DEFLATE (for example,
+    ``compression=zipfile.ZIP_DEFLATED, compresslevel=1``) without changing
+    the V2 media type or schema.
+    """
     arrays: dict[str, np.ndarray] = {}; rows = []
     for index, item in enumerate(request.items):
         inputs = {}
         for role, payload in sorted(item.inputs.items()):
             key = f"item_{index}_{role}"; arrays[key] = np.asarray(payload.values); inputs[role] = _array_description(payload, key)
         rows.append({"item_id": item.item_id, "request_id": item.request_id, "source": item.source.to_dict() if item.source else None, "metadata": item.metadata, "input_sha256": item.input_sha256, "inputs": inputs})
-    return _encode_npz({"schema_name": V2_INFERENCE_REQUEST_SCHEMA, "schema_version": V2_INFERENCE_TRANSPORT_VERSION, "request_id": request.request_id, "task": request.task, "response_options": request.response_options.to_dict(request.task), "items": rows}, arrays)
+    return _encode_npz({"schema_name": V2_INFERENCE_REQUEST_SCHEMA, "schema_version": V2_INFERENCE_TRANSPORT_VERSION, "request_id": request.request_id, "task": request.task, "response_options": request.response_options.to_dict(request.task), "items": rows}, arrays, compression=compression, compresslevel=compresslevel)
 
 def decode_v2_inference_request(payload: bytes, *, max_payload_bytes: int = 256 * 1024 * 1024, max_items: int | None = None, max_array_bytes: int = DEFAULT_MAX_ARRAY_BYTES, max_total_array_bytes: int = DEFAULT_MAX_TOTAL_ARRAY_BYTES) -> V2InferenceRequest:
     _validate_limits(max_payload_bytes, max_array_bytes, max_total_array_bytes)

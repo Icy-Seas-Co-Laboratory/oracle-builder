@@ -64,6 +64,9 @@ def prepare_classification_input(
     array: Any,
     input_shape: list[int] | tuple[int, ...],
     config: dict[str, Any],
+    *,
+    refined_mask: np.ndarray | None = None,
+    gradient: np.ndarray | None = None,
 ) -> np.ndarray:
     target = tuple(int(value) for value in input_shape)
     if len(target) != 3:
@@ -84,7 +87,42 @@ def prepare_classification_input(
         channel_mode = {1: "grayscale", 3: "rgb", 4: "rgba"}.get(target[-1])
         if channel_mode is None:
             raise ValueError(f"Cannot infer channel mode for {target[-1]} channels")
-    image = _array_to_pil(np.asarray(array), channel_mode)
+    raw = np.asarray(array)
+    geometry_channels = {}
+    for role, value, is_binary in (
+        ("foreground_mask", refined_mask, True), ("gradient_magnitude", gradient, False),
+    ):
+        if value is None:
+            continue
+        if role not in derived_channels and not (is_binary and "foreground_distance" in derived_channels):
+            raise ValueError(f"The artifact does not use the supplied {role} channel")
+        plane = np.asarray(value)
+        if plane.shape != raw.shape[:2] or plane.dtype.kind not in "buif" or not np.isfinite(plane).all():
+            raise ValueError(f"{role} must be a finite 2D array aligned with the image")
+        if is_binary:
+            if not np.isin(plane, (0, 1, 255)).all():
+                raise ValueError("refined_mask must be binary")
+            plane = plane > 0
+        elif np.any((plane < 0) | (plane > 1)):
+            raise ValueError("gradient must be normalized to [0, 1]")
+        geometry_channels[role] = Image.fromarray(plane.astype("float32"))
+    image = _array_to_pil(raw, channel_mode)
+
+    def resize(size):
+        for role, channel in geometry_channels.items():
+            method = Image.Resampling.NEAREST if role == "foreground_mask" else interpolation
+            geometry_channels[role] = channel.resize(size, method)
+
+    def crop(box):
+        for role, channel in geometry_channels.items():
+            geometry_channels[role] = channel.crop(box)
+
+    def pad(anchor):
+        for role, channel in geometry_channels.items():
+            left, top = _anchored_offset(target_w, target_h, channel.width, channel.height, anchor)
+            padding = ((top, target_h - channel.height - top), (left, target_w - channel.width - left))
+            mode = "constant" if role == "foreground_mask" else str(settings.get("pad_mode", "constant")).lower()
+            geometry_channels[role] = Image.fromarray(np.pad(np.asarray(channel), padding, mode=mode))
     mode = settings.get("resize_mode", "fit_pad")
     interpolation = {
         "nearest": Image.Resampling.NEAREST,
@@ -100,6 +138,7 @@ def prepare_classification_input(
             )
     elif mode == "stretch":
         image = image.resize((target_w, target_h), interpolation)
+        resize((target_w, target_h))
     else:
         source_w, source_h = image.size
         fit_pad_modes = {
@@ -133,15 +172,19 @@ def prepare_classification_input(
             max(1, int(round(source_h * scale))),
         )
         image = image.resize(resized, interpolation)
+        resize(resized)
         if mode in {"fill_crop", "center_crop"}:
             anchor = "center" if mode == "center_crop" else settings.get("crop_anchor", "center")
             left, top = _anchored_offset(
                 image.width, image.height, target_w, target_h, anchor
             )
-            image = image.crop((left, top, left + target_w, top + target_h))
+            box = (left, top, left + target_w, top + target_h)
+            image = image.crop(box)
+            crop(box)
         elif mode in fit_pad_modes:
             anchor = "center" if mode in {"center_pad", "center_roi_pad"} else settings.get("pad_anchor", "center")
             image = _pad_image(image, target_w, target_h, settings, anchor=anchor)
+            pad(anchor)
     value = np.asarray(image)
     if value.ndim == 2:
         value = value[..., None]
@@ -154,7 +197,14 @@ def prepare_classification_input(
     if bool(settings.get("invert", False)):
         value = 1.0 - value
     if derived_channels:
-        value = derive_channels_numpy(value[..., :1], settings)
+        value = derive_channels_numpy(
+            value[..., :1], settings,
+            foreground_mask=np.asarray(geometry_channels["foreground_mask"]) if refined_mask is not None else None,
+        )
+        if gradient is not None:
+            value[..., channel_names.index("gradient_magnitude")] = np.clip(
+                np.asarray(geometry_channels["gradient_magnitude"]), 0.0, 1.0
+            )
     if value.shape != target:
         raise ValueError(
             f"Preprocessing produced {value.shape}; expected {target}."

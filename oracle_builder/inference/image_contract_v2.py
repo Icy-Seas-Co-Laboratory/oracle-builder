@@ -8,6 +8,8 @@ from typing import Any
 
 import numpy as np
 
+from oracle_builder.classification.metadata import fitted_specs
+from oracle_builder.data.channels import resolve_channel_names
 from oracle_builder.evaluation.segmentation_targets import CANDIDATE_DELTA, segmentation_target_mode
 from oracle_builder.inference.contracts import ArrayPayload
 
@@ -247,6 +249,30 @@ def image_output(
     }
 
 
+def classification_input_capabilities(config: dict[str, Any]) -> dict[str, Any]:
+    settings = config.get("preprocessing", {})
+    channels = resolve_channel_names(settings)
+    embedded = config.get("promotion", {}).get("preprocessing", {}).get("embedded", False)
+    uses_mask = not embedded and bool({"foreground_mask", "foreground_distance"}.intersection(channels))
+    mask_source = settings.get("foreground_mask_source", "intensity")
+    if mask_source not in {"intensity", "refined_mask"} or (mask_source == "refined_mask" and not uses_mask):
+        raise ValueError("foreground_mask_source must select an available intensity or refined-mask input")
+    required = ["image"]
+    optional = []
+    if uses_mask:
+        (required if mask_source == "refined_mask" else optional).append("refined_mask")
+    if not embedded and "gradient_magnitude" in channels:
+        optional.append("gradient")
+    return {
+        "required_inputs": required,
+        "optional_inputs": optional,
+        "auxiliary_inputs": [
+            {key: spec[key] for key in ("name", "source", "missing", "unit") if key in spec}
+            for spec in fitted_specs(config)
+        ],
+    }
+
+
 def capabilities_for_artifact(run_dir: str | Path, model_task: str) -> dict[str, Any]:
     """Read sanitized metadata from a previously verified artifact snapshot."""
     from oracle_builder.artifacts import read_run_config
@@ -305,7 +331,7 @@ def capabilities_for_artifact(run_dir: str | Path, model_task: str) -> dict[str,
         possible.discard("diagnostics")
     return {
         "model_task": task, "request_task": request_task,
-        "required_inputs": ["image"],
+        **classification_input_capabilities(config),
         "default_outputs": sorted(possible), "possible_outputs": sorted(possible),
         "input_shape": shape,
         "labels": sealed_label_catalog(root, task),

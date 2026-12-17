@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from types import SimpleNamespace
 
 import httpx
@@ -63,11 +65,47 @@ def offer_resident_session(runtime, credentials) -> bool:
             with connect(websocket_url, additional_headers={"Authorization": f"Bearer {credentials.worker_token}"},
                          open_timeout=5, close_timeout=2, max_size=_REQUEST_LIMIT, compression=None) as ws, (
                 httpx.Client(trust_env=False, timeout=120)
-            ) as client:
+            ) as client, ThreadPoolExecutor(max_workers=2, thread_name_prefix="resident-forward") as executor:
                 try:
+                    active = deque()
+
+                    def receive_body(command):
+                        body = ws.recv(timeout=10) if command.get("payload") else None
+                        if body is not None and not isinstance(body, bytes):
+                            raise ValueError("Resident request body must be binary")
+                        return body
+
+                    def forward(action, body):
+                        method = "GET" if action == "describe" else "POST"
+                        return client.request(
+                            method, f"http://127.0.0.1:{port}/internal/v2/models/{ref['artifact_id']}:{action}", content=body,
+                            headers={"Authorization": f"Bearer {token}", "X-Artifact-Fingerprint": ref["fingerprint_sha256"],
+                                     "Content-Type": V2_NPZ_MEDIA_TYPE},
+                        )
+
                     while True:
-                        command = json.loads(ws.recv(timeout=130))
+                        # Two bounded local HTTP requests may decode and
+                        # prepare concurrently, but the resident runtime's
+                        # prediction lane remains the sole model executor.
+                        # Emit only the FIFO head to preserve result order.
+                        if active and active[0].done():
+                            response = active.popleft().result()
+                            if len(response.content) > _REQUEST_LIMIT:
+                                raise ValueError("Resident response exceeds the transfer limit")
+                            ws.send(json.dumps({"type": "result", "status": response.status_code}))
+                            ws.send(response.content)
+                            continue
+                        try:
+                            command = json.loads(ws.recv(timeout=0.05 if active else 130))
+                        except TimeoutError:
+                            if not active:
+                                raise
+                            continue
                         if command["type"] == "stop":
+                            # A cancelled client request may already be in the
+                            # runtime lane. Drain accepted work before release.
+                            for future in active:
+                                future.result()
                             break
                         if command["type"] == "start":
                             if process is not None:
@@ -79,24 +117,14 @@ def offer_resident_session(runtime, credentials) -> bool:
                             )
                             process = _start_runtime(root, model_path, ref, token, command["gpu_id"])
                             port = _runtime_port(root, process, client)
-                            ws.send(json.dumps({"type": "ready"}))
+                            ws.send(json.dumps({"type": "ready", "lookahead": True}))
                         elif command["type"] == "request" and process is not None:
                             action = command["action"]
                             if action not in {"describe", "warm", "predict"}:
                                 raise ValueError("Unknown resident inference action")
-                            body = ws.recv(timeout=10) if command.get("payload") else None
-                            if body is not None and not isinstance(body, bytes):
-                                raise ValueError("Resident request body must be binary")
-                            method = "GET" if action == "describe" else "POST"
-                            response = client.request(
-                                method, f"http://127.0.0.1:{port}/internal/v2/models/{ref['artifact_id']}:{action}", content=body,
-                                headers={"Authorization": f"Bearer {token}", "X-Artifact-Fingerprint": ref["fingerprint_sha256"],
-                                         "Content-Type": V2_NPZ_MEDIA_TYPE},
-                            )
-                            if len(response.content) > _REQUEST_LIMIT:
-                                raise ValueError("Resident response exceeds the transfer limit")
-                            ws.send(json.dumps({"status": response.status_code}))
-                            ws.send(response.content)
+                            if len(active) >= 2:
+                                raise ValueError("Resident lookahead capacity is exhausted")
+                            active.append(executor.submit(forward, action, receive_body(command)))
                         else:
                             raise ValueError("Unknown resident inference command")
                 except Exception as exc:

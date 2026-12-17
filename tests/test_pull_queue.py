@@ -687,3 +687,29 @@ def test_worker_environment_change_invalidates_verified_batch(queue_setup, start
     orch.verify_queued_runs_for_pool(queued_run_ids=[queued['queued_run_id']])
     finish_verification(orch, worker)
     assert orch.queued_run(queued['queued_run_id'])['status'] == 'ready'
+
+
+def test_pool_and_worker_pause_preserve_active_lease_and_resume_independently(queue_setup):
+    orch, pool, worker, queue = queue_setup
+    credentials = {key: worker[key] for key in ("worker_id", "worker_token")}
+    first = queue(batch_size=4)
+    orch.verify_queued_runs_for_pool(queued_run_ids=[first["queued_run_id"]])
+    active = orch.acquire_next_worker_lease(**credentials)
+    assert active
+    lease_credentials = {key: active[key] for key in ("lease_id", "lease_token")}
+
+    orch.set_worker_pool_admission(pool["pool_id"], accepting_work=False)
+    with pytest.raises(ValueError, match="Worker or pool is paused"):
+        orch.authenticate_worker(**credentials, require_work_admission=True)
+    orch.acknowledge_worker_lease(**credentials, **lease_credentials)
+    assert orch.renew_worker_lease(**lease_credentials)["status"] == "active"
+    orch.complete_worker_lease(**credentials, **lease_credentials, success=False)
+    second = queue(batch_size=4)
+    orch.verify_queued_runs_for_pool(queued_run_ids=[second["queued_run_id"]])
+    assert orch.acquire_next_worker_lease(**credentials) is None
+
+    orch.set_worker_admission(worker["worker_id"], accepting_work=False)
+    orch.set_worker_pool_admission(pool["pool_id"], accepting_work=True)
+    assert orch.acquire_next_worker_lease(**credentials) is None
+    orch.set_worker_admission(worker["worker_id"], accepting_work=True)
+    assert orch.acquire_next_worker_lease(**credentials)

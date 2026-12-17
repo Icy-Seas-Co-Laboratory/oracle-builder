@@ -43,7 +43,7 @@ MAX_CLIENT_OUTPUT_BYTES = 32 * 1024 * 1024
 MAX_RESULT_ARRAY_BYTES = 256 * 1024 * 1024
 
 _INPUTS: dict[str, frozenset[str]] = {
-    "classification": frozenset({"image"}),
+    "classification": frozenset({"image", "refined_mask", "gradient"}),
     "mask_refinement": frozenset({"image", "candidate_mask"}),
 }
 _OUTPUTS: dict[str, frozenset[str]] = {

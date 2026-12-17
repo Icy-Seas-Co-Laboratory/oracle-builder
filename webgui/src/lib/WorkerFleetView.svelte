@@ -200,9 +200,35 @@
 		finally { queueAction = false; await load(); }
 	}
 	let pools: RecordValue[] = [];
+	let fleetAction = '';
+	let fleetFeedback = '';
+	let fleetError = '';
+
+	const acceptsWork = (row: RecordValue) => row.accepting_work !== false && row.accepting_work !== 0;
+
+	async function setAdmission(scope: 'pool' | 'worker', row: RecordValue) {
+		if (fleetAction) return;
+		const id = String(scope === 'pool' ? row.pool_id : row.worker_id);
+		const acceptingWork = !acceptsWork(row);
+		fleetAction = id;
+		fleetFeedback = '';
+		fleetError = '';
+		try {
+			if (scope === 'pool') {
+				const result = await api.setWorkerPoolAdmission(id, acceptingWork);
+				pools = pools.map((pool) => String(pool.pool_id) === id ? { ...pool, ...result } : pool);
+			} else {
+				const result = await api.setWorkerAdmission(id, acceptingWork);
+				workers = workers.map((worker) => String(worker.worker_id) === id ? { ...worker, ...result } : worker);
+			}
+			fleetFeedback = `${text(row.name)} ${acceptingWork ? 'can accept new work' : 'is paused for new work'}.`;
+		} catch (cause) {
+			fleetError = cause instanceof Error ? cause.message : 'Could not update work admission.';
+		} finally { fleetAction = ''; }
+	}
 	let workers: RecordValue[] = [];
 	let showPastWorkers = false;
-	let showPastPools = false;
+	let showPastPools = true;
 	let showOtherPoolChoices = false;
 	let leases: RecordValue[] = [];
 	let definitions: RecordValue[] = [];
@@ -255,7 +281,7 @@
 	};
 	const isCurrentWorker = (worker: RecordValue) => {
 		const seen = Date.parse(String(worker.last_seen_at ?? ''));
-		return worker.state !== 'offline' && Number.isFinite(seen) && Date.now() - seen < 60_000;
+		return worker.state !== 'offline' && worker.state !== 'disabled' && Number.isFinite(seen) && Date.now() - seen < 60_000;
 	};
 	const preferredPoolId = () => String(workers.find((worker) => isCurrentWorker(worker) && worker.state === 'idle' && actions(object(worker.capabilities).actions).includes('train'))?.pool_id
 		?? workers.find((worker) => isCurrentWorker(worker) && actions(object(worker.capabilities).actions).includes('train'))?.pool_id
@@ -263,14 +289,16 @@
 	const hasRecentCompatibleWorker = (run: RecordValue) => workers.some((worker) => {
 		const seen = Date.parse(String(worker.last_seen_at ?? ''));
 		const capabilities = object(worker.capabilities);
-		return isCurrentWorker(worker) && String(worker.pool_id) === String(run.worker_pool_id)
+		return isCurrentWorker(worker) && acceptsWork(worker) && String(worker.pool_id) === String(run.worker_pool_id)
 			&& Number.isFinite(seen) && Date.now() - seen < 90_000
 			&& actions(capabilities.actions).includes('train')
 			&& capabilities.training_verification_v1 === true
 			&& capabilities.work_unit_v2 === true
 			&& gpuCapacity(worker) >= Number(object(run.resources).gpu_count ?? 0);
 	});
-	const verificationWaitMessage = (run: RecordValue) => hasRecentCompatibleWorker(run)
+	const verificationWaitMessage = (run: RecordValue) => pools.some((pool) => pool.pool_id === run.worker_pool_id && !acceptsWork(pool))
+		? 'This pool is paused. Verification will wait until the pool resumes.'
+		: hasRecentCompatibleWorker(run)
 		? 'Waiting for or checking on a verification-capable worker.'
 		: `No active compatible worker in ${text(pools.find((pool) => String(pool.pool_id) === String(run.worker_pool_id))?.name, 'this pool')}. Restart a worker in this pool to continue verification.`;
 	const workerSummary = (worker: RecordValue) => {
@@ -287,11 +315,13 @@
 	$: displayedWorkers = showPastWorkers ? workers : activeWorkers;
 	$: currentPoolIds = new Set([
 		...activeWorkers.map((worker) => String(worker.pool_id)),
+		...pools.filter((pool) => !acceptsWork(pool)).map((pool) => String(pool.pool_id)),
 		...queuedRuns.filter((run) => ['pending_verification', 'verifying', 'ready', 'queued', 'running', 'paused', 'waiting_for_resources'].includes(String(run.status))).map((run) => String(run.worker_pool_id))
 	]);
 	$: currentPools = pools.filter((pool) => currentPoolIds.has(String(pool.pool_id)));
 	$: pastPools = pools.filter((pool) => !currentPoolIds.has(String(pool.pool_id)));
 	$: displayedPools = showPastPools ? pools : currentPools;
+	$: availableWorkers = activeWorkers.filter((worker) => acceptsWork(worker) && pools.some((pool) => pool.pool_id === worker.pool_id && acceptsWork(pool) && pool.enabled));
 	$: queuePools = [...pools].sort((left, right) => {
 		const rank = (pool: RecordValue) => activeWorkers.some((worker) => String(worker.pool_id) === String(pool.pool_id)) ? 2 : currentPoolIds.has(String(pool.pool_id)) ? 1 : 0;
 		return rank(right) - rank(left);
@@ -309,10 +339,12 @@
 	$: canSelectPretraining = sslEnabled && ['classification', 'segmentation'].includes(selectedTask);
 	$: selectedPoolWorkers = workers.filter((worker) => String(worker.pool_id) === selectedPoolId);
 	$: poolAllowsTraining = selectedPool?.enabled !== false && actions(selectedPool?.allowed_actions).includes('train');
-	$: trainingWorkers = selectedPoolWorkers.filter((worker) => isCurrentWorker(worker) && actions(object(worker.capabilities).actions).includes('train'));
+	$: trainingWorkers = selectedPoolWorkers.filter((worker) => isCurrentWorker(worker) && acceptsWork(worker) && actions(object(worker.capabilities).actions).includes('train'));
 	$: gpuWorkers = trainingWorkers.filter((worker) => gpuCapacity(worker) >= gpuCount && object(worker.capabilities).training_verification_v1 === true && object(worker.capabilities).work_unit_v2 === true);
 	$: selectedWorkerMessage = !selectedPool
 		? 'Choose a worker pool.'
+		: !acceptsWork(selectedPool)
+			? 'This pool is paused. Queued work will wait until it resumes.'
 		: !poolAllowsTraining
 			? 'This pool does not allow training work. Choose a pool whose allowed actions include train.'
 			: !trainingWorkers.length
@@ -340,7 +372,7 @@
 
 
 	async function load() {
-		if (loading) return;
+		if (loading || fleetAction) return;
 		loading = true;
 		loadError = '';
 		if (mode === 'queue' && !loaded) void loadPretrainingInitializations();
@@ -599,14 +631,17 @@
 {/if}
 
 {#if mode === 'workers'}
-	{#if !loaded}<p role="status">{loading ? 'Loading worker fleet…' : 'Worker fleet data is unavailable.'}</p>{:else}<section class="fleet-stats" aria-label="Pull worker fleet summary"><article><span>Current pools</span><strong>{currentPools.length}</strong></article><article><span>Available workers</span><strong>{activeWorkers.length}</strong></article><article><span>Active leases</span><strong>{activeLeases.length}</strong></article><article><span>Published outputs</span><strong>{publishedOutputs.length}</strong></article></section>
+	{#if !loaded}<p role="status">{loading ? 'Loading worker fleet…' : 'Worker fleet data is unavailable.'}</p>{:else}<section class="fleet-stats" aria-label="Pull worker fleet summary"><article><span>Current pools</span><strong>{currentPools.length}</strong></article><article><span>Workers accepting work</span><strong>{availableWorkers.length}</strong></article><article><span>Active leases</span><strong>{activeLeases.length}</strong></article><article><span>Published outputs</span><strong>{publishedOutputs.length}</strong></article></section>
 
-<section class="panel"><div class="panel-head"><div><h2>Worker pools</h2></div>{#if pastPools.length}<button class="secondary small" on:click={() => showPastPools = !showPastPools}>{showPastPools ? 'Hide' : 'Show'} {pastPools.length} past pool{pastPools.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedPools.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Pool</th><th>Allowed actions</th><th>Capacity</th><th>Workers</th><th>Created</th></tr></thead><tbody>{#each displayedPools as pool}<tr><td><strong>{text(pool.name)}</strong><small class="code">{text(pool.pool_id)}</small></td><td>{actions(pool.allowed_actions).join(', ') || '—'}</td><td>{pool.max_workers == null ? 'Unlimited' : text(pool.max_workers)}</td><td>{workerCountFor(pool.pool_id)}</td><td>{text(pool.created_at)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No current worker pools. Create a pool or show past pools to inspect older registrations.</p>{/if}</section>
+{#if fleetFeedback}<p role="status">{fleetFeedback}</p>{/if}
+{#if fleetError}<p class="inline-error" role="alert">{fleetError}</p>{/if}
+<section class="panel"><div class="panel-head"><div><h2>Worker pools</h2><p>Pause new work while active leases finish.</p></div>{#if pastPools.length}<button class="secondary small" on:click={() => showPastPools = !showPastPools}>{showPastPools ? 'Hide' : 'Show'} {pastPools.length} idle pool{pastPools.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedPools.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Pool</th><th>Allowed actions</th><th>Capacity</th><th>Workers</th><th>Admission</th><th>Actions</th></tr></thead><tbody>{#each displayedPools as pool}<tr><td><strong>{text(pool.name)}</strong><small class="code">{text(pool.pool_id)}</small></td><td>{actions(pool.allowed_actions).join(', ') || '—'}</td><td>{pool.max_workers == null ? 'Unlimited' : text(pool.max_workers)}</td><td>{workerCountFor(pool.pool_id)}</td><td>{!pool.enabled ? 'Disabled' : acceptsWork(pool) ? 'Accepting work' : 'Paused'}</td><td>{#if pool.enabled}<button class="secondary small" disabled={loading || Boolean(fleetAction)} aria-label={`${acceptsWork(pool) ? 'Pause' : 'Resume'} pool ${text(pool.name)}`} on:click={() => setAdmission('pool', pool)}>{acceptsWork(pool) ? 'Pause pool' : 'Resume pool'}</button>{/if}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No worker pools shown. Create a pool or show idle pools.</p>{/if}</section>
 
-<section class="panel"><div class="panel-head"><div><h2>Registered workers</h2></div>{#if pastWorkers.length}<button class="secondary small" on:click={() => showPastWorkers = !showPastWorkers}>{showPastWorkers ? 'Hide' : 'Show'} {pastWorkers.length} past worker{pastWorkers.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedWorkers.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Worker</th><th>Pool</th><th>State</th><th>What it can run</th><th>Last seen</th></tr></thead><tbody>{#each displayedWorkers as worker}<tr><td><strong>{text(worker.name)}</strong><small class="code">{text(worker.worker_id)}</small>{#if worker.endpoint}<small>{text(worker.endpoint)}</small>{/if}</td><td>{text(pools.find((pool) => String(pool.pool_id) === String(worker.pool_id))?.name, text(worker.pool_id))}</td><td><span class="status {text(worker.state)}">{text(worker.state)}</span>{#if activeLeases.some((lease) => lease.worker_id === worker.worker_id && lease.activity === 'resident_inference')}<small>Resident inference</small>{/if}</td><td>{workerSummary(worker)}</td><td>{text(worker.last_seen_at)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No worker is currently available. {pastWorkers.length ? 'Use Show past workers to inspect offline registrations.' : 'Start a worker to claim queued work.'}</p>{/if}</section>
+<section class="panel"><div class="panel-head"><div><h2>Registered workers</h2></div>{#if pastWorkers.length}<button class="secondary small" on:click={() => showPastWorkers = !showPastWorkers}>{showPastWorkers ? 'Hide' : 'Show'} {pastWorkers.length} past worker{pastWorkers.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedWorkers.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Worker</th><th>Pool</th><th>State</th><th>What it can run</th><th>Last seen</th><th>Actions</th></tr></thead><tbody>{#each displayedWorkers as worker}<tr><td><strong>{text(worker.name)}</strong><small class="code">{text(worker.worker_id)}</small>{#if worker.endpoint}<small>{text(worker.endpoint)}</small>{/if}</td><td>{text(pools.find((pool) => String(pool.pool_id) === String(worker.pool_id))?.name, text(worker.pool_id))}</td><td><span class="status {text(worker.state)}">{text(worker.state)}</span>{#if !acceptsWork(worker)}<small>Paused for new work</small>{:else if pools.some((pool) => pool.pool_id === worker.pool_id && !acceptsWork(pool))}<small>Pool paused</small>{/if}{#if activeLeases.some((lease) => lease.worker_id === worker.worker_id && lease.activity === 'resident_inference')}<small>Resident inference</small>{/if}</td><td>{workerSummary(worker)}</td><td>{text(worker.last_seen_at)}</td><td>{#if worker.state !== 'disabled'}<button class="secondary small" disabled={loading || Boolean(fleetAction)} aria-label={`${acceptsWork(worker) ? 'Pause' : 'Resume'} worker ${text(worker.name)}`} on:click={() => setAdmission('worker', worker)}>{acceptsWork(worker) ? 'Pause new work' : 'Resume work'}</button>{/if}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No worker is currently available. {pastWorkers.length ? 'Use Show past workers to inspect offline registrations.' : 'Start a worker to claim queued work.'}</p>{/if}</section>
 
-	<section class="panel"><div class="panel-head"><div><h2>Leases and outputs</h2></div></div>{#if leases.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Lease</th><th>Worker</th><th>Job</th><th>Status</th><th>Expires / released</th><th>Published output</th></tr></thead><tbody>{#each leases as lease}<tr><td><code>{text(lease.lease_id)}</code></td><td>{text(workers.find((worker) => String(worker.worker_id) === String(lease.worker_id))?.name, text(lease.worker_id))}</td><td>{#if lease.activity === 'resident_inference'}<strong>Resident inference</strong><small class="code">{text(lease.gpu_id)}</small>{/if}<code>{text(lease.job_id)}</code></td><td><span class="status {text(lease.status)}">{text(lease.status)}</span>{#if lease.outcome}<small>{text(lease.outcome)}</small>{/if}</td><td>{text(lease.released_at ?? lease.expires_at)}</td><td>{#if Object.keys(output(lease)).length}<strong>{text(output(lease).kind)}</strong><small class="code">{text(output(lease).artifact_id)} · rev {text(output(lease).revision)}</small>{:else}<small>Not published</small>{/if}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No durable pull-worker leases have been issued yet.</p>{/if}</section>{/if}
-	<WorkerDeployments {pools} {workers} {onchanged} />
+	{/if}
+	<WorkerDeployments {pools} {workers} onchanged={(message) => { onchanged(message); void load(); }} />
+	{#if loaded}<section class="panel"><div class="panel-head"><div><h2>Leases and outputs</h2></div></div>{#if leases.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Lease</th><th>Worker</th><th>Job</th><th>Status</th><th>Expires / released</th><th>Published output</th></tr></thead><tbody>{#each leases as lease}<tr><td><code>{text(lease.lease_id)}</code></td><td>{text(workers.find((worker) => String(worker.worker_id) === String(lease.worker_id))?.name, text(lease.worker_id))}</td><td>{#if lease.activity === 'resident_inference'}<strong>Resident inference</strong><small class="code">{text(lease.gpu_id)}</small>{/if}<code>{text(lease.job_id)}</code></td><td><span class="status {text(lease.status)}">{text(lease.status)}</span>{#if lease.outcome}<small>{text(lease.outcome)}</small>{/if}</td><td>{text(lease.released_at ?? lease.expires_at)}</td><td>{#if Object.keys(output(lease)).length}<strong>{text(output(lease).kind)}</strong><small class="code">{text(output(lease).artifact_id)} · rev {text(output(lease).revision)}</small>{:else}<small>Not published</small>{/if}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No durable pull-worker leases have been issued yet.</p>{/if}</section>{/if}
 {/if}
 
 

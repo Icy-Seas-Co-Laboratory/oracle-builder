@@ -274,3 +274,51 @@ def test_v2_decoder_rejects_missing_required_image_field():
     np.savez_compressed(rebuilt, **arrays)
     with pytest.raises(V2InferenceTransportError, match="missing required fields"):
         decode_v2_inference_result_set(rebuilt.getvalue())
+
+
+def test_classification_optional_channels_and_scalar_attestation():
+    from oracle_builder.inference.bundle import InferenceBundle
+    from oracle_builder.inference.image_contract_v2 import classification_input_capabilities
+
+    request_id = str(uuid.uuid4())
+    image = np.arange(6, dtype=np.uint8).reshape(2, 3) + 15
+    mask = np.array([[0, 255, 0], [255, 0, 0]], dtype=np.uint8)
+    gradient = np.full((2, 3), 0.25, dtype=np.float32)
+    item = InferenceItem.from_array(
+        image, refined_mask=mask, gradient=gradient,
+        request_id=request_id, metadata={"feature_values": {"depth": 30}},
+    )
+    config = {
+        "data": {"input_shape": [4, 6, 3]},
+        "preprocessing": {"channels": ["intensity", "gradient_magnitude", "foreground_mask"],
+                          "foreground_mask_source": "refined_mask", "resize_mode": "stretch"},
+        "model": {"auxiliary_features": [
+            {"name": "depth", "source": "metadata.telemetry.depth", "mean": 20, "scale": 5, "unit": "m"},
+            {"name": "area", "source": "roi.bounding_box_area_px", "standardize": False},
+        ]},
+    }
+    capabilities = classification_input_capabilities(config)
+    assert capabilities["required_inputs"] == ["image", "refined_mask"]
+    assert capabilities["optional_inputs"] == ["gradient"]
+    assert capabilities["auxiliary_inputs"][0]["unit"] == "m"
+    decoded = decode_v2_inference_request(
+        encode_v2_inference_request(V2InferenceRequest(request_id, "classification", [item]))
+    ).items[0]
+    assert decoded.input_sha256 == item.input_sha256
+    changed = InferenceItem(inputs=item.inputs, metadata={"feature_values": {"depth": 35}})
+    assert changed.input_sha256 != item.input_sha256
+
+    bundle = object.__new__(InferenceBundle)
+    bundle.config = config
+    prepared = bundle._prepare_classification(decoded)
+    assert prepared["image"].shape == (4, 6, 3)
+    np.testing.assert_array_equal(prepared["image"][..., 2], (mask > 0).repeat(2, 0).repeat(2, 1))
+    np.testing.assert_array_equal(prepared["image"][..., 1], 0.25)
+    np.testing.assert_array_equal(prepared["metadata"], [2, 6])
+    with pytest.raises(ValueError, match="requires input.*refined_mask"):
+        bundle._prepare_classification(InferenceItem.from_array(image))
+    config["preprocessing"]["foreground_mask_source"] = "intensity"
+    fallback = bundle._prepare_classification(
+        InferenceItem.from_array(image, metadata={"feature_values": {"depth": 30}})
+    )
+    np.testing.assert_array_equal(fallback["image"][..., 2], np.ones((4, 6)))

@@ -179,6 +179,32 @@ Its `capabilities` describe `model_task`, `request_task`, `required_inputs`,
 also publish `output_schema_name` and `output_schema_version`. Pin the
 catalog's `fingerprint_sha256` in `X-Artifact-Fingerprint` on warm and predict.
 
+### Optional classification inputs
+
+Image-family artifacts advertise `optional_inputs` and `auxiliary_inputs`.
+The original grayscale `image` remains required. For applicable artifacts,
+send `refined_mask` as a binary plane aligned to the original image, or
+`gradient` as a finite plane already scaled to the model's `[0, 1]` gradient
+range. Image geometry is applied to both planes. Mask resizing uses nearest
+neighbor interpolation and background padding.
+
+Artifacts using foreground channels accept an optional refined mask and
+derive foreground from intensity when it is omitted by default. Set
+`preprocessing.foreground_mask_source = "refined_mask"` in the sealed
+configuration to require it at inference. Train against the same foreground
+semantics you use when serving. The artifact computes its configured gradient
+if the caller omits the gradient plane.
+
+To supply scalar metadata, put raw values keyed by the artifact's feature
+names in the item metadata object under `feature_values`, for example
+`{"feature_values":{"depth":31.2,"water_temperature":8.4}}`. The artifact
+applies its transforms and fitted scaling. ROI geometry fields fall back to
+the original image shape. Other omitted features use the artifact's
+`missing` policy. The client and server hash the sorted scalar map together
+with the input arrays. An empty scalar map selects this contract with all
+scalars omitted. Requests without it retain the legacy metadata lookup and
+array-only hash.
+
 On the wire, a populated array is represented in the NPZ manifest by a small
 descriptor like this; its `transport_key` names another member of the same
 archive. The actual SHA-256 is over the array's NPY encoding.
