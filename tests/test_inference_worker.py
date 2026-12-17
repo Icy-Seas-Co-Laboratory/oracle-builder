@@ -75,3 +75,36 @@ def test_inference_result_is_sealed_with_portable_lineage(tmp_path):
     assert manifest["lifecycle"] == "sealed"
     assert (output / "checksums.sha256").is_file()
     assert json.loads((output / "artifact.json").read_text())["fingerprint_sha256"] == manifest["fingerprint_sha256"]
+
+
+def test_resident_executor_reuses_model_for_consecutive_shards(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    model, dataset, staging = tmp_path / "model", tmp_path / "dataset", tmp_path / "staging"
+    for directory in (model, dataset, staging):
+        directory.mkdir()
+    (model / "artifact.json").write_text("{}")
+    (dataset / "payload").write_bytes(b"sqlite")
+    loads, requests, events = [], [], []
+
+    def load(path):
+        loads.append(path)
+        return SimpleNamespace(path=path)
+
+    def infer(request, *, progress, loaded):
+        requests.append((request.shard_id, loaded))
+        return {"artifact_id": "result-id", "outputs": {"records": 1}}
+
+    monkeypatch.setattr("oracle_builder.inference.workflow.load_inference_model", load)
+    monkeypatch.setattr("oracle_builder.inference.workflow.run_inference", infer)
+    executor = InferenceExecutor(reuse_model=True)
+    for shard in ("1", "2"):
+        executor.execute(
+            work_unit=_unit(parameters={"shard_id": shard, "shard_item_ids": [shard]}),
+            inputs={"model": model, "input": dataset}, configuration=None,
+            staging=staging, emit_event=lambda *event: events.append(event),
+        )
+    assert loads == [model.resolve()]
+    assert [shard for shard, _ in requests] == ["1", "2"]
+    assert requests[0][1] is requests[1][1]
+    assert sum(event[0] == "inference_model_reused" for event in events) == 1

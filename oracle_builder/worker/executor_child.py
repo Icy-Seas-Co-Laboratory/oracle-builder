@@ -8,17 +8,15 @@ import traceback
 from oracle_builder.storage_capacity import STORAGE_EXHAUSTED_EXIT, is_storage_exhausted
 
 EVENT_PREFIX = 'ORACLE_WORKER_EVENT='
+RESULT_MARKER = 'ORACLE_WORKER_RESULT_READY'
 
 
-def main():
-    from oracle_builder.worker.pull import TrainingExecutor, InferenceExecutor, DeterministicPackagingExecutor
-    request_path = Path(sys.argv[1])
-    request = json.loads(request_path.read_text())
+def execute_request(request_path, executor):
+    request = json.loads(Path(request_path).read_text())
+
     def emit(event, message, data=None):
         print(EVENT_PREFIX + json.dumps({'event': event, 'message': message, 'data': data or {}}, allow_nan=False), flush=True)
-    executors = {'train': TrainingExecutor, 'infer': InferenceExecutor, 'package': DeterministicPackagingExecutor}
-    action = request['work_unit']['action']
-    executor = executors[action]()
+
     # This control path is generated locally and never comes from a WorkUnit.
     executor.control_file = request.get('control_file')
     try:
@@ -35,6 +33,22 @@ def main():
         }}, allow_nan=False))
         raise
     Path(request['result_path']).write_text(json.dumps(result or {}, allow_nan=False))
+
+
+def main():
+    from oracle_builder.worker.pull import TrainingExecutor, InferenceExecutor, DeterministicPackagingExecutor
+
+    if sys.argv[1] == "--resident-inference":
+        executor = InferenceExecutor(reuse_model=True)
+        for line in sys.stdin:
+            execute_request(json.loads(line), executor)
+            print("\n" + RESULT_MARKER, flush=True)
+        return
+
+    request_path = Path(sys.argv[1])
+    action = json.loads(request_path.read_text())["work_unit"]["action"]
+    executors = {'train': TrainingExecutor, 'infer': InferenceExecutor, 'package': DeterministicPackagingExecutor}
+    execute_request(request_path, executors[action]())
 
 
 if __name__ == '__main__':

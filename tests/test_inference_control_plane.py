@@ -146,3 +146,70 @@ def test_reviews_only_the_published_prediction_set(tmp_path, actual_names, mode)
         assert unlabeled["total"] == (1 if actual_names else 2)
         assert client.get(f"{base}/rois/outside").status_code == 404
         assert client.get(f"{base}/rois", params={"sort": "invalid"}).status_code == 422
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_parallel_gpu_shards_claim_independently_and_join_once(tmp_path, cancel):
+    import sqlite3
+
+    from oracle_data_contracts.artifacts import ArtifactRef
+
+    orch, model_id, _ = _ready_orchestrator(tmp_path)
+    dataset = tmp_path / "workspace" / "frozen.sqlite"
+    dataset.unlink()
+    with sqlite3.connect(dataset) as db:
+        db.execute("CREATE TABLE dataset_items(item_id TEXT)")
+        db.executemany("INSERT INTO dataset_items VALUES(?)", [("a",), ("b",), ("c",)])
+    pool = orch.create_worker_pool(name="GPU cluster", allowed_actions=["infer"])
+
+    def worker(name, gpu_ids):
+        registered = orch.register_worker(
+            pool_id=pool["pool_id"], name=name, registration_token=pool["registration_token"],
+            capabilities={"actions": ["infer"], "gpu_ids": gpu_ids, "inference_shards_v1": True},
+        )
+        return {key: registered[key] for key in ("worker_id", "worker_token")}
+
+    cpu = worker("cpu", [])
+    gpus = [worker(f"gpu-{index}", [str(index)]) for index in range(3)]
+    run = orch.create_inference_run(
+        name="parallel", model_artifact_id=model_id, dataset_id="dataset-1",
+        worker_pool_id=pool["pool_id"], shard_size=1, parallel_gpu=True,
+    )
+    run_id = run["inference_run_id"]
+    assert orch.start_inference_run(run_id)["shard_count"] == 3
+    assert orch.acquire_next_worker_lease(**cpu) is None
+    claims = [orch.acquire_next_worker_lease(**gpu) for gpu in gpus]
+    assert {claim["work_unit"]["parameters"]["shard_id"] for claim in claims} == {
+        "shard-00000", "shard-00001", "shard-00002",
+    }
+
+    if cancel:
+        assert orch.cancel_inference_run(run_id)["status"] == "cancelled"
+        for gpu, claim in zip(gpus, claims, strict=True):
+            assert orch.worker_lease_cancellation(**gpu, lease_id=claim["lease_id"],
+                                                  lease_token=claim["lease_token"])["cancel_requested"]
+        assert orch.acquire_next_worker_lease(**cpu) is None
+        return
+
+    claims.sort(key=lambda claim: claim["work_unit"]["parameters"]["shard_id"])
+
+    # Exercise the same transactional barrier used by validated publication
+    # and publication recovery, completing the non-representative jobs first.
+    def commit(claim):
+        job_id = claim["work_unit"]["work_unit_id"]
+        ref = ArtifactRef("inference_result", job_id, revision="sealed")
+        with orch._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (job_id,))
+            job = db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            return orch._commit_inference_shard(db, job, claim["lease_id"], ref, "now")
+
+    assert commit(claims[2]) is None
+    assert commit(claims[1]) is None
+    assert orch.inference_run(run_id)["completed_shards"] == 2
+    assert orch.acquire_next_worker_lease(**cpu) is None
+    assert commit(claims[0]) is not None
+    assert commit(claims[0]) is None
+    merge = orch.acquire_next_worker_lease(**cpu)
+    assert merge["work_unit"]["parameters"]["merge_item_ids"] == ["a", "b", "c"]
+    assert orch.inference_run(run_id)["job_id"] == merge["work_unit"]["work_unit_id"]

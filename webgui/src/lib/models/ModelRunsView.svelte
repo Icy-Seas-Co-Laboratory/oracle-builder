@@ -134,6 +134,7 @@
 	let workerPoolsForInference: RecordValue[] = [];
 	let inferenceDatasetId = '';
 	let inferencePoolId = '';
+	let inferenceParallelGpu = true;
 	let inferenceName = '';
 	let inferenceSplit = 'all';
 	let inferenceRun: RecordValue | null = null;
@@ -366,7 +367,10 @@
 		const nested = asRecord(run?.inference_run ?? run?.run);
 		return String(run?.inference_run_id ?? run?.run_id ?? run?.id ?? nested.inference_run_id ?? nested.run_id ?? nested.id ?? '');
 	}
-	function inferenceStatus(run: RecordValue | null): string { return String(run?.job_status ?? run?.status ?? 'submitted'); }
+	function inferenceStatus(run: RecordValue | null): string {
+		const status = String(run?.status ?? 'submitted');
+		return ['completed', 'failed', 'cancelled'].includes(status) ? status : String(run?.job_status ?? status);
+	}
 	function inferenceHref(runId: string) {
 		return inferenceResultHref?.(runId) ?? modelDetailPath(String(detailArtifact().artifact_id), 'inference', null, undefined, runId);
 	}
@@ -398,7 +402,7 @@
 		inferenceBusy = true;
 		inferenceError = '';
 		try {
-			const created = await api.createInferenceRun({ name: inferenceName, model_artifact_id: modelArtifactId, dataset_id: inferenceDatasetId, worker_pool_id: inferencePoolId, split: inferenceSplit });
+			const created = await api.createInferenceRun({ name: inferenceName, model_artifact_id: modelArtifactId, dataset_id: inferenceDatasetId, worker_pool_id: inferencePoolId, split: inferenceSplit, parallel_gpu: inferenceParallelGpu });
 			const runId = inferenceId(created);
 			if (!runId) throw new Error('The Orchestrator did not return an inference run ID.');
 			inferenceRun = asRecord(created.inference_run ?? created);
@@ -828,6 +832,7 @@
 					<label><span>Name</span><input bind:value={inferenceName} /></label>
 					<label><span>Frozen dataset</span><select bind:value={inferenceDatasetId}><option value="">Choose frozen dataset</option>{#each frozenDatasetOptions as dataset}<option value={String(dataset.dataset_id ?? dataset.id)}>{text(dataset.name ?? dataset.dataset_id ?? dataset.id)}</option>{/each}</select></label>
 					<label><span>Inference worker pool</span><select bind:value={inferencePoolId}><option value="">Choose inference pool</option>{#each inferencePoolOptions as pool}<option value={String(pool.pool_id ?? pool.id)}>{text(pool.name ?? pool.pool_id ?? pool.id)}</option>{/each}</select></label>
+					<label><span>Execution</span><select bind:value={inferenceParallelGpu}><option value={true}>Parallel GPUs</option><option value={false}>One worker at a time</option></select></label>
 					<label><span>Dataset scope</span><select bind:value={inferenceSplit}>
 						<option value="all">All records</option>
 						{#if inferenceDatasetId === detailArtifact().dataset_id}
@@ -839,6 +844,9 @@
 			{:else}
 				<div class="inference-result">
 					<div><span>Status</span><strong class="status {inferenceStatus(inferenceRun)}">{inferenceStatus(inferenceRun)}</strong></div>
+					{#if Number(inferenceRun.shard_count) > 0}
+						<div><span>Shards complete</span><strong>{String(inferenceRun.completed_shards)} / {String(inferenceRun.shard_count)}</strong></div>
+					{/if}
 					<div class="modal-actions">
 						<button class="secondary small" disabled={inferenceBusy} on:click={refreshInference}>Refresh status</button>
 						{#if inferenceRun.status === 'ready'}

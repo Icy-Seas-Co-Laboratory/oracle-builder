@@ -50,3 +50,39 @@ def test_merge_rejects_missing_and_conflicting_duplicate_outputs(tmp_path):
         merge_inference_shards([first, second], tmp_path / "conflict", expected_item_ids=["a"])
     with pytest.raises(ValueError, match="coverage mismatch"):
         merge_inference_shards([first], tmp_path / "missing", expected_item_ids=["a", "b"])
+
+
+def test_resident_supervisor_retains_process_and_stops_on_interruption(tmp_path):
+    from types import SimpleNamespace
+
+    from oracle_builder.worker.supervisor import ResidentInference, execute_supervised
+
+    first = tmp_path / "first"
+    _shard(first, "one", ["a"])
+    resident = ResidentInference(tmp_path, "fixture")
+    unit = {"action": "infer", "parameters": {"merge_item_ids": ["a"], "shard_ids": ["one"]}}
+
+    def execute(attempt, check):
+        staging = tmp_path / attempt / "staging"
+        staging.mkdir(parents=True)
+        return execute_supervised(
+            work_unit=unit, inputs={"shard_one": first}, configuration=None, staging=staging,
+            emit_event=lambda *_: None, resident=resident,
+            control=SimpleNamespace(control_file=staging.parent / "control.json", check=check),
+        )
+
+    try:
+        assert execute("one", lambda: None)["artifact_id"]
+        process = resident.process
+        assert execute("two", lambda: None)["artifact_id"]
+        assert resident.process is process and process.poll() is None
+
+        def interrupt():
+            raise RuntimeError("lease interrupted")
+
+        with pytest.raises(RuntimeError, match="lease interrupted"):
+            execute("three", interrupt)
+        assert process.poll() is not None
+        assert resident.process is None
+    finally:
+        resident.close()

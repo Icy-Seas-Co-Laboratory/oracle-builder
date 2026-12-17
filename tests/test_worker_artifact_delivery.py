@@ -15,6 +15,7 @@ from oracle_builder.orchestration.service import Orchestrator
 from oracle_builder.orchestration.storage import LocalArtifactStore
 from oracle_builder.orchestration.storage import artifact_ref_for_file
 from oracle_builder.orchestration.work_units import build_work_unit
+from oracle_builder.worker.pull import extract_tar_safely
 
 
 def _store_with_artifact(tmp_path):
@@ -61,7 +62,8 @@ def test_delivery_rejects_cross_lease_use_and_does_not_burn_grant_on_unsafe_sour
     assert b"".join(store.stream_grant_archive(grant.token, lease_id="lease-1", job_id="job-1"))
 
 
-def test_worker_can_issue_and_download_only_its_leased_input_artifact(tmp_path):
+@pytest.mark.parametrize("compression", [None, "zstd"])
+def test_worker_can_issue_and_download_only_its_leased_input_artifact(tmp_path, compression):
     store, ref, _ = _store_with_artifact(tmp_path)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -95,15 +97,21 @@ def test_worker_can_issue_and_download_only_its_leased_input_artifact(tmp_path):
         delivery = issued.json()
         assert delivery["grant"]["token"]
 
+        protocol_headers = {"X-Oracle-Artifact-Compression": compression} if compression else {}
         downloaded = client.get(delivery["download_path"], headers={
+            **protocol_headers,
             **worker_headers,
             "X-Oracle-Lease-Token": lease["lease_token"],
             "X-Oracle-Artifact-Grant": delivery["grant"]["token"],
         })
         assert downloaded.status_code == 200
-        assert downloaded.headers["content-type"].startswith("application/gzip")
-        with tarfile.open(fileobj=io.BytesIO(downloaded.content), mode="r:gz") as archive:
-            assert archive.extractfile("artifact/payload.txt").read() == b"remote-safe\n"
+        expected_media_type = "application/zstd" if compression else "application/gzip"
+        expected_suffix = ".tar.zst" if compression else ".tar.gz"
+        assert downloaded.headers["content-type"] == expected_media_type
+        assert downloaded.headers["content-disposition"].endswith(f'{expected_suffix}"')
+        extracted = tmp_path / "extracted"
+        extract_tar_safely(downloaded.content, extracted)
+        assert (extracted / "artifact" / "payload.txt").read_bytes() == b"remote-safe\n"
         assert delivery["grant"]["token"] not in (tmp_path / "artifact-store" / ".materialization-grants.json").read_text(encoding="utf-8")
         assert client.get(delivery["download_path"], headers={
             **worker_headers,

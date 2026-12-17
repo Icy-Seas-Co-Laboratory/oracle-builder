@@ -2539,6 +2539,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             self._record_job_event_in_connection(db, job_id, "retry_queued", "Infrastructure loss queued the one automatic retry", {"lease_id": lease_id, "reason": reason})
         else:
             db.execute("UPDATE jobs SET status='failed',remote_status='failed',worker_id=NULL,error=?,completed_at=?,updated_at=? WHERE job_id=?", (reason, now, now, job_id))
+            run = self._inference_run_for_job(db, job_id)
+            if run is not None:
+                self._stop_inference_run(db, run, "failed", now, reason)
             self._record_job_event_in_connection(db, job_id, "retry_exhausted", "Infrastructure retry budget exhausted", {"lease_id": lease_id, "reason": reason})
             failed_job = db.execute("SELECT queued_run_id,work_unit_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if failed_job["queued_run_id"]:
@@ -2792,7 +2795,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         self, *, name: str, model_artifact_id: str, dataset_id: str, worker_pool_id: str,
         split: str = "all", prediction_set: str | None = None,
         resources: dict[str, Any] | None = None,
-        shard_size: int | None = None,
+        shard_size: int | None = None, parallel_gpu: bool = False,
     ) -> dict[str, Any]:
         """Validate and seal a portable inference request without queueing it."""
         if not isinstance(name, str) or not (name := name.strip()):
@@ -2801,6 +2804,13 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             raise ValueError("split must be one of all, train, validation, or test")
         if shard_size is not None and (isinstance(shard_size, bool) or not isinstance(shard_size, int) or not 1 <= shard_size <= 100000):
             raise ValueError('Inference shard size must be between 1 and 100000')
+        resources = dict(resources or {})
+        if parallel_gpu:
+            if shard_size is None:
+                raise ValueError("Parallel GPU inference requires a shard size")
+            if resources.get("gpu_ids") or resources.get("gpu_count", 1) != 1:
+                raise ValueError("Parallel GPU inference requires one GPU per shard")
+            resources["gpu_count"] = 1
         if prediction_set is not None and (not isinstance(prediction_set, str) or not prediction_set.strip() or len(prediction_set) > 120):
             raise ValueError("prediction_set must be a non-empty value up to 120 characters")
         artifact, dataset, pool = self.artifact(model_artifact_id), self.dataset(dataset_id), self.worker_pool(worker_pool_id)
@@ -2838,13 +2848,16 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 created_at,updated_at
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'ready',?,?)""", (
                 run_id, name, model_artifact_id, _json(model_ref.to_dict()), dataset_id, _json(input_ref.to_dict()),
-                _json(parameters), _json(resources or {}), worker_pool_id, work_unit.canonical_json(), work_unit.sha256, now, now,
+                _json({**parameters, **({"parallel_gpu": True} if parallel_gpu else {})}), _json(resources), worker_pool_id, work_unit.canonical_json(), work_unit.sha256, now, now,
             ))
         return self.inference_run(run_id) or {}
 
     def inference_run(self, inference_run_id: str) -> dict[str, Any] | None:
         with self._connection() as db:
-            row = db.execute("""SELECT inference_runs.*, jobs.status AS job_status, jobs.error AS job_error
+            row = db.execute("""SELECT inference_runs.*, jobs.status AS job_status, jobs.error AS job_error,
+                (SELECT COUNT(*) FROM inference_shards s WHERE s.inference_run_id=inference_runs.inference_run_id) AS shard_count,
+                (SELECT COUNT(*) FROM inference_shards s WHERE s.inference_run_id=inference_runs.inference_run_id
+                    AND s.status='completed') AS completed_shards
                 FROM inference_runs LEFT JOIN jobs USING(job_id) WHERE inference_run_id=?""", (inference_run_id,)).fetchone()
         return _row(row)
 
@@ -2853,13 +2866,16 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         parameters = (model_artifact_id, limit) if model_artifact_id is not None else (limit,)
         with self._connection() as db:
             rows = db.execute(f"""SELECT inference_runs.*, jobs.status AS job_status, jobs.error AS job_error,
+                (SELECT COUNT(*) FROM inference_shards s WHERE s.inference_run_id=inference_runs.inference_run_id) AS shard_count,
+                (SELECT COUNT(*) FROM inference_shards s WHERE s.inference_run_id=inference_runs.inference_run_id
+                    AND s.status='completed') AS completed_shards,
                        datasets.name AS dataset_name
                 FROM inference_runs LEFT JOIN jobs USING(job_id) LEFT JOIN datasets USING(dataset_id)
                 {where} ORDER BY inference_runs.created_at DESC LIMIT ?""", parameters).fetchall()
         return [_row(row) for row in rows if row is not None]  # type: ignore[list-item]
 
     def start_inference_run(self, inference_run_id: str) -> dict[str, Any]:
-        """Make a sealed inference request eligible for one pull-worker lease."""
+        """Queue a sealed inference request for eligible workers."""
         now = _now()
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2888,6 +2904,12 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
     def cancel_inference_run(self, inference_run_id: str) -> dict[str, Any]:
         run = self.inference_run(inference_run_id)
         if run is None: raise KeyError(inference_run_id)
+        if run["parameters"].get("parallel_gpu"):
+            with self._connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current = db.execute("SELECT * FROM inference_runs WHERE inference_run_id=?", (inference_run_id,)).fetchone()
+                self._stop_inference_run(db, current, "cancelled", _now())
+            return self.inference_run(inference_run_id) or {}
         if run["status"] == "ready":
             with self._connection() as db:
                 db.execute("UPDATE inference_runs SET status='cancelled',completed_at=?,updated_at=? WHERE inference_run_id=?", (_now(), _now(), inference_run_id))
@@ -4034,7 +4056,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                     self._commit_inference_shard(db, job, lease_id, output_ref, now)
                 elif is_inference_result:
                     db.execute("""UPDATE inference_runs SET status='completed',output_ref_json=?,completed_at=?,updated_at=?
-                        WHERE job_id=?""", (_json(output_ref.to_dict()) if output_ref else None, now, now, job["job_id"]))
+                        WHERE job_id=? AND status NOT IN ('failed','cancelled')""", (_json(output_ref.to_dict()) if output_ref else None, now, now, job["job_id"]))
                 if job["action"] == "train" and sealed_unit.get("parameters", {}).get("posthoc_fit"):
                     db.execute("""UPDATE posthoc_runs SET status='completed',output_artifact_id=?,completed_at=?,updated_at=?
                         WHERE job_id=?""", (published_model_artifact_id, now, now, job["job_id"]))
@@ -4042,7 +4064,9 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             else:
                 db.execute("UPDATE jobs SET status='failed',remote_status='failed',completed_at=?,error=?,updated_at=? WHERE job_id=?", (now, message, now, job["job_id"]))
                 if job["action"] == "infer":
-                    db.execute("UPDATE inference_runs SET status='failed',error=?,completed_at=?,updated_at=? WHERE job_id=?", (message, now, now, job["job_id"]))
+                    run = self._inference_run_for_job(db, job["job_id"])
+                    if run is not None:
+                        self._stop_inference_run(db, run, "failed", now, message)
                 if job["action"] == "train" and sealed_unit.get("parameters", {}).get("posthoc_fit"):
                     db.execute("UPDATE posthoc_runs SET status='failed',error=?,completed_at=?,updated_at=? WHERE job_id=?", (message, now, now, job["job_id"]))
                 # A worker-reported failure is scientific/action failure; it
@@ -4190,6 +4214,10 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             else:
                 db.execute("UPDATE jobs SET status='cancel_requested',remote_status='cancel_requested',cancel_requested_at=COALESCE(cancel_requested_at,?),updated_at=? WHERE job_id=?", (now, now, job_id))
                 self._record_job_event_in_connection(db, job_id, "cancellation_requested", "Cancellation requested for active pull job", {})
+            if job["action"] == "infer":
+                run = self._inference_run_for_job(db, job_id)
+                if run is not None and json.loads(run["parameters_json"]).get("parallel_gpu"):
+                    self._stop_inference_run(db, run, "cancelled", now)
             return _row(db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()) or {}
 
     def worker_lease_cancellation(
@@ -4221,6 +4249,10 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             db.execute("UPDATE worker_commands SET status='applied',updated_at=? WHERE lease_id=? AND action='stop_now' AND status IN ('pending','received','accepted')", (now, lease_id))
             if job["queued_run_id"]:
                 db.execute("UPDATE queued_runs SET status='cancelled',start_authorized=0,updated_at=? WHERE queued_run_id=?", (now, job["queued_run_id"]))
+            if job["action"] == "infer":
+                run = self._inference_run_for_job(db, job["job_id"])
+                if run is not None and json.loads(run["parameters_json"]).get("parallel_gpu"):
+                    self._stop_inference_run(db, run, "cancelled", now)
             self._record_worker_lease_event(db, lease_id, "cancelled", message, {})
             self._record_job_event_in_connection(db, str(job["job_id"]), "cancelled", message, {"lease_id": lease_id})
             return self._worker_lease_public(db.execute("SELECT * FROM worker_leases WHERE lease_id=?", (lease_id,)).fetchone()) or {}
@@ -5324,7 +5356,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                         self._commit_inference_shard(db, recovered_job, lease['lease_id'], ref, now)
                     else:
                         db.execute("""UPDATE inference_runs SET status='completed',output_ref_json=?,completed_at=COALESCE(completed_at,?),updated_at=?
-                            WHERE job_id=?""", (_json(ref.to_dict()), now, now, lease["job_id"]))
+                            WHERE job_id=? AND status NOT IN ('failed','cancelled')""", (_json(ref.to_dict()), now, now, lease["job_id"]))
                 self._finish_execution_attempt_in_connection(db, str(lease["lease_id"]), status="completed", classification="success", error=None, now=now, output_ref=ref)
                 self._record_job_event_in_connection(db, str(lease["job_id"]), "publication_reconciled", "Recovered durable artifact publication after restart", {"lease_id": lease["lease_id"], "output_ref": ref.to_dict()})
                 recovered += 1

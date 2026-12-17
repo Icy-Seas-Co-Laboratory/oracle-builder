@@ -7,6 +7,7 @@ an immutable inference-result artifact suitable for staged publication.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -149,7 +150,34 @@ def _seal_result(*, output: Path, model_manifest: Mapping[str, Any], request: In
     return manifest
 
 
-def run_inference(request: InferenceRequest, *, progress: Callable[[str, str, Mapping[str, Any] | None], None] | None = None) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class LoadedInferenceModel:
+    path: Path
+    manifest: dict[str, Any]
+    config: dict[str, Any]
+    model: Any
+    evidence_index: IdentityEvidenceIndex | None
+    posthoc_head: Any
+    batch_size: int
+
+
+def load_inference_model(run_dir: Path) -> LoadedInferenceModel:
+    model_manifest = read_run_manifest(run_dir)
+    if model_manifest.get("lifecycle") != "sealed" or model_manifest.get("status") != "complete":
+        raise ValueError("inference requires a sealed, completed model artifact")
+    config = read_run_config(run_dir)
+    from oracle_builder.posthoc.head import load_posthoc_head
+    posthoc_head = load_posthoc_head(run_dir) if config["run"]["task"] == "classification" else None
+    model = load_model_for_run(run_dir, config)
+    evidence_path = run_dir / "model" / "classification_evidence"
+    if not evidence_path.exists():
+        evidence_path = run_dir / "model" / "classification_evidence.npz"
+    evidence_index = IdentityEvidenceIndex.load(evidence_path) if config["run"]["task"] == "classification" and evidence_path.exists() else None
+    batch_size = resolve_inference_batch_size(model, config).batch_size
+    return LoadedInferenceModel(run_dir, model_manifest, config, model, evidence_index, posthoc_head, batch_size)
+
+
+def run_inference(request: InferenceRequest, *, progress: Callable[[str, str, Mapping[str, Any] | None], None] | None = None, loaded: LoadedInferenceModel | None = None) -> dict[str, Any]:
     """Run batch inference and seal its portable result in ``output_dir``."""
     if not isinstance(request, InferenceRequest):
         raise TypeError("request must be an InferenceRequest")
@@ -162,19 +190,15 @@ def run_inference(request: InferenceRequest, *, progress: Callable[[str, str, Ma
     if output.exists() and any(output.iterdir()):
         raise ValueError("output_dir must be empty")
     output.mkdir(parents=True, exist_ok=True)
-    model_manifest = read_run_manifest(run_dir)
-    if model_manifest.get("lifecycle") != "sealed" or model_manifest.get("status") != "complete":
-        raise ValueError("inference requires a sealed, completed model artifact")
-    report("inference_loading", "Loading sealed model artifact", {"model_artifact_id": model_manifest.get("artifact_id")})
-    config = read_run_config(run_dir)
-    from oracle_builder.posthoc.head import load_posthoc_head
-    posthoc_head = load_posthoc_head(run_dir) if config["run"]["task"] == "classification" else None
-    model = load_model_for_run(run_dir, config)
-    evidence_path = run_dir / "model" / "classification_evidence"
-    if not evidence_path.exists():
-        evidence_path = run_dir / "model" / "classification_evidence.npz"
-    evidence_index = IdentityEvidenceIndex.load(evidence_path) if config["run"]["task"] == "classification" and evidence_path.exists() else None
-    batch_size = resolve_inference_batch_size(model, config).batch_size
+    if loaded is None:
+        report("inference_loading", "Loading sealed model artifact", None)
+        loaded = load_inference_model(run_dir)
+    elif loaded.path != run_dir:
+        raise ValueError("Loaded inference model does not match the requested path")
+    model_manifest, model = loaded.manifest, loaded.model
+    # Dataset-specific split handling must not mutate the next shard's config.
+    config = deepcopy(loaded.config)
+    evidence_index, posthoc_head, batch_size = loaded.evidence_index, loaded.posthoc_head, loaded.batch_size
     selected_split = None if request.split == "all" else request.split
     if not split_manifest_matches_dataset(config, input_path):
         if selected_split is not None:

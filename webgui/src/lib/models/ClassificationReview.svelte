@@ -361,10 +361,10 @@
 	}
 	.matrix-viewport:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 	.matrix {
-		--zero-fill: color-mix(in srgb, var(--muted) 6%, var(--surface));
+		--zero-fill: color-mix(in srgb, var(--muted) 2%, var(--surface));
 		--class-width: 2.35rem;
-		--subtotal-rule: color-mix(in srgb, var(--teal) 47%, var(--line));
-		--subtotal-fill: color-mix(in srgb, var(--teal) 13%, var(--surface));
+		--subtotal-rule: color-mix(in srgb, var(--teal) 24%, var(--line));
+		--subtotal-fill: color-mix(in srgb, var(--teal) 7%, var(--surface));
 		--row-label-width: clamp(8rem, 22vw, 14rem);
 		--column-label-length: 10.75rem;
 		width: calc(var(--row-label-width) + var(--classes) * var(--class-width));
@@ -417,7 +417,7 @@
 	.matrix .row-group > * { border-top: 2px solid var(--line); }
 	.matrix td { height: 1.42rem; padding: 0; text-align: center; }
 	.matrix-count {
-		--cell-fill: color-mix(in srgb, var(--teal) calc(20% + var(--intensity) * 44%), var(--surface));
+		--cell-fill: color-mix(in srgb, var(--teal) calc(7% + var(--intensity) * 19%), var(--surface));
 		display: block;
 		width: 100%;
 		min-height: 1.42rem;
@@ -443,7 +443,7 @@
 	.matrix .subtotal-column, .matrix thead .subtotal { border-left: 1px solid var(--subtotal-rule); }
 	.matrix .subtotal.zero-count { background: var(--subtotal-fill); }
 	.subtotal .matrix-count {
-		--cell-fill: color-mix(in srgb, var(--teal) calc(27% + var(--intensity) * 37%), var(--surface));
+		--cell-fill: color-mix(in srgb, var(--teal) calc(11% + var(--intensity) * 18%), var(--surface));
 	}
 	.zero { color: var(--muted); }
 

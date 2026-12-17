@@ -220,6 +220,7 @@ class InferenceRunRequest(BaseModel):
     prediction_set: str | None = Field(default=None, max_length=120)
     resources: dict[str, Any] = Field(default_factory=dict)
     shard_size: int | None = Field(default=1024, ge=1, le=100000)
+    parallel_gpu: bool = False
 
 
 class PosthocRunRequest(BaseModel):
@@ -973,8 +974,9 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_oracle_lease_token: str | None = Header(default=None),
         x_oracle_artifact_grant: str | None = Header(default=None),
+        x_oracle_artifact_compression: Literal["gzip", "zstd"] = Header(default="gzip"),
     ) -> StreamingResponse:
-        """Stream a gzip artifact archive after worker, lease, and grant auth."""
+        """Stream a compressed artifact archive after worker, lease, and grant auth."""
         if not x_oracle_lease_token or not x_oracle_artifact_grant:
             raise HTTPException(status_code=401, detail="Lease and artifact grant credentials are required")
         try:
@@ -987,6 +989,7 @@ def create_app(
                 lease_id=lease_id,
                 job_id=str(lease["job_id"]),
                 expected_grant_id=grant_id,
+                compression=x_oracle_artifact_compression,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Worker lease or artifact was not found") from exc
@@ -994,12 +997,14 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        is_zstd = x_oracle_artifact_compression == "zstd"
+        extension = "zst" if is_zstd else "gz"
         return StreamingResponse(
             stream,
-            media_type="application/gzip",
+            media_type="application/zstd" if is_zstd else "application/gzip",
             headers={
                 "Cache-Control": "no-store",
-                "Content-Disposition": f'attachment; filename="oracle-artifact-{grant_id}.tar.gz"',
+                "Content-Disposition": f'attachment; filename="oracle-artifact-{grant_id}.tar.{extension}"',
             },
         )
 

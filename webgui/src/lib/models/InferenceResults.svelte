@@ -143,7 +143,11 @@
 								<th scope="row">{String(run.dataset_name ?? run.dataset_id)}</th>
 								<td>{String(run.name)}</td>
 								<td>{split === 'all' ? 'All records' : metricSplitLabel(split)}</td>
-								<td>{String(run.job_status ?? run.status)}{#if run.job_error ?? run.error}<small>{String(run.job_error ?? run.error)}</small>{/if}</td>
+								<td>
+									{['completed', 'failed', 'cancelled'].includes(String(run.status)) ? String(run.status) : String(run.job_status ?? run.status)}
+									{#if Number(run.shard_count) > 0}<small>{String(run.completed_shards)} / {String(run.shard_count)} shards complete</small>{/if}
+									{#if run.error ?? run.job_error}<small>{String(run.error ?? run.job_error)}</small>{/if}
+								</td>
 								<td>
 									{#if run.output_ref}
 										<a href={href(id)}>Review</a>
@@ -279,13 +283,14 @@
 	.matrix thead th { position: relative; width: 2.5rem; height: 9rem; vertical-align: bottom; }
 	.matrix thead th:first-child { z-index: 3; padding-bottom: .35rem; }
 	.matrix thead span { display: block; position: absolute; bottom: .35rem; left: 42%; max-width: 8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transform: rotate(-75deg); transform-origin: left center; }
-	.matrix td { text-align: center; background: color-mix(in srgb, var(--muted) 6%, var(--surface)); }
+	.matrix td { text-align: center; background: color-mix(in srgb, var(--muted) 2%, var(--surface)); }
 	.zero { color: var(--muted); }
 	.count {
 		display: block; width: 100%; min-height: 1.55rem; padding: .12rem; border-radius: 0; color: var(--ink);
-		background: color-mix(in srgb, var(--teal) calc(20% + var(--share) * 44%), var(--surface));
+		--cell-fill: color-mix(in srgb, var(--teal) calc(7% + var(--share) * 19%), var(--surface));
+		background: var(--cell-fill);
 	}
-	.count:is(:hover, :focus-visible, [aria-pressed='true']):not(:disabled) { background: var(--teal-soft); transform: none; box-shadow: inset 0 0 0 2px var(--teal); }
+	.count:is(:hover, :focus-visible, [aria-pressed='true']):not(:disabled) { background: var(--cell-fill); transform: none; box-shadow: inset 0 0 0 2px var(--teal); }
 	.distribution { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: .25rem 1rem; padding: 0; list-style: none; max-height: 18rem; overflow: auto; }
 	.distribution button { width: 100%; display: grid; grid-template-columns: 1fr auto; text-align: left; gap: .2rem .55rem; color: var(--ink); background: transparent; padding: .35rem .4rem; }
 	.distribution button:hover:not(:disabled), .distribution button[aria-pressed='true'] { background: var(--teal-soft); transform: none; }

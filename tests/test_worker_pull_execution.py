@@ -9,6 +9,7 @@ import time
 import uuid
 
 import pytest
+import zstandard
 
 from oracle_builder.worker.pull import (
     DeterministicPackagingExecutor, ExecutorRegistry, OrchestratorPullClient,
@@ -300,7 +301,8 @@ def test_client_uses_a_separate_long_timeout_for_artifact_transfers(monkeypatch)
             return b"artifact"
 
     def urlopen(request, timeout):
-        captured.update({"url": request.full_url, "timeout": timeout})
+        captured.update({"url": request.full_url, "timeout": timeout,
+                         "compression": request.get_header("X-oracle-artifact-compression")})
         return Response()
 
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
@@ -314,6 +316,7 @@ def test_client_uses_a_separate_long_timeout_for_artifact_transfers(monkeypatch)
     assert captured == {
         "url": "https://orchestrator.example/v1/worker-leases/lease/artifact-grants/grant:download",
         "timeout": 123,
+        "compression": "zstd",
     }
 
 
@@ -420,14 +423,24 @@ def test_keepalive_retries_transient_renewal_failure():
         keepalive.stop()
 
 
-def test_archive_extraction_rejects_parent_paths_and_links(tmp_path):
+@pytest.mark.parametrize("compression", ["tar", "zstd"])
+def test_archive_extraction_rejects_parent_paths_and_links(tmp_path, compression):
+    def encoded(buffer):
+        data = buffer.getvalue()
+        return zstandard.compress(data) if compression == "zstd" else data
+
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
+        regular = tarfile.TarInfo("valid")
+        regular.size = 1
+        archive.addfile(regular, io.BytesIO(b"x"))
         entry = tarfile.TarInfo("../escape")
         entry.size = 1
         archive.addfile(entry, io.BytesIO(b"x"))
     with pytest.raises(PullProtocolError, match="outside"):
-        extract_tar_safely(buffer.getvalue(), tmp_path / "out")
+        extract_tar_safely(encoded(buffer), tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "escape").exists()
 
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
@@ -436,7 +449,7 @@ def test_archive_extraction_rejects_parent_paths_and_links(tmp_path):
         entry.linkname = "elsewhere"
         archive.addfile(entry)
     with pytest.raises(PullProtocolError, match="link or special"):
-        extract_tar_safely(buffer.getvalue(), tmp_path / "out2")
+        extract_tar_safely(encoded(buffer), tmp_path / "out2")
 
 
 def test_fixed_registry_and_packaging_executor_publish_contract_output(tmp_path):

@@ -11,13 +11,15 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 
 from oracle_builder.storage_capacity import STORAGE_EXHAUSTED_EXIT
-from oracle_builder.worker.executor_child import EVENT_PREFIX
+from oracle_builder.worker.executor_child import EVENT_PREFIX, RESULT_MARKER
 
 
 _FAILURE_LOG_TAIL_BYTES = 4 * 1024 * 1024
 _FAILURE_LOG_LIMIT = 20
+_RESIDENT_IDLE_SECONDS = 120
 
 
 def _retain_failure_log(scratch: Path) -> Path | None:
@@ -113,14 +115,34 @@ def terminate_process_group(process, *, grace_seconds=2, process_group_id: int |
             pass
 
 
-def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event, control):
-    scratch = staging.parent
-    request_path, result_path = scratch / 'executor-request.json', scratch / 'executor-result.json'
-    request = {'work_unit': work_unit, 'inputs': {key: str(value) for key,value in inputs.items()},
-        'configuration': str(configuration) if configuration else None, 'staging': str(staging),
-        'control_file': str(control.control_file), 'result_path': str(result_path)}
-    request_path.write_text(json.dumps(request, allow_nan=False))
-    os.chmod(request_path, 0o600)
+class ResidentInference:
+    """One GPU subprocess and its private immutable model materialization."""
+
+    def __init__(self, scratch_root: Path, key):
+        self.workspace = tempfile.TemporaryDirectory(prefix="resident-inference-", dir=scratch_root)
+        self.key = key
+        self.model_path = None
+        self.model_grant_digest = None
+        self.process = None
+        self.last_used = time.monotonic()
+
+    def expired(self) -> bool:
+        return (time.monotonic() - self.last_used >= _RESIDENT_IDLE_SECONDS
+                or (self.process is not None and self.process.poll() is not None))
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        if process is not None:
+            terminate_process_group(process)
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            process.stdout.close()
+        self.workspace.cleanup()
+
+
+def _start_executor(argument: str, *, resident: bool):
     environment = dict(os.environ)
     # Deployment secrets belong to the parent; execution receives only local
     # materializations. Remove the known worker/operator credentials.
@@ -131,9 +153,30 @@ def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event,
     # executor uses this marker to avoid creating an isolated calibration
     # session that would escape worker cancellation.
     environment['ORACLE_SUPERVISED_EXECUTION'] = '1'
-    process = subprocess.Popen([sys.executable, '-m', 'oracle_builder.worker.executor_child', str(request_path)],
+    return subprocess.Popen([sys.executable, '-m', 'oracle_builder.worker.executor_child', argument],
+        stdin=subprocess.PIPE if resident else None,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, env=environment,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
+def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event, control, resident: ResidentInference | None = None):
+    scratch = staging.parent
+    request_path, result_path = scratch / 'executor-request.json', scratch / 'executor-result.json'
+    request = {'work_unit': work_unit, 'inputs': {key: str(value) for key,value in inputs.items()},
+        'configuration': str(configuration) if configuration else None, 'staging': str(staging),
+        'control_file': str(control.control_file), 'result_path': str(result_path)}
+    request_path.write_text(json.dumps(request, allow_nan=False))
+    os.chmod(request_path, 0o600)
+    if resident is None:
+        process = _start_executor(str(request_path), resident=False)
+    else:
+        if resident.process is None:
+            resident.process = _start_executor("--resident-inference", resident=True)
+        process = resident.process
+        process.stdin.write(json.dumps(str(request_path)) + "\n")
+        process.stdin.flush()
+    result_ready = threading.Event()
+    keep_process = False
     events = queue.Queue(maxsize=256)
     def collect():
         # A full disk must not stop draining stdout or block the child.
@@ -144,6 +187,9 @@ def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event,
             except OSError:
                 pass
             for line in process.stdout:
+                if resident is not None and line.rstrip() == RESULT_MARKER:
+                    result_ready.set()
+                    break
                 if log is not None:
                     try:
                         log.write(line)
@@ -182,7 +228,7 @@ def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event,
     sender = threading.Thread(target=send_events, daemon=True)
     sender.start()
     try:
-        while process.poll() is None:
+        while process.poll() is None and not result_ready.is_set():
             control.check()
             time.sleep(0.1)
         control.check()
@@ -208,9 +254,17 @@ def execute_supervised(*, work_unit, inputs, configuration, staging, emit_event,
             raise RuntimeError(f'Execution child exited with status {process.returncode}: {detail[:1400]}{suffix}')
         if not result_path.is_file():
             raise RuntimeError('Execution child did not write its result')
-        return json.loads(result_path.read_text())
+        result = json.loads(result_path.read_text())
+        if resident is not None and not result_ready.is_set():
+            raise RuntimeError("Resident inference child exited before acknowledging the request")
+        keep_process = resident is not None
+        return result
     finally:
         telemetry_done.set()
-        terminate_process_group(process)
-        if process.stdout:
-            process.stdout.close()
+        if not keep_process:
+            if resident is not None:
+                resident.close()
+            else:
+                terminate_process_group(process)
+                if process.stdout:
+                    process.stdout.close()

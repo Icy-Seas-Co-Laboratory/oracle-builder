@@ -6,6 +6,12 @@ its own. It registers with an Orchestrator worker pool, pulls sealed work,
 materializes only granted artifacts into private scratch space, and publishes
 staged results back to the Orchestrator.
 
+Worker artifact downloads use low-compression zstd when a worker sends
+`X-Oracle-Artifact-Compression: zstd`. The Orchestrator serves gzip at level 4 to older
+workers that omit the header. Compression applies to the transport archive.
+The worker still verifies the extracted artifact against the content digest when
+the grant supplies one.
+
 The supported invocation is the pull-worker command itself. Historical
 `oracle-serve`, subcommands, and role-based HTTP worker modes are not part of
 this release.
@@ -73,6 +79,21 @@ check for durable cancellation requests between materialization, execution,
 and publication, and report a terminal cancelled attempt without publishing
 output. Liveness reconciliation marks silent workers offline and uses that
 same bounded recovery policy for their active lease.
+
+## Parallel GPU inference
+
+Choose **Parallel GPUs** when submitting inference in Oracle Builder, or set
+`parallel_gpu: true` with a positive `shard_size` in the inference-run API.
+Each shard requires one GPU. Register one inference worker per GPU in the selected
+pool and restrict each worker process or container to its assigned device. The
+Orchestrator queues shards independently and publishes a single results artifact
+after every shard has committed. A CPU worker in the same pool can run the
+final merge.
+
+A supervised worker keeps one pinned model loaded between consecutive shards of
+the same run. It releases the model before unrelated work, after an interrupted
+lease, or after the inference process has been idle for two minutes.
+`inference_model_reused` in the job events confirms a shard reused the loaded model.
 
 ## Recovering a completed output publication
 

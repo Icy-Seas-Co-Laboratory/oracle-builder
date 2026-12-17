@@ -1,4 +1,4 @@
-"""Pure planning helpers for ordered, durable inference shard chains.
+"""Planning and transactional helpers for durable inference shards.
 
 The service owns transactions and leases; this module only creates portable V1
 infer descriptors and validates the state transitions it must persist.
@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS inference_shards (
  item_ids_json TEXT NOT NULL, item_ids_sha256 TEXT NOT NULL, status TEXT NOT NULL,
  output_ref_json TEXT, job_id TEXT, PRIMARY KEY(inference_run_id, shard_id),
  UNIQUE(inference_run_id, ordinal)
-)
+);
+CREATE INDEX IF NOT EXISTS inference_shards_job_id ON inference_shards(job_id);
 """
 
 
@@ -116,10 +117,79 @@ class InferenceShardingMixin:
             ids = [item for item in ids if item in selected]
         plan = InferenceShardPlan(tuple(ids), shard_size=size, unsharded_threshold=size)
         if not plan.sharded: return None
-        for ordinal, item_ids in enumerate(plan.shards()):
+        parallel = json.loads(row["parameters_json"]).get("parallel_gpu", False)
+        shards = plan.shards()
+        for ordinal, item_ids in enumerate(shards):
             shard_id = f"shard-{ordinal:05d}"
-            db.execute("INSERT INTO inference_shards(inference_run_id,shard_id,ordinal,item_ids_json,item_ids_sha256,status) VALUES(?,?,?,?,?,?)", (row["inference_run_id"], shard_id, ordinal, json.dumps(item_ids), item_ids_digest(item_ids), "pending"))
-        return infer_shard_unit(work, shard_id="shard-00000", item_ids=plan.shards()[0])
+            job_id = None
+            if parallel:
+                if ordinal == 0:
+                    job_id = work.work_unit_id
+                else:
+                    unit = infer_shard_unit(self._new_inference_unit(work), shard_id=shard_id, item_ids=item_ids)
+                    job_id = unit.work_unit_id
+                    self._insert_inference_job(db, row, unit, now)
+            db.execute(
+                """INSERT INTO inference_shards(inference_run_id,shard_id,ordinal,item_ids_json,item_ids_sha256,status,job_id)
+                   VALUES(?,?,?,?,?,'pending',?)""",
+                (row["inference_run_id"], shard_id, ordinal, json.dumps(item_ids), item_ids_digest(item_ids), job_id),
+            )
+        return infer_shard_unit(work, shard_id="shard-00000", item_ids=shards[0])
+
+    @staticmethod
+    def _new_inference_unit(base: WorkUnit) -> WorkUnit:
+        job_id, attempt_id = str(uuid.uuid4()), str(uuid.uuid4())
+        return replace(base, work_unit_id=job_id, attempt_id=attempt_id,
+                       staging=ArtifactRef("staging", job_id, revision=attempt_id))
+
+    @staticmethod
+    def _insert_inference_job(db, run, unit: WorkUnit, now: str) -> None:
+        db.execute(
+            """INSERT INTO jobs(job_id,specification_id,oracle_serve_url,action,parameters_json,resources_json,
+               work_unit_json,work_unit_sha256,worker_pool_id,status,submitted_at,updated_at)
+               VALUES(?,NULL,?,'infer',?,?,?,?,?,'queued',?,?)""",
+            (unit.work_unit_id, f"pull://{run['worker_pool_id']}", "{}", json.dumps(unit.resources),
+             unit.canonical_json(), unit.sha256, run["worker_pool_id"], now, now),
+        )
+
+    @staticmethod
+    def _inference_run_for_job(db, job_id: str):
+        return db.execute(
+            """SELECT r.* FROM inference_runs r WHERE r.inference_run_id =
+               (SELECT s.inference_run_id FROM inference_shards s WHERE s.job_id=?)
+               OR r.job_id=?""", (job_id, job_id),
+        ).fetchone()
+
+    def _stop_inference_run(self, db, run, status: str, now: str, error: str | None = None) -> None:
+        changed = db.execute(
+            """UPDATE inference_runs SET status=?,error=?,completed_at=?,updated_at=?
+               WHERE inference_run_id=? AND status IN ('ready','queued','running')""",
+            (status, error, now, now, run["inference_run_id"]),
+        ).rowcount
+        if not changed:
+            return
+        jobs = db.execute(
+            """SELECT job_id,status FROM jobs WHERE (job_id=? OR job_id IN
+               (SELECT job_id FROM inference_shards WHERE inference_run_id=?))
+               AND status IN ('queued','leased','running','publishing','publication_paused')""",
+            (run["job_id"], run["inference_run_id"]),
+        ).fetchall()
+        for job in jobs:
+            job_id = job["job_id"]
+            if job["status"] == "queued":
+                db.execute(
+                    """UPDATE jobs SET status='cancelled',remote_status='cancelled',cancel_requested_at=?,
+                       cancelled_at=?,completed_at=?,updated_at=? WHERE job_id=?""",
+                    (now, now, now, now, job_id),
+                )
+                self._record_job_event_in_connection(db, job_id, "cancelled", "Inference run stopped", {})
+            else:
+                # A publication that has already made its commit decision can
+                # finish internally. Its output cannot promote a stopped run.
+                db.execute(
+                    """UPDATE jobs SET cancel_requested_at=COALESCE(cancel_requested_at,?),updated_at=?
+                       WHERE job_id=?""", (now, now, job_id),
+                )
 
     def _validate_inference_shard_output(self, path: str | Path, unit: WorkUnit) -> None:
         root = Path(path); artifact = json.loads((root / "artifact.json").read_text()); shard = json.loads((root / "inference_shard.json").read_text())
@@ -150,24 +220,48 @@ class InferenceShardingMixin:
         if actual != expected: raise ValueError("merged inference prediction rows do not match expected population")
 
     def _commit_inference_shard(self, db: sqlite3.Connection, job: Mapping[str, Any], lease_id: str, output_ref: ArtifactRef, now: str):
-        """Persist one shard output and enqueue exactly one successor atomically."""
-        run = db.execute("SELECT * FROM inference_runs WHERE job_id=?", (job["job_id"],)).fetchone()
-        if run is None: return None
-        unit = WorkUnit.from_dict(json.loads(job["work_unit_json"])); shard_id = unit.parameters.get("shard_id")
-        if not shard_id: return None
-        db.execute("UPDATE inference_shards SET status='completed',output_ref_json=?,job_id=? WHERE inference_run_id=? AND shard_id=?", (json.dumps(output_ref.to_dict(), sort_keys=True), job["job_id"], run["inference_run_id"], shard_id))
-        rows = db.execute("SELECT shard_id,item_ids_json,output_ref_json FROM inference_shards WHERE inference_run_id=? ORDER BY ordinal", (run["inference_run_id"],)).fetchall()
-        pending = next((row for row in rows if row[2] is None), None)
-        base = WorkUnit.from_dict(json.loads(run["work_unit_json"])); next_job_id = str(uuid.uuid4())
-        attempt_id = str(uuid.uuid4())
-        base = replace(base, work_unit_id=next_job_id, attempt_id=attempt_id, staging=ArtifactRef('staging', next_job_id, revision=attempt_id))
+        """Persist one shard output and schedule the merge once all shards commit."""
+        run = self._inference_run_for_job(db, job["job_id"])
+        if run is None or run["status"] not in {"queued", "running"}:
+            return None
+        unit = WorkUnit.from_dict(json.loads(job["work_unit_json"]))
+        shard_id = unit.parameters.get("shard_id")
+        if not shard_id:
+            return None
+        changed = db.execute(
+            """UPDATE inference_shards SET status='completed',output_ref_json=?,job_id=?
+               WHERE inference_run_id=? AND shard_id=? AND output_ref_json IS NULL""",
+            (json.dumps(output_ref.to_dict(), sort_keys=True), job["job_id"], run["inference_run_id"], shard_id),
+        ).rowcount
+        if not changed:
+            return None
+        rows = db.execute(
+            "SELECT * FROM inference_shards WHERE inference_run_id=? ORDER BY ordinal",
+            (run["inference_run_id"],),
+        ).fetchall()
+        pending = next((row for row in rows if row["output_ref_json"] is None), None)
+        parallel = json.loads(run["parameters_json"]).get("parallel_gpu", False)
+        if parallel and pending is not None:
+            if run["job_id"] == job["job_id"]:
+                db.execute(
+                    "UPDATE inference_runs SET job_id=?,updated_at=? WHERE inference_run_id=?",
+                    (pending["job_id"], now, run["inference_run_id"]),
+                )
+            return None
+        base = self._new_inference_unit(WorkUnit.from_dict(json.loads(run["work_unit_json"])))
         if pending is not None:
-            successor = infer_shard_unit(base, shard_id=str(pending[0]), item_ids=json.loads(pending[1]))
+            successor = infer_shard_unit(base, shard_id=pending["shard_id"], item_ids=json.loads(pending["item_ids_json"]))
         else:
-            refs = {str(row[0]): ArtifactRef.from_dict(json.loads(row[2])) for row in rows}
-            expected = [item for row in rows for item in json.loads(row[1])]
+            refs = {row["shard_id"]: ArtifactRef.from_dict(json.loads(row["output_ref_json"])) for row in rows}
+            expected = [item for row in rows for item in json.loads(row["item_ids_json"])]
+            if parallel:
+                # Merging SQLite predictions requires no GPU.
+                base = replace(base, resources={key: value for key, value in base.resources.items()
+                                                if key not in {"gpu_count", "gpu_ids"}})
             successor = merge_unit(base, expected_item_ids=expected, shard_outputs=refs)
-        encoded = successor.to_dict(); digest = successor.sha256
-        db.execute("INSERT INTO jobs(job_id,specification_id,oracle_serve_url,action,parameters_json,resources_json,work_unit_json,work_unit_sha256,worker_pool_id,status,submitted_at,updated_at) VALUES(?,NULL,?,'infer',?,?,?,?,?,'queued',?,?)", (next_job_id, f"pull://{run['worker_pool_id']}", json.dumps({}), run["resources_json"], json.dumps(encoded, sort_keys=True), digest, run["worker_pool_id"], now, now))
-        db.execute("UPDATE inference_runs SET job_id=?,status='queued',updated_at=? WHERE inference_run_id=?", (next_job_id, now, run["inference_run_id"]))
+        self._insert_inference_job(db, run, successor, now)
+        db.execute(
+            "UPDATE inference_runs SET job_id=?,status='queued',updated_at=? WHERE inference_run_id=?",
+            (successor.work_unit_id, now, run["inference_run_id"]),
+        )
         return successor

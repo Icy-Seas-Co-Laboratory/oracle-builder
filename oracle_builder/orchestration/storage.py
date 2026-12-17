@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import re
 import shutil
@@ -21,6 +22,8 @@ from threading import RLock
 from typing import Any, Callable, Iterator, Mapping, Protocol
 import uuid
 from secrets import token_urlsafe
+
+import zstandard
 
 from oracle_data_contracts.artifacts import (
     ArtifactIntegrityError,
@@ -180,6 +183,7 @@ class ArtifactStore(Protocol):
         job_id: str,
         expected_grant_id: str | None = None,
         chunk_size: int = 64 * 1024,
+        compression: str = "gzip",
     ) -> Iterator[bytes]: ...
 
 
@@ -420,9 +424,11 @@ class S3ReplicatedArtifactStore:
         return self.local.materialize_grant(grant, destination, lease_id=lease_id, job_id=job_id)
 
     def stream_grant_archive(self, grant: MaterializationGrant | str, *, lease_id: str, job_id: str,
-                             expected_grant_id: str | None = None, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+                             expected_grant_id: str | None = None, chunk_size: int = 64 * 1024,
+                             compression: str = "gzip") -> Iterator[bytes]:
         return self.local.stream_grant_archive(
-            grant, lease_id=lease_id, job_id=job_id, expected_grant_id=expected_grant_id, chunk_size=chunk_size,
+            grant, lease_id=lease_id, job_id=job_id, expected_grant_id=expected_grant_id,
+            chunk_size=chunk_size, compression=compression,
         )
 
 
@@ -950,8 +956,8 @@ class LocalArtifactStore:
             self._write_grants(grants)
 
     @staticmethod
-    def _write_archive(source: Path, output: Any) -> None:
-        """Write a deterministic, symlink-free gzip tar archive.
+    def _write_archive(source: Path, output: Any, *, compression: str) -> None:
+        """Write a symlink-free compressed tar archive.
 
         Artifacts are directory contracts.  The single top-level ``artifact``
         directory prevents a malicious filename from being extracted beside a
@@ -960,7 +966,16 @@ class LocalArtifactStore:
         files are rejected at the delivery boundary.
         """
         entries = [source, *sorted(source.rglob("*"), key=lambda path: path.as_posix())]
-        with tarfile.open(fileobj=output, mode="w:gz", format=tarfile.PAX_FORMAT) as archive:
+        with ExitStack() as stack:
+            if compression == "zstd":
+                # Prefer throughput when most members are already compressed.
+                compressor = zstandard.ZstdCompressor(level=1, write_checksum=True)
+                writer = stack.enter_context(compressor.stream_writer(output, closefd=False))
+                archive = stack.enter_context(tarfile.open(fileobj=writer, mode="w|", format=tarfile.PAX_FORMAT))
+            else:
+                archive = stack.enter_context(
+                    tarfile.open(fileobj=output, mode="w:gz", format=tarfile.PAX_FORMAT, compresslevel=4)
+                )
             for item in entries:
                 if item.is_symlink():
                     raise ValueError("artifact contains a symlink and cannot be delivered")
@@ -987,8 +1002,9 @@ class LocalArtifactStore:
         job_id: str,
         expected_grant_id: str | None = None,
         chunk_size: int = 64 * 1024,
+        compression: str = "gzip",
     ) -> Iterator[bytes]:
-        """Return a one-use gzip archive stream scoped to an active lease.
+        """Return a one-use archive stream scoped to an active lease.
 
         The archive is built in an unnamed temporary file before HTTP headers
         are sent, so invalid/missing artifacts fail as a normal client error
@@ -997,6 +1013,8 @@ class LocalArtifactStore:
         """
         if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1024:
             raise ValueError("chunk_size must be an integer of at least 1024")
+        if compression not in {"gzip", "zstd"}:
+            raise ValueError("unsupported artifact archive compression")
         grant_id, record = self._claim_grant(
             grant, lease_id=lease_id, job_id=job_id, expected_grant_id=expected_grant_id,
         )
@@ -1015,7 +1033,7 @@ class LocalArtifactStore:
                     self._verify_portable_file_payload(ref, snapshot)
                 except ArtifactIntegrityError as error:
                     raise ValueError(f"artifact integrity verification failed for {ref.uri}: {error}") from error
-                self._write_archive(snapshot, temporary)
+                self._write_archive(snapshot, temporary, compression=compression)
             size = temporary.tell()
             temporary.seek(0)
         except Exception:

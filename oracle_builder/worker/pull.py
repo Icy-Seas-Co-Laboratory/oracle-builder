@@ -3,11 +3,12 @@
 The control plane supplies portable artifact references and short-lived
 delivery grants, never paths or commands.  This module materializes those
 artifacts below a worker-owned scratch directory and gives a deliberately
-narrow executor that local view.  It is intentionally stdlib-only so a
-remote worker does not need the orchestrator's storage implementation.
+narrow executor that local view. Remote workers do not need the
+orchestrator's storage implementation.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import io
@@ -27,6 +28,8 @@ import urllib.error
 import urllib.request
 import uuid
 from typing import Any, Mapping, Protocol
+
+import zstandard
 
 from oracle_data_contracts.batch_memory import batch_memory_candidate, merge_batch_memory
 from oracle_data_contracts.work_units import WorkUnit, WorkUnitError, parse_work_unit
@@ -719,6 +722,10 @@ class InferenceExecutor:
 
     _SPLITS = {"all", "train", "validation", "test"}
 
+    def __init__(self, *, reuse_model: bool = False):
+        self.reuse_model = reuse_model
+        self.loaded_model = None
+
     def execute(self, *, work_unit: Mapping[str, Any], inputs: Mapping[str, Path],
                 configuration: Path | None, staging: Path,
                 emit_event: Callable[[str, str, Mapping[str, Any] | None], None]) -> Mapping[str, Any]:
@@ -754,8 +761,16 @@ class InferenceExecutor:
         raw_inputs = work_unit.get("inputs")
         if not isinstance(raw_inputs, Mapping):
             raise PullProtocolError("infer work-unit inputs must be an object")
-        from oracle_builder.inference.workflow import InferenceRequest, run_inference
+        from oracle_builder.inference.workflow import InferenceRequest, load_inference_model, run_inference
         emit_event("inference_starting", "Starting sealed batch inference", {"action": "infer", "split": split})
+        loaded_kwargs = {}
+        if self.reuse_model:
+            if self.loaded_model is None or self.loaded_model.path != model.resolve():
+                emit_event("inference_loading", "Loading sealed model artifact", None)
+                self.loaded_model = load_inference_model(model.resolve())
+            else:
+                emit_event("inference_model_reused", "Reusing loaded model for this shard", None)
+            loaded_kwargs["loaded"] = self.loaded_model
         manifest = run_inference(InferenceRequest(
             model_run=str(model), input=str(dataset / "payload"), output_dir=str(staging),
             split=split, prediction_set=prediction_set,
@@ -763,7 +778,7 @@ class InferenceExecutor:
             lineage={"work_unit_id": work_unit.get("work_unit_id"), "attempt_id": work_unit.get("attempt_id")},
             model_reference=raw_inputs.get("model") if isinstance(raw_inputs.get("model"), Mapping) else None,
             input_reference=raw_inputs.get("input") if isinstance(raw_inputs.get("input"), Mapping) else None,
-        ), progress=emit_event)
+        ), progress=emit_event, **loaded_kwargs)
         emit_event("inference_complete", "Sealed batch inference completed", {"artifact_id": manifest["artifact_id"], "records": manifest["outputs"]["records"]})
         return {"artifact_root": ".", "artifact_id": manifest["artifact_id"], "records": manifest["outputs"]["records"]}
 
@@ -841,6 +856,7 @@ class OrchestratorPullClient:
         self, method: str, path: str, *, worker_token: str, lease_token: str,
         artifact_token: str | None = None, body: bytes | None = None,
         content_type: str | None = None,
+        artifact_compression: str | None = None,
     ) -> bytes:
         request = urllib.request.Request(self.base_url + path, data=body, method=method)
         request.add_header("Accept", "application/x-tar, application/octet-stream")
@@ -848,6 +864,8 @@ class OrchestratorPullClient:
         request.add_header("X-Oracle-Lease-Token", lease_token)
         if artifact_token:
             request.add_header("X-Oracle-Artifact-Grant", artifact_token)
+        if artifact_compression:
+            request.add_header("X-Oracle-Artifact-Compression", artifact_compression)
         if content_type:
             request.add_header("Content-Type", content_type)
         try:
@@ -1005,6 +1023,7 @@ class OrchestratorPullClient:
         return self._binary_request(
             "GET", download_path,
             worker_token=worker_token, lease_token=lease_token, artifact_token=artifact_token,
+            artifact_compression="zstd",
         )
 
     def publish_staging(
@@ -1081,31 +1100,39 @@ def _safe_member_path(destination: Path, member_name: str) -> Path:
 
 
 def extract_tar_safely(archive: bytes, destination: Path) -> None:
-    """Extract a normal-file/directory tar without links or device entries."""
+    """Extract a normal-file/directory tar in one pass into private scratch."""
     destination.mkdir(parents=True, exist_ok=False)
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:*") as tar:
-            for member in tar.getmembers():
-                _safe_member_path(destination, member.name)
-                if not (member.isdir() or member.isfile()):
-                    raise PullProtocolError("artifact archive contains a link or special file")
-            # Members were fully validated before extraction (not use
-            # extractall's path filtering, which differs by Python version).
-            for member in tar.getmembers():
+        with ExitStack() as stack:
+            data = stack.enter_context(io.BytesIO(archive))
+            mode = "r|*"
+            if archive.startswith(zstandard.FRAME_HEADER):
+                reader = stack.enter_context(zstandard.ZstdDecompressor().stream_reader(data))
+                mode = "r|"
+            else:
+                reader = data
+            tar = stack.enter_context(tarfile.open(fileobj=reader, mode=mode))
+            for member in tar:
                 target = _safe_member_path(destination, member.name)
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
-                else:
+                elif member.isfile():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     source = tar.extractfile(member)
                     if source is None:
                         raise PullProtocolError("artifact archive member could not be read")
                     with source, target.open("xb") as output:
                         shutil.copyfileobj(source, output)
+                else:
+                    raise PullProtocolError("artifact archive contains a link or special file")
+            # Read through the zstd frame checksum, which may follow the tar EOF.
+            if reader is not data:
+                while reader.read(1024 * 1024):
+                    pass
     except PullProtocolError:
         shutil.rmtree(destination, ignore_errors=True)
         raise
-    except (tarfile.TarError, OSError) as exc:
+    except (tarfile.TarError, EOFError, OSError, zstandard.ZstdError) as exc:
         shutil.rmtree(destination, ignore_errors=True)
         raise PullProtocolError(f"artifact archive could not be extracted: {exc}") from exc
 
@@ -1333,12 +1360,20 @@ class PullWorkerRuntime:
         self.executor = executor
         self.supervised = supervised
         self.artifact_cache = None
+        self.resident_inference = None
         self._last_cache_maintenance = float("-inf")
         if supervised:
             from oracle_builder.worker.cache import WorkerArtifactCache
             self.artifact_cache = WorkerArtifactCache(self.scratch_root / 'artifact-cache')
 
+    def close_resident_inference(self) -> None:
+        resident, self.resident_inference = self.resident_inference, None
+        if resident is not None:
+            resident.close()
+
     def maintain_caches(self) -> None:
+        if self.resident_inference is not None and self.resident_inference.expired():
+            self.close_resident_inference()
         now = time.monotonic()
         if now - self._last_cache_maintenance < 60:
             return
@@ -1402,14 +1437,24 @@ class PullWorkerRuntime:
         _prune_retained_output_files(destination, archive_name)
         return destination
 
-    def _materialize_ref(self, ref: Mapping[str, Any], *, lease_id: str, worker_token: str, lease_token: str, destination: Path) -> Path:
+    def _materialize_ref(self, ref: Mapping[str, Any], *, lease_id: str, worker_token: str, lease_token: str, destination: Path, resident=None) -> Path:
         delivery = self.client.artifact_grant(
             lease_id=lease_id, worker_token=worker_token, lease_token=lease_token, ref=ref,
         )
         grant = delivery.get("grant")
         if not isinstance(grant, Mapping):
             raise PullProtocolError("artifact delivery response is missing a grant")
-        if self.artifact_cache and grant.get('content_manifest_sha256'):
+        digest = grant.get("content_manifest_sha256")
+        if resident is not None and resident.model_path is not None:
+            if resident.model_grant_digest == digest and resident.model_path.is_dir():
+                return resident.model_path
+            # The delivery identity changed under the same model reference.
+            # Fall back to a fresh, lease-scoped materialization.
+            self.close_resident_inference()
+            resident = None
+        if resident is not None:
+            destination = Path(resident.workspace.name) / "model"
+        if self.artifact_cache and digest:
             from oracle_data_contracts.artifacts import ArtifactRef
             def fetch(temporary):
                 archive = self.client.download_artifact(worker_token=worker_token, lease_token=lease_token,
@@ -1423,7 +1468,10 @@ class PullWorkerRuntime:
                 wrapper.mkdir()
                 root.replace(wrapper / 'payload')
                 return wrapper
-            return self.artifact_cache.materialize_to(ArtifactRef.from_dict(ref), grant, fetch, destination / 'artifact')
+            root = self.artifact_cache.materialize_to(ArtifactRef.from_dict(ref), grant, fetch, destination / 'artifact')
+            if resident is not None:
+                resident.model_path, resident.model_grant_digest = root, digest
+            return root
         archive = self.client.download_artifact(
             worker_token=worker_token, lease_token=lease_token,
             download_path=_grant_value(delivery, "download_path"), artifact_token=_grant_value(grant, "token"),
@@ -1443,6 +1491,8 @@ class PullWorkerRuntime:
             if directory_content_digest(artifact_root) != expected_digest:
                 shutil.rmtree(destination, ignore_errors=True)
                 raise PullProtocolError('Materialized artifact content does not match its authenticated grant')
+        if resident is not None:
+            resident.model_path, resident.model_grant_digest = artifact_root, digest
         return artifact_root
 
     def _cancellation_requested(self, *, lease_id: str, worker_token: str, lease_token: str) -> bool:
@@ -1478,11 +1528,13 @@ class PullWorkerRuntime:
         raw_inputs = work_unit.get("inputs")
         if not isinstance(raw_inputs, Mapping):
             raise PullProtocolError("work unit must include portable input references")
+        is_inference_merge = parsed_unit.action == "infer" and bool(parsed_unit.parameters.get("merge_item_ids"))
         scratch: Path | None = None
         inputs: dict[str, Path] = {}
         keepalive: _LeaseKeepalive | None = None
         control = None
         retained_recovery = False
+        resident_lease_succeeded = False
         try:
             def emit(event_type: str, message: str, data: Mapping[str, Any] | None = None) -> None:
                 self.client.events(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token, events=[{
@@ -1527,12 +1579,32 @@ class PullWorkerRuntime:
                     interval_seconds=renew_interval_seconds or max(1.0, lease_ttl_seconds / 2),
                 )
                 keepalive.start()
+            model_ref = raw_inputs.get("model")
+            resident_key = None
+            if (control and parsed_unit.action == "infer" and parsed_unit.parameters.get("shard_id")
+                    and isinstance(model_ref, Mapping) and model_ref.get("fingerprint_sha256")):
+                resident_key = (parsed_unit.specification_id, model_ref)
+            resident = self.resident_inference
+            if resident is not None and (resident.key != resident_key or resident.expired()):
+                self.close_resident_inference()
+                resident = None
+            if resident_key is not None and resident is None:
+                from oracle_builder.worker.supervisor import ResidentInference
+                resident = self.resident_inference = ResidentInference(self.scratch_root, resident_key)
             materialization_started = time.perf_counter()
             emit("materializing", "Worker is materializing leased artifacts", {"worker_id": worker_id})
             for name, ref in raw_inputs.items():
                 if not isinstance(name, str) or not name or not isinstance(ref, Mapping):
                     raise PullProtocolError("work-unit input artifact reference is invalid")
-                inputs[name] = self._materialize_ref(ref, lease_id=lease_id, worker_token=worker_token, lease_token=lease_token, destination=scratch / "inputs" / name)
+                # The merge needs only the published predictions. The model
+                # and dataset remain in the work unit for provenance.
+                if is_inference_merge and name in {"model", "input"}:
+                    continue
+                model_cache = {"resident": resident} if resident is not None and name == "model" else {}
+                inputs[name] = self._materialize_ref(
+                    ref, lease_id=lease_id, worker_token=worker_token, lease_token=lease_token,
+                    destination=scratch / "inputs" / name, **model_cache,
+                )
                 if control:
                     control.check()
                 if self._cancellation_requested(lease_id=lease_id, worker_token=worker_token, lease_token=lease_token):
@@ -1549,7 +1621,9 @@ class PullWorkerRuntime:
             emit("executing", "Worker started execution", {})
             if control:
                 from oracle_builder.worker.supervisor import execute_supervised
-                result = execute_supervised(work_unit=work_unit, inputs=inputs, configuration=configuration, staging=staging, emit_event=emit, control=control)
+                resident = self.resident_inference
+                result = execute_supervised(work_unit=work_unit, inputs=inputs, configuration=configuration, staging=staging,
+                                            emit_event=emit, control=control, **({"resident": resident} if resident else {}))
             else:
                 result = self.executor.execute(work_unit=work_unit, inputs=inputs, configuration=configuration, staging=staging, emit_event=emit)
             stage_timing("execution", execution_started, "Worker execution completed")
@@ -1604,6 +1678,9 @@ class PullWorkerRuntime:
                     raise
                 context = "completion receipt was not confirmed" if completion_requested else "output publication interrupted"
                 raise OutputPublicationError(f"{context}: {exc}") from exc
+            resident_lease_succeeded = True
+            if self.resident_inference is not None:
+                self.resident_inference.last_used = time.monotonic()
             return {"status": "succeeded", "result": dict(result or {})}
         except ExecutionInterrupted as exc:
             if exc.command and exc.action in {'stop_now', 'restart'}:
@@ -1637,6 +1714,8 @@ class PullWorkerRuntime:
                 pass
             raise
         finally:
+            if not resident_lease_succeeded:
+                self.close_resident_inference()
             if control:
                 control.stop()
             if keepalive is not None:
@@ -1813,63 +1892,68 @@ class PullWorkerLoop:
         completed = 0
         recovery_retry_seconds = 5.0
         poll_failures = 0
-        while not stop.is_set() and (max_jobs is None or completed < max_jobs):
-            maintain_caches = getattr(self.runtime, "maintain_caches", None)
-            if callable(maintain_caches):
-                maintain_caches()
-            retained = self._retained_outputs(credentials.worker_id)
-            if retained:
+        try:
+            while not stop.is_set() and (max_jobs is None or completed < max_jobs):
+                maintain_caches = getattr(self.runtime, "maintain_caches", None)
+                if callable(maintain_caches):
+                    maintain_caches()
+                retained = self._retained_outputs(credentials.worker_id)
+                if retained:
+                    try:
+                        recover_retained_output(
+                            self.client, recovery_dir=retained[0],
+                            worker_id=credentials.worker_id, worker_token=credentials.worker_token,
+                        )
+                        completed += 1
+                        recovery_retry_seconds = 5.0
+                    except (OSError, ValueError, PullProtocolError) as exc:
+                        # Keep the archive and retry with fresh credentials. Never
+                        # accept another lease while prior output awaits publication.
+                        print(f"Output publication recovery will retry: {exc}", file=sys.stderr, flush=True)
+                        stop.wait(recovery_retry_seconds)
+                        recovery_retry_seconds = min(60.0, recovery_retry_seconds * 2)
+                    if once:
+                        break
+                    continue
                 try:
-                    recover_retained_output(
-                        self.client, recovery_dir=retained[0],
-                        worker_id=credentials.worker_id, worker_token=credentials.worker_token,
-                    )
-                    completed += 1
-                    recovery_retry_seconds = 5.0
-                except (OSError, ValueError, PullProtocolError) as exc:
-                    # Keep the archive and retry with fresh credentials. Never
-                    # accept another lease while prior output awaits publication.
-                    print(f"Output publication recovery will retry: {exc}", file=sys.stderr, flush=True)
-                    stop.wait(recovery_retry_seconds)
-                    recovery_retry_seconds = min(60.0, recovery_retry_seconds * 2)
+                    scratch_root = getattr(self.runtime, "scratch_root", None)
+                    capacity = {"storage_ready": has_storage_capacity(Path(scratch_root))} if scratch_root is not None else {}
+                    lease = self.client.poll(worker_id=credentials.worker_id, worker_token=credentials.worker_token,
+                                             ttl_seconds=self.lease_ttl_seconds, capabilities=self.capabilities, **capacity)
+                except PullProtocolError as exc:
+                    status_code = getattr(exc, "status_code", None)
+                    retryable = status_code is None or status_code in {408, 425, 429} or status_code >= 500
+                    if not retryable:
+                        raise
+                    delay = min(60.0, max(1.0, self.poll_interval_seconds) * (2 ** min(poll_failures, 6)))
+                    print(f"Worker poll failed; retrying in {delay:g}s: {exc}", file=sys.stderr, flush=True)
+                    stop.wait(delay)
+                    poll_failures += 1
+                    continue
+                poll_failures = 0
+                if lease is None:
+                    if once:
+                        break
+                    stop.wait(self.poll_interval_seconds)
+                    continue
+                try:
+                    self.runtime.run_lease(worker_id=credentials.worker_id, worker_token=credentials.worker_token,
+                                           lease_response=lease, lease_ttl_seconds=self.lease_ttl_seconds)
+                except OutputPublicationError:
+                    # run_lease retained the archive. The next loop iteration
+                    # recovers it before this worker is allowed to poll again.
+                    continue
+                except Exception:
+                    # run_lease reports a failed completion when connectivity
+                    # permits.  Continue so a single bad unit cannot kill a fleet.
+                    pass
+                completed += 1
                 if once:
                     break
-                continue
-            try:
-                scratch_root = getattr(self.runtime, "scratch_root", None)
-                capacity = {"storage_ready": has_storage_capacity(Path(scratch_root))} if scratch_root is not None else {}
-                lease = self.client.poll(worker_id=credentials.worker_id, worker_token=credentials.worker_token,
-                                         ttl_seconds=self.lease_ttl_seconds, capabilities=self.capabilities, **capacity)
-            except PullProtocolError as exc:
-                status_code = getattr(exc, "status_code", None)
-                retryable = status_code is None or status_code in {408, 425, 429} or status_code >= 500
-                if not retryable:
-                    raise
-                delay = min(60.0, max(1.0, self.poll_interval_seconds) * (2 ** min(poll_failures, 6)))
-                print(f"Worker poll failed; retrying in {delay:g}s: {exc}", file=sys.stderr, flush=True)
-                stop.wait(delay)
-                poll_failures += 1
-                continue
-            poll_failures = 0
-            if lease is None:
-                if once:
-                    break
-                stop.wait(self.poll_interval_seconds)
-                continue
-            try:
-                self.runtime.run_lease(worker_id=credentials.worker_id, worker_token=credentials.worker_token,
-                                       lease_response=lease, lease_ttl_seconds=self.lease_ttl_seconds)
-            except OutputPublicationError:
-                # run_lease retained the archive. The next loop iteration
-                # recovers it before this worker is allowed to poll again.
-                continue
-            except Exception:
-                # run_lease reports a failed completion when connectivity
-                # permits.  Continue so a single bad unit cannot kill a fleet.
-                pass
-            completed += 1
-            if once:
-                break
+        finally:
+            close_resident = getattr(self.runtime, "close_resident_inference", None)
+            if callable(close_resident):
+                close_resident()
         return completed
 
 
