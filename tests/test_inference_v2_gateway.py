@@ -2,14 +2,18 @@
 
 from hashlib import sha256
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from oracle_builder.orchestration.api import create_app
 from oracle_builder.orchestration.pca_read import PcaUnavailable
+from oracle_builder.orchestration import resident_fleet
 from test_pca_read import _artifact
 
 
@@ -19,6 +23,66 @@ ARTIFACT = {
     "status": "complete", "fingerprint_sha256": FINGERPRINT,
     "name": "Ready model", "task": "classification", "path": "/private/never-expose",
 }
+
+
+def test_resident_worker_keeps_model_between_polls_then_yields(monkeypatch):
+    monkeypatch.setattr(resident_fleet, "_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(resident_fleet, "_RESIDENT_IDLE_SECONDS", 2)
+    idle_poll = Event()
+    yield_requested = Event()
+    lease_ready = Event()
+    finished = Event()
+
+    def should_yield(_):
+        if lease_ready.is_set():
+            idle_poll.set()
+        return yield_requested.is_set()
+
+    orchestrator = SimpleNamespace(
+        authenticate_worker=lambda **_: {
+            "state": "idle",
+            "capabilities": {
+                "resident_inference_v1": True, "actions": ["infer"], "gpu_ids": ["0"],
+            },
+        },
+        resident_should_yield=should_yield,
+        resident_stop_requested=lambda _: False,
+        start_resident_lease=lambda **_: {
+            "lease": {"lease_id": "lease", "lease_token": "lease-token"},
+            "model_ref": {}, "gpu_id": "0",
+        },
+        resident_lease_ready=lambda _: lease_ready.set(),
+        finish_resident_lease=lambda *args, **kwargs: finished.set(),
+    )
+    app = FastAPI()
+    fleet = resident_fleet.register_resident_workers(app, orchestrator)
+
+    @app.post("/predict")
+    async def predict():
+        return (await fleet.forward(ARTIFACT, "predict", None)).content.decode()
+
+    with TestClient(app) as client, ThreadPoolExecutor(1) as executor:
+        with client.websocket_connect("/v1/workers/worker/resident", headers={"Authorization": "Bearer token"}) as ws:
+            first = executor.submit(client.post, "/predict")
+            assert ws.receive_json()["type"] == "start"
+            ws.send_json({"type": "ready"})
+            assert ws.receive_json()["type"] == "request"
+            ws.send_json({"status": 200})
+            ws.send_bytes(b"first")
+            assert first.result(timeout=2).json() == "first"
+            assert idle_poll.wait(timeout=2)
+            idle_poll.clear()
+            assert idle_poll.wait(timeout=2)
+
+            second = executor.submit(client.post, "/predict")
+            assert ws.receive_json()["type"] == "request"
+            ws.send_json({"status": 200})
+            ws.send_bytes(b"second")
+            assert second.result(timeout=2).json() == "second"
+            yield_requested.set()
+            assert ws.receive_json()["type"] == "stop"
+            ws.send_json({"type": "stopped"})
+            assert finished.wait(timeout=2)
 
 
 class _Catalog:

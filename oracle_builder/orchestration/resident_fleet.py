@@ -12,6 +12,11 @@ from oracle_data_contracts.inference_v2 import V2_NPZ_MEDIA_TYPE
 
 from oracle_builder.orchestration.resident_leases import resident_gpu
 
+_POLL_SECONDS = 3
+_RESIDENT_IDLE_SECONDS = 60
+_ASSIGNMENT_TIMEOUT_SECONDS = 40
+_RESPONSE_DEADLINE_SECONDS = 115
+
 
 @dataclass
 class ResidentRequest:
@@ -39,7 +44,9 @@ class ResidentFleet:
     async def forward(self, artifact: dict, action: str, payload: bytes | None) -> httpx.Response:
         if self.waiting >= 128:
             raise HTTPException(503, "Resident inference queue is full")
-        request = ResidentRequest(artifact, action, payload, asyncio.get_running_loop().create_future())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESPONSE_DEADLINE_SECONDS
+        request = ResidentRequest(artifact, action, payload, loop.create_future())
         async def assign() -> None:
             while True:
                 ready = [slot for slot in self.slots.values() if not slot.busy
@@ -56,14 +63,14 @@ class ResidentFleet:
 
         self.waiting += 1
         try:
-            await asyncio.wait_for(assign(), timeout=10)
+            await asyncio.wait_for(assign(), timeout=_ASSIGNMENT_TIMEOUT_SECONDS)
         except (asyncio.TimeoutError, TimeoutError) as exc:
             request.result.cancel()
             raise HTTPException(503, "No resident GPU worker is currently available") from exc
         finally:
             self.waiting -= 1
         try:
-            return await asyncio.wait_for(request.result, timeout=115)
+            return await asyncio.wait_for(request.result, timeout=deadline - loop.time())
         except (asyncio.TimeoutError, TimeoutError) as exc:
             raise HTTPException(503, "Resident GPU worker did not respond in time") from exc
 
@@ -102,6 +109,8 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
         pending = None
         failed = False
         connected = False
+        idle_deadline = None
+        loop = asyncio.get_running_loop()
         try:
             await websocket.accept()
             connected = True
@@ -117,9 +126,13 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                     slot.busy = False
                     fleet.available.set()
                 try:
-                    pending = await asyncio.wait_for(slot.requests.get(), timeout=15 if lease else 3)
+                    pending = await asyncio.wait_for(slot.requests.get(), timeout=_POLL_SECONDS)
                 except (asyncio.TimeoutError, TimeoutError):
-                    break
+                    if lease is None or (idle_deadline is not None and loop.time() >= idle_deadline):
+                        break
+                    # Stay warm between bursts while still yielding promptly to
+                    # batch work or an operator stop on the next poll.
+                    continue
                 if pending.result.cancelled():
                     pending = None
                     if lease is None:
@@ -143,6 +156,7 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                         failed = True
                         break
                     await run_in_threadpool(orchestrator.resident_lease_ready, lease["lease_id"])
+                    idle_deadline = loop.time() + _RESIDENT_IDLE_SECONDS
                 if pending.result.cancelled():
                     pending = None
                     if lease is None:
@@ -165,6 +179,7 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                 if not pending.result.done():
                     media_type = V2_NPZ_MEDIA_TYPE if status == 200 and pending.action == "predict" else "application/json"
                     pending.result.set_result(httpx.Response(status, content=content, headers={"content-type": media_type}))
+                idle_deadline = loop.time() + _RESIDENT_IDLE_SECONDS
                 pending = None
         except WebSocketDisconnect:
             connected = False
