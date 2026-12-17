@@ -165,3 +165,45 @@ it('pauses and resumes pool and worker admission and stops or starts a deploymen
 	await vi.waitFor(() => expect(button('Stop GPU process')).toBeTruthy());
 	expect(apiMock.startWorkerDeployment).toHaveBeenCalledWith('dep');
 });
+
+it('pages lease history without changing fleet totals and clamps the page after refresh', async () => {
+	const { publishOperationalRefresh } = await import('$lib/operational-refresh');
+	const leases = Array.from({ length: 23 }, (_, index) => ({
+		lease_id: `lease-${23 - index}`, status: index === 22 ? 'active' : 'released',
+		output_ref: index === 21 ? { kind: 'model', artifact_id: 'old-output' } : null
+	}));
+	apiMock.workerPools.mockResolvedValue({ pools: [] });
+	apiMock.registeredWorkers.mockResolvedValue({ workers: [] });
+	apiMock.workerLeases.mockResolvedValue({ leases });
+	apiMock.queuedRuns.mockResolvedValue({ queued_runs: [] });
+	apiMock.workerDeploymentProfiles.mockResolvedValue({ profiles: [] });
+	apiMock.workerDeployments.mockResolvedValue({ deployments: [] });
+	mounted.push(mount(WorkerFleetView, { target: document.body, props: { mode: 'workers' } }));
+
+	const history = () => document.querySelector<HTMLElement>('section[aria-labelledby="lease-history-title"]')!;
+	const rows = () => [...history().querySelectorAll('tbody tr')].map((row) => row.querySelector('td')?.textContent);
+	const controls = () => history().querySelectorAll<HTMLButtonElement>('nav button');
+	await vi.waitFor(() => expect(rows().length).toBe(10));
+	expect(rows()[0]).toBe('lease-23');
+	expect(controls()[0].disabled).toBe(true);
+	expect(document.querySelector('.fleet-stats')?.textContent).toContain('Active leases1');
+	expect(document.querySelector('.fleet-stats')?.textContent).toContain('Published outputs1');
+
+	controls()[1].click();
+	await tick();
+	expect(rows()[0]).toBe('lease-13');
+	expect(history().textContent).toContain('Showing 11–20 of 23');
+	controls()[1].click();
+	await tick();
+	expect(rows()).toEqual(['lease-3', 'lease-2', 'lease-1']);
+	expect(history().textContent).toContain('old-output');
+	expect(controls()[1].disabled).toBe(true);
+
+	apiMock.workerLeases.mockResolvedValue({ leases: leases.slice(0, 12) });
+	publishOperationalRefresh('manual');
+	await vi.waitFor(() => expect(rows()).toEqual(['lease-13', 'lease-12']));
+	expect(history().textContent).toContain('Showing 11–12 of 12');
+	controls()[0].click();
+	await tick();
+	expect(rows()[0]).toBe('lease-23');
+});

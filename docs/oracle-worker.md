@@ -189,6 +189,8 @@ Open **Workers** with an operator token on a secured Orchestrator.
   including workers launched outside the Orchestrator. The process lifecycle
   of an externally launched worker stays with its launcher. Resuming a pool
   preserves the pause state of individual workers.
+- **Leases and outputs** shows ten leases at a time, newest first. Use
+  **Previous** and **Next** to browse the history.
 
 ## Managed deployments
 

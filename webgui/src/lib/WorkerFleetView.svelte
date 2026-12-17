@@ -230,7 +230,9 @@
 	let showPastWorkers = false;
 	let showPastPools = true;
 	let showOtherPoolChoices = false;
+	const leasePageSize = 10;
 	let leases: RecordValue[] = [];
+	let leaseOffset = 0;
 	let definitions: RecordValue[] = [];
 	let selectedDefinitionDetail: RecordValue | null = null;
 	let selectedDefinitionRequest = '';
@@ -308,6 +310,7 @@
 		const cpu = typeof capabilities.cpu_capacity === 'number' ? ` · ${capabilities.cpu_capacity} CPU` : '';
 		return `${supported} · ${gpuText}${cpu}`;
 	};
+	$: visibleLeases = leases.slice(leaseOffset, leaseOffset + leasePageSize);
 	$: activeLeases = leases.filter(isActive);
 	$: publishedOutputs = leases.filter((lease) => Object.keys(output(lease)).length > 0);
 	$: activeWorkers = workers.filter(isCurrentWorker);
@@ -387,6 +390,7 @@
 			pools = records(poolResult.pools);
 			workers = records(workerResult.workers);
 			leases = records(leaseResult.leases);
+			leaseOffset = Math.min(leaseOffset, Math.max(0, Math.ceil(leases.length / leasePageSize) - 1) * leasePageSize);
 			definitions = records(definitionResult.definitions);
 			datasets = records(datasetResult.datasets).filter((dataset) => String(dataset.lifecycle) === 'frozen');
 			const preferredDefinitionKey = `${preferredDefinitionId}:${preferredDefinitionRevision}`;
@@ -641,11 +645,58 @@
 
 	{/if}
 	<WorkerDeployments {pools} {workers} onchanged={(message) => { onchanged(message); void load(); }} />
-	{#if loaded}<section class="panel"><div class="panel-head"><div><h2>Leases and outputs</h2></div></div>{#if leases.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Lease</th><th>Worker</th><th>Job</th><th>Status</th><th>Expires / released</th><th>Published output</th></tr></thead><tbody>{#each leases as lease}<tr><td><code>{text(lease.lease_id)}</code></td><td>{text(workers.find((worker) => String(worker.worker_id) === String(lease.worker_id))?.name, text(lease.worker_id))}</td><td>{#if lease.activity === 'resident_inference'}<strong>Resident inference</strong><small class="code">{text(lease.gpu_id)}</small>{/if}<code>{text(lease.job_id)}</code></td><td><span class="status {text(lease.status)}">{text(lease.status)}</span>{#if lease.outcome}<small>{text(lease.outcome)}</small>{/if}</td><td>{text(lease.released_at ?? lease.expires_at)}</td><td>{#if Object.keys(output(lease)).length}<strong>{text(output(lease).kind)}</strong><small class="code">{text(output(lease).artifact_id)} · rev {text(output(lease).revision)}</small>{:else}<small>Not published</small>{/if}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No durable pull-worker leases have been issued yet.</p>{/if}</section>{/if}
+	{#if loaded}
+		<section class="panel" aria-labelledby="lease-history-title">
+			<div class="panel-head"><h2 id="lease-history-title">Leases and outputs</h2></div>
+			{#if leases.length}
+				<div class="table-scroll">
+					<table class="fleet-table">
+						<thead><tr><th>Lease</th><th>Worker</th><th>Job</th><th>Status</th><th>Expires / released</th><th>Published output</th></tr></thead>
+						<tbody>
+							{#each visibleLeases as lease (lease.lease_id)}
+								<tr>
+									<td><code>{text(lease.lease_id)}</code></td>
+									<td>{text(workers.find((worker) => String(worker.worker_id) === String(lease.worker_id))?.name, text(lease.worker_id))}</td>
+									<td>
+										{#if lease.activity === 'resident_inference'}<strong>Resident inference</strong><small class="code">{text(lease.gpu_id)}</small>{/if}
+										<code>{text(lease.job_id)}</code>
+									</td>
+									<td>
+										<span class="status {text(lease.status)}">{text(lease.status)}</span>
+										{#if lease.outcome}<small>{text(lease.outcome)}</small>{/if}
+									</td>
+									<td>{text(lease.released_at ?? lease.expires_at)}</td>
+									<td>
+										{#if Object.keys(output(lease)).length}
+											<strong>{text(output(lease).kind)}</strong>
+											<small class="code">{text(output(lease).artifact_id)} · rev {text(output(lease).revision)}</small>
+										{:else}<small>Not published</small>{/if}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+				{#if leases.length > leasePageSize}
+					<nav class="lease-pagination" aria-label="Lease history pages">
+						<span aria-live="polite">Showing {leaseOffset + 1}–{leaseOffset + visibleLeases.length} of {leases.length}</span>
+						<button type="button" class="secondary small" disabled={leaseOffset === 0}
+							on:click={() => leaseOffset -= leasePageSize}>Previous</button>
+						<button type="button" class="secondary small" disabled={leaseOffset + leasePageSize >= leases.length}
+							on:click={() => leaseOffset += leasePageSize}>Next</button>
+					</nav>
+				{/if}
+			{:else}
+				<p class="empty">No durable pull-worker leases have been issued yet.</p>
+			{/if}
+		</section>
+	{/if}
 {/if}
 
 
 <style>
+	.lease-pagination { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:.5rem; margin-top:.75rem; }
+	.lease-pagination span { color:var(--muted); font-size:.8rem; margin-right:auto; }
 	.epoch-summary { color: var(--muted); font-size: .8rem; }
 	.fleet-actions { display: flex; justify-content: end; margin-bottom: .5rem; }
 	.run-rename-form{display:flex;flex-wrap:wrap;gap:.3rem;margin-bottom:.3rem}.run-rename-form input{min-width:10rem;max-width:16rem;min-height:2rem}
