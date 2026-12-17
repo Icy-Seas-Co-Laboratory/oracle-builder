@@ -308,15 +308,30 @@ the worker container. Upgraded workers automatically offer resident inference
 when idle. They connect outbound to the Orchestrator, receive a leased model
 reference, and download it using the lease's artifact grant. Separate GPUs
 serve independent requests concurrently. If a compatible batch job is waiting,
-resident inference finishes its current request, unloads the model, and gives
+resident inference drains dispatched requests, unloads the model, and gives
 the worker back to the batch scheduler. A warm allocation also releases its
 GPU after an idle interval.
 
-An upgraded Orchestrator and worker can send one additional request for the
-same model while a prediction is active. The worker can receive and decode
-that request while the GPU is busy. The resident runtime controls model
-execution, and the worker returns both responses in request order. Older
-workers continue to receive one request at a time.
+The Orchestrator and worker negotiate a bounded number of outstanding
+prediction requests for the same model. The worker can receive and decode
+requests while the GPU is busy, while returning responses in request order.
+An older worker uses the lookahead capacity it advertises.
+
+The fleet prefers idle workers already serving the same sealed artifact and
+uses their spare lookahead capacity for short bursts. Sustained demand can
+use additional GPUs. A cold request can reclaim an idle GPU before the warm
+model's expiration. The scheduler weighs recent use and observed warmup
+cost, and gives an aging cold request a turn at the next idle boundary.
+A worker confirms model shutdown before its next lease starts. After a
+load failure, the fleet briefly favors other workers for that artifact.
+
+Each worker with unambiguous NVIDIA memory telemetry saves batch
+calibration under its scratch directory. Profiles are scoped to the
+artifact fingerprint, GPU configuration, driver, and runtime version.
+On reload, measured peak VRAM and current free VRAM suggest an initial
+batch size. A real warmup pass and OOM backoff still determine the safe
+limit. Upgraded workers split a larger admitted inference request into
+their locally verified batch size and return one ordered response.
 
 Resident allocations appear on Workers in the lease list and count as active
 leases on Live Dashboard. The lease tracks the GPU and worker. It has no

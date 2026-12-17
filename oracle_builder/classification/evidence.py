@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from bisect import bisect_left
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,12 @@ class IdentityEvidenceIndex:
     uuids: np.ndarray
     prototype_labels: np.ndarray
     prototypes: np.ndarray
+    _uuid_rows: dict[str, list[int]] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._uuid_rows = {}
+        for row, reference_uuid in enumerate(self.uuids):
+            self._uuid_rows.setdefault(str(reference_uuid), []).append(row)
 
     @classmethod
     def build(
@@ -142,7 +149,9 @@ class IdentityEvidenceIndex:
         prototype_similarities = np.asarray(self.prototypes) @ query
         similarities = np.asarray(self.embeddings) @ query
         if query_uuid is not None:
-            similarities[self.uuids == str(query_uuid)] = -np.inf
+            rows = self._uuid_rows.get(str(query_uuid))
+            if rows:
+                similarities[rows] = -np.inf
         requested_k = int(k)
         retained_k = min(max(requested_k, 1), len(self.embeddings))
         neighbor_indices, neighbor_similarities = _exact_top_k_rows(
@@ -221,7 +230,11 @@ class IdentityEvidenceIndex:
         for query_start in range(0, len(normalized_queries), query_block_size):
             query_stop = min(query_start + query_block_size, len(normalized_queries))
             query_block = normalized_queries[query_start:query_stop]
-            block_uuids = resolved_query_uuids[query_start:query_stop]
+            self_rows = [
+                (row, indices)
+                for row, query_uuid in enumerate(resolved_query_uuids[query_start:query_stop])
+                if query_uuid is not None and (indices := self._uuid_rows.get(query_uuid))
+            ]
             prototype_similarities = query_block @ np.asarray(self.prototypes).T
 
             best_indices = np.full((len(query_block), retained_k), -1, dtype="int64")
@@ -237,10 +250,11 @@ class IdentityEvidenceIndex:
                     self.embeddings[reference_start:reference_stop]
                 )
                 similarities = query_block @ reference_embeddings.T
-                reference_uuids = self.uuids[reference_start:reference_stop]
-                for row, query_uuid in enumerate(block_uuids):
-                    if query_uuid is not None:
-                        similarities[row, reference_uuids == query_uuid] = -np.inf
+                for row, indices in self_rows:
+                    lower = bisect_left(indices, reference_start)
+                    upper = bisect_left(indices, reference_stop, lo=lower)
+                    for index in indices[lower:upper]:
+                        similarities[row, index - reference_start] = -np.inf
 
                 reference_indices = np.arange(
                     reference_start, reference_stop, dtype="int64"

@@ -224,11 +224,15 @@ def create_inference_runtime_app(
             or effective_max_batch_size < 1
         ):
             effective_max_batch_size = 1
+        request_capacity = diagnostics.get("request_capacity") if isinstance(diagnostics, dict) else None
+        if type(request_capacity) is not int or request_capacity < 1:
+            request_capacity = 1
         return {
             "model": model.to_dict(),
             "capabilities": capabilities,
             "runtime": result,
             "effective_max_batch_size": effective_max_batch_size,
+            "max_concurrent_batches": request_capacity,
         }
 
     @app.get("/internal/v2/models/{artifact_id}:describe")

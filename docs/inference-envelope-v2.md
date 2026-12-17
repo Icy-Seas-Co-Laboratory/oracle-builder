@@ -179,6 +179,11 @@ Its `capabilities` describe `model_task`, `request_task`, `required_inputs`,
 also publish `output_schema_name` and `output_schema_version`. Pin the
 catalog's `fingerprint_sha256` in `X-Artifact-Fingerprint` on warm and predict.
 
+A successful warm response includes `max_concurrent_batches`, the number of
+outstanding requests supported by the selected resident runtime. Clients can
+use it to bound their submission window and send another batch as responses
+arrive. A missing field indicates a one-request window for compatibility.
+
 ### Optional classification inputs
 
 Image-family artifacts advertise `optional_inputs` and `auxiliary_inputs`.

@@ -17,7 +17,7 @@ def test_disabled_stratification_ignores_conditioning_default(monkeypatch):
         "data": {"input_shape": [4, 4, 1]},
         "classification": {"stratification": {"enabled": False, "conditioning": {"enabled": True}}},
     }
-    monkeypatch.setattr(bundle, "prepare_classification_input", lambda image, *_: image)
+    monkeypatch.setattr(bundle, "prepare_classification_input", lambda image, *_, **__: image)
     monkeypatch.setattr(bundle, "auxiliary_features_enabled", lambda _: True)
     monkeypatch.setattr(bundle, "auxiliary_feature_vector", lambda *_: np.array([1, 2]))
     item = SimpleNamespace(inputs={"image": SimpleNamespace(values=np.zeros((4, 4, 1)))}, metadata={})

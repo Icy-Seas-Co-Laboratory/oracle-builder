@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,15 +19,27 @@ import httpx
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
+from oracle_builder.inference import RESIDENT_MAX_BATCHES
 from oracle_data_contracts.inference_v2 import V2_NPZ_MEDIA_TYPE
 
 _REQUEST_LIMIT = 32 * 1024 * 1024
 
 
-def _start_runtime(root: Path, model_path: Path, ref: dict, token: str, gpu_id: str) -> subprocess.Popen:
+def _start_runtime(
+    root: Path, model_path: Path, ref: dict, token: str, gpu_id: str, batch_cache: Path, batch_capacity: int,
+) -> subprocess.Popen:
     env = {key: value for key, value in os.environ.items()
            if not any(secret in key for secret in ("TOKEN", "PASSWORD", "SECRET"))}
-    env.update(ORACLE_INFERENCE_RUNTIME_TOKEN=token, TF_FORCE_GPU_ALLOW_GROWTH="true")
+    env.update(ORACLE_INFERENCE_RUNTIME_TOKEN=token, TF_FORCE_GPU_ALLOW_GROWTH="true",
+               ORACLE_RESIDENT_BATCH_CACHE=str(batch_cache),
+               ORACLE_RESIDENT_BATCH_CAPACITY=str(batch_capacity))
+    # Limit native compute threads before NumPy/sklearn import in the isolated
+    # server. Independent postprocessing tasks each get one compute thread.
+    env.update(dict.fromkeys(
+        ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "BLIS_NUM_THREADS",
+         "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS", "LOKY_MAX_CPU_COUNT"),
+        "1",
+    ))
     if gpu_id.startswith("GPU-") or ("CUDA_VISIBLE_DEVICES" not in env and gpu_id.isdecimal()):
         env["CUDA_VISIBLE_DEVICES"] = gpu_id
     return subprocess.Popen(
@@ -59,13 +72,15 @@ def offer_resident_session(runtime, credentials) -> bool:
     runtime.scratch_root.mkdir(parents=True, exist_ok=True)
     process = None
     token = secrets.token_urlsafe(32)
+    batch_cache = runtime.scratch_root / "resident-batch-profiles"
     with tempfile.TemporaryDirectory(prefix="resident-slot-", dir=runtime.scratch_root) as directory:
-        root = Path(directory)
+        session_root = Path(directory)
+        root = None
         try:
             with connect(websocket_url, additional_headers={"Authorization": f"Bearer {credentials.worker_token}"},
                          open_timeout=5, close_timeout=2, max_size=_REQUEST_LIMIT, compression=None) as ws, (
                 httpx.Client(trust_env=False, timeout=120)
-            ) as client, ThreadPoolExecutor(max_workers=2, thread_name_prefix="resident-forward") as executor:
+            ) as client, ThreadPoolExecutor(max_workers=RESIDENT_MAX_BATCHES, thread_name_prefix="resident-forward") as executor:
                 try:
                     active = deque()
 
@@ -84,10 +99,8 @@ def offer_resident_session(runtime, credentials) -> bool:
                         )
 
                     while True:
-                        # Two bounded local HTTP requests may decode and
-                        # prepare concurrently, but the resident runtime's
-                        # prediction lane remains the sole model executor.
-                        # Emit only the FIFO head to preserve result order.
+                        # Inference may finish out of order. Emit only the FIFO
+                        # head to preserve request correlation on the wire.
                         if active and active[0].done():
                             response = active.popleft().result()
                             if len(response.content) > _REQUEST_LIMIT:
@@ -101,29 +114,50 @@ def offer_resident_session(runtime, credentials) -> bool:
                             if not active:
                                 raise
                             continue
-                        if command["type"] == "stop":
+                        if command["type"] in {"stop", "unload"}:
                             # A cancelled client request may already be in the
                             # runtime lane. Drain accepted work before release.
                             for future in active:
                                 future.result()
-                            break
+                            if command["type"] == "stop":
+                                break
+                            if process is None or root is None or active:
+                                raise ValueError("Resident reload requires an idle model allocation")
+                            terminate_process_group(process)
+                            if process.poll() is None:
+                                raise RuntimeError("Resident process did not stop before reload")
+                            process = None
+                            shutil.rmtree(root)
+                            root = None
+                            ws.send(json.dumps({"type": "stopped"}))
+                            continue
                         if command["type"] == "start":
                             if process is not None:
                                 raise ValueError("Resident worker already owns a model allocation")
+                            root = Path(tempfile.mkdtemp(prefix="load-", dir=session_root))
                             ref = command["model_ref"]
                             model_path = runtime._materialize_ref(
                                 ref, lease_id=command["lease_id"], worker_token=credentials.worker_token,
                                 lease_token=command["lease_token"], destination=root / "download",
                             )
-                            process = _start_runtime(root, model_path, ref, token, command["gpu_id"])
+                            requested = command.get("batch_capacity", 1)
+                            if type(requested) is not int or not 1 <= requested <= RESIDENT_MAX_BATCHES:
+                                raise ValueError("Invalid resident batch capacity")
+                            batch_capacity = requested
+                            process = _start_runtime(
+                                root, model_path, ref, token, command["gpu_id"], batch_cache, batch_capacity,
+                            )
                             port = _runtime_port(root, process, client)
-                            ws.send(json.dumps({"type": "ready", "lookahead": True}))
+                            ws.send(json.dumps({
+                                "type": "ready", "batch_capacity": batch_capacity,
+                                "lookahead": batch_capacity > 1, "reload": True,
+                            }))
                         elif command["type"] == "request" and process is not None:
                             action = command["action"]
                             if action not in {"describe", "warm", "predict"}:
                                 raise ValueError("Unknown resident inference action")
-                            if len(active) >= 2:
-                                raise ValueError("Resident lookahead capacity is exhausted")
+                            if len(active) >= batch_capacity:
+                                raise ValueError("Resident batch capacity is exhausted")
                             active.append(executor.submit(forward, action, receive_body(command)))
                         else:
                             raise ValueError("Unknown resident inference command")
@@ -148,6 +182,8 @@ def main() -> None:
     import tensorflow as tf
     import uvicorn
 
+    from oracle_builder import __version__
+    from oracle_builder.inference.batch_profile import ResidentBatchProfile
     from oracle_builder.inference.resident import ResidentInferenceRuntime
     from oracle_builder.inference.server_v2 import create_inference_runtime_app
 
@@ -164,8 +200,27 @@ def main() -> None:
         "artifact_type": manifest.get("artifact_type", "model_run"), "fingerprint_sha256": fingerprint,
     }
     catalog = SimpleNamespace(artifact=lambda selector: catalog_row if selector == artifact_id else None)
+    from oracle_builder.worker.gpu_memory import worker_gpu_memory
+
+    batch_directory = os.environ.get("ORACLE_RESIDENT_BATCH_CACHE")
+    device = worker_gpu_memory() if batch_directory else None
+
+    def read_peak_bytes() -> int | None:
+        try:
+            return tf.config.experimental.get_memory_info("GPU:0")["peak"]
+        except (ValueError, RuntimeError):
+            return None
+
+    profile = ResidentBatchProfile(
+        Path(batch_directory), fingerprint=fingerprint, device=device,
+        runtime_version=__version__, read_peak_bytes=read_peak_bytes,
+    ) if batch_directory and device is not None else None
+    batch_capacity = int(os.environ.get("ORACLE_RESIDENT_BATCH_CAPACITY", "1"))
     app = create_inference_runtime_app(
-        catalog, ResidentInferenceRuntime(max_loaded_models=1),
+        catalog, ResidentInferenceRuntime(
+            max_loaded_models=1, batch_profile=profile, allow_request_chunking=True,
+            queue_capacity=batch_capacity, postprocess_workers=batch_capacity,
+        ),
         os.environ["ORACLE_INFERENCE_RUNTIME_TOKEN"], materialized_root=cache,
     )
     with socket.socket() as listener:

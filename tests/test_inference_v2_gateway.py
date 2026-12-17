@@ -7,6 +7,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -87,14 +88,17 @@ def test_resident_worker_keeps_model_between_polls_then_yields(monkeypatch):
             assert finished.wait(timeout=2)
 
 
-def test_resident_worker_prepares_one_next_frame_while_current_frame_runs(monkeypatch):
-    """Lookahead transfers one frame early but preserves public result order."""
-    monkeypatch.setattr(resident_fleet, "_POLL_SECONDS", 0.02)
+@pytest.mark.parametrize("batch_capacity", [2, 8])
+def test_resident_worker_stages_predictions_and_preserves_fifo(monkeypatch, batch_capacity):
+    monkeypatch.setattr(resident_fleet, "_POLL_SECONDS", 0.25)
+    yield_requested = Event()
+    admission_blocked = Event()
     orchestrator = SimpleNamespace(
         authenticate_worker=lambda **_: {"state": "idle", "capabilities": {
             "resident_inference_v1": True, "actions": ["infer"], "gpu_ids": ["0"],
+            "cpu_capacity": batch_capacity,
         }},
-        resident_should_yield=lambda _: False,
+        resident_should_yield=lambda _: yield_requested.is_set(),
         resident_stop_requested=lambda _: False,
         start_resident_lease=lambda **_: {
             "lease": {"lease_id": "lease", "lease_token": "lease-token"}, "model_ref": {}, "gpu_id": "0",
@@ -104,32 +108,55 @@ def test_resident_worker_prepares_one_next_frame_while_current_frame_runs(monkey
     )
     app = FastAPI()
     fleet = resident_fleet.register_resident_workers(app, orchestrator)
+    assign = fleet._assign
 
-    @app.post("/predict")
-    async def predict():
-        return (await fleet.forward(ARTIFACT, "predict", b"frame")).content.decode()
+    def observe_assignment(request, **timing):
+        admitted = assign(request, **timing)
+        if request.payload == str(batch_capacity).encode() and not admitted:
+            admission_blocked.set()
+        return admitted
 
-    with TestClient(app) as client, ThreadPoolExecutor(2) as executor:
+    monkeypatch.setattr(fleet, "_assign", observe_assignment)
+
+    @app.post("/predict/{value}")
+    async def predict(value: int):
+        payload = str(value).encode()
+        return (await fleet.forward(ARTIFACT, "predict", payload)).content.decode()
+
+    with TestClient(app) as client, ThreadPoolExecutor(batch_capacity + 1) as executor:
         with client.websocket_connect("/v1/workers/worker/resident", headers={"Authorization": "Bearer token"}) as ws:
-            first = executor.submit(client.post, "/predict")
-            assert ws.receive_json()["type"] == "start"
-            ws.send_json({"type": "ready", "lookahead": True})
-            assert ws.receive_json() == {"type": "request", "action": "predict", "payload": True}
-            assert ws.receive_bytes() == b"frame"
+            requests = [executor.submit(client.post, "/predict/0")]
+            start = ws.receive_json()
+            assert start["type"] == "start"
+            assert start["batch_capacity"] == batch_capacity
+            ready = {"type": "ready", "lookahead": True}
+            if batch_capacity > 2:
+                ready["batch_capacity"] = batch_capacity
+            ws.send_json(ready)
+            for value in range(batch_capacity):
+                if value:
+                    requests.append(executor.submit(client.post, f"/predict/{value}"))
+                assert ws.receive_json() == {"type": "request", "action": "predict", "payload": True}
+                assert ws.receive_bytes() == str(value).encode()
+            assert all(not request.done() for request in requests)
 
-            second = executor.submit(client.post, "/predict")
+            # The first response opens a single admission credit.
+            requests.append(executor.submit(client.post, f"/predict/{batch_capacity}"))
+            assert admission_blocked.wait(timeout=2)
+            ws.send_json({"type": "result", "status": 200})
+            ws.send_bytes(b"0")
+            assert requests[0].result(timeout=2).json() == "0"
             assert ws.receive_json() == {"type": "request", "action": "predict", "payload": True}
-            assert ws.receive_bytes() == b"frame"
+            assert ws.receive_bytes() == str(batch_capacity).encode()
 
-            # The staged response cannot be released before this first result.
-            ws.send_json({"type": "result", "status": 200})
-            ws.send_bytes(b"first")
-            assert first.result(timeout=2).json() == "first"
-            ws.send_json({"type": "result", "status": 200})
-            ws.send_bytes(b"second")
-            assert second.result(timeout=2).json() == "second"
+            for value, request in enumerate(requests[1:], 1):
+                ws.send_json({"type": "result", "status": 200})
+                ws.send_bytes(str(value).encode())
+                assert request.result(timeout=2).json() == str(value)
+            yield_requested.set()
             assert ws.receive_json()["type"] == "stop"
             ws.send_json({"type": "stopped"})
+            assert ws.receive()["type"] == "websocket.close"
 
 
 class _Catalog:
@@ -302,3 +329,148 @@ def test_gateway_pca_requires_role_fingerprint_and_reads_without_runtime(tmp_pat
         assert absent.status_code == 404
         assert "/private" not in absent.text
     assert calls == []
+
+
+def test_idle_resident_switches_model_after_confirming_previous_lease_released(monkeypatch):
+    monkeypatch.setattr(resident_fleet, "_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(resident_fleet, "_MODEL_SWITCH_GRACE_SECONDS", 0)
+    other = {**ARTIFACT, "artifact_id": "model-2", "fingerprint_sha256": "b" * 64}
+    lifecycle = []
+
+    def start(**kwargs):
+        identity = kwargs["artifact"]["artifact_id"]
+        lifecycle.append(("start", identity))
+        return {"lease": {"lease_id": identity, "lease_token": "lease-token"},
+                "model_ref": {"artifact_id": identity}, "gpu_id": "0"}
+
+    orchestrator = SimpleNamespace(
+        authenticate_worker=lambda **_: {"state": "idle", "capabilities": {
+            "resident_inference_v1": True, "actions": ["infer"], "gpu_ids": ["0"],
+        }},
+        resident_should_yield=lambda _: False,
+        resident_stop_requested=lambda _: False,
+        start_resident_lease=start,
+        resident_lease_ready=lambda _: None,
+        finish_resident_lease=lambda identity, **_: lifecycle.append(("release", identity)),
+    )
+    app = FastAPI()
+    fleet = resident_fleet.register_resident_workers(app, orchestrator)
+
+    @app.post("/classify/{model}")
+    async def predict(model: str):
+        artifact = ARTIFACT if model == "first" else other
+        return (await fleet.forward(artifact, "predict", None)).content.decode()
+
+    with TestClient(app) as client, ThreadPoolExecutor(1) as executor:
+        with client.websocket_connect("/v1/workers/worker/resident", headers={"Authorization": "Bearer token"}) as ws:
+            first = executor.submit(client.post, "/classify/first")
+            assert ws.receive_json()["model_ref"]["artifact_id"] == "model-1"
+            ws.send_json({"type": "ready", "lookahead": True, "reload": True})
+            assert ws.receive_json()["type"] == "request"
+            ws.send_json({"type": "result", "status": 200})
+            ws.send_bytes(b"first")
+            assert first.result(timeout=3).json() == "first"
+
+            second = executor.submit(client.post, "/classify/second")
+            assert ws.receive_json()["type"] == "unload"
+            assert lifecycle == [("start", "model-1")]
+            ws.send_json({"type": "stopped"})
+            assert ws.receive_json()["model_ref"]["artifact_id"] == "model-2"
+            assert lifecycle == [("start", "model-1"), ("release", "model-1"), ("start", "model-2")]
+            ws.send_json({"type": "ready", "lookahead": True, "reload": True})
+            assert ws.receive_json()["type"] == "request"
+            ws.send_json({"type": "result", "status": 200})
+            ws.send_bytes(b"second")
+            assert second.result(timeout=3).json() == "second"
+
+
+def test_resident_prefers_exact_warm_model_and_reserves_idle_boundary_for_old_cold_request():
+    import asyncio
+
+    async def check():
+        fleet = resident_fleet.ResidentFleet()
+        now = asyncio.get_running_loop().time()
+        warm_key = (ARTIFACT["artifact_id"], FINGERPRINT)
+        warm = resident_fleet.ResidentSlot("warm", "GPU-1", model_key=warm_key, supports_reload=True, idle_since=now - 2)
+        cold = resident_fleet.ResidentSlot("cold", "GPU-2")
+        fleet.slots = {"cold": cold, "warm": warm}
+        hot_request = resident_fleet.ResidentRequest(ARTIFACT, "predict", None, asyncio.Future(), enqueued_at=now)
+        fleet._queued = [hot_request]
+        assert fleet._assign(hot_request, age=0, now=now)
+        assert warm.requests.get_nowait() is hot_request
+        assert not cold.busy
+        warm.busy = False
+
+        other = {**ARTIFACT, "artifact_id": "different"}
+        old_request = resident_fleet.ResidentRequest(other, "predict", None, asyncio.Future(), enqueued_at=now - 10)
+        fleet.slots.pop("cold")
+        fleet._queued = [old_request, hot_request]
+        assert not fleet._assign(hot_request, age=0, now=now)
+        assert fleet._assign(old_request, age=10, now=now)
+        assert warm.requests.get_nowait() is old_request
+
+    asyncio.run(check())
+
+
+def test_resident_load_failure_prefers_another_worker_for_the_same_artifact():
+    import asyncio
+
+    async def check():
+        fleet = resident_fleet.ResidentFleet()
+        now = asyncio.get_running_loop().time()
+        key = (ARTIFACT["artifact_id"], FINGERPRINT)
+        failed = resident_fleet.ResidentSlot("failed", "GPU-1")
+        other = resident_fleet.ResidentSlot("other", "GPU-2")
+        fleet.slots = {"failed": failed, "other": other}
+        fleet.record_load_failure(failed, key, now)
+        request = resident_fleet.ResidentRequest(ARTIFACT, "warm", None, asyncio.Future(), enqueued_at=now)
+        fleet._queued = [request]
+        assert fleet._assign(request, age=0, now=now)
+        assert other.requests.get_nowait() is request
+        assert failed.requests.empty()
+
+    asyncio.run(check())
+
+
+def test_resident_requeues_only_work_that_was_not_dispatched():
+    import asyncio
+
+    async def check():
+        fleet = resident_fleet.ResidentFleet()
+        first = resident_fleet.ResidentSlot("first", "GPU-1")
+        second = resident_fleet.ResidentSlot("second", "GPU-2")
+        fleet.slots = {"first": first, "second": second}
+        task = asyncio.create_task(fleet.forward(ARTIFACT, "predict", b"frame"))
+        request = await asyncio.wait_for(first.requests.get(), timeout=1)
+        fleet.slots.pop("first")
+        request.result.set_exception(resident_fleet._ReleasedBeforeDispatch())
+        reassigned = await asyncio.wait_for(second.requests.get(), timeout=1)
+        assert reassigned.payload == request.payload and reassigned.enqueued_at == request.enqueued_at
+        reassigned.result.set_result(httpx.Response(200))
+        assert (await task).status_code == 200
+
+    asyncio.run(check())
+
+
+def test_legacy_resident_releases_idle_model_without_accepting_replacement_request():
+    import asyncio
+
+    async def check():
+        fleet = resident_fleet.ResidentFleet()
+        now = asyncio.get_running_loop().time()
+        old = resident_fleet.ResidentSlot(
+            "legacy", "GPU-1", model_key=(ARTIFACT["artifact_id"], FINGERPRINT), idle_since=now - 10,
+        )
+        fleet.slots[old.worker_id] = old
+        other = {**ARTIFACT, "artifact_id": "different"}
+        request = resident_fleet.ResidentRequest(other, "warm", None, asyncio.Future(), enqueued_at=now)
+        fleet._queued = [request]
+        assert not fleet._assign(request, age=0, now=now)
+        assert old.requests.get_nowait() is None
+        assert not request.result.done()
+        returned = resident_fleet.ResidentSlot("legacy", "GPU-1")
+        fleet.slots[returned.worker_id] = returned
+        assert fleet._assign(request, age=1, now=now + 1)
+        assert returned.requests.get_nowait() is request
+
+    asyncio.run(check())

@@ -7,6 +7,8 @@ the workflow here would turn that ordinary contracts import into a cycle.
 
 from typing import TYPE_CHECKING
 
+RESIDENT_MAX_BATCHES = 8
+
 from oracle_builder.inference.contracts import (
     ArrayPayload,
     InferenceItem,

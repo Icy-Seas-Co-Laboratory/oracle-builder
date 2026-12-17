@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from oracle_builder.inference.contracts import (
 )
 from oracle_builder.inference.resident import (
     ResidentArtifactChangedError,
+    ResidentRuntimeCapacityError,
+    _PredictionLane,
     ResidentInferenceRuntime,
 )
 
@@ -90,6 +93,51 @@ class _FakeBundle:
     def predict(self, item):
         result_set = self.predict_batch([item])
         return result_set.results[0]
+
+
+def test_resident_lane_overlaps_gpu_and_eight_cpu_batches():
+    artifact_id, run_id, fingerprint = _identity()
+    release = threading.Event()
+    all_postprocessing = threading.Barrier(9)
+    forward_threads = set()
+    postprocess_threads = set()
+
+    class SplitBundle(_FakeBundle):
+        can_split_classification_batch = True
+
+        def forward_classification_batch(self, items):
+            forward_threads.add(threading.current_thread().name)
+
+            def finish():
+                postprocess_threads.add(threading.current_thread().name)
+                all_postprocessing.wait(timeout=5)
+                assert release.wait(timeout=5)
+                return self.predict_batch(items)
+
+            return finish
+
+    bundle = SplitBundle(artifact_id=artifact_id, run_id=run_id, fingerprint=fingerprint)
+    lane = _PredictionLane(bundle, max_batch_size=1, max_wait_ms=0,
+                           queue_capacity=8, postprocess_workers=8)
+    items = [InferenceItem.from_array(np.ones((2, 2), dtype="uint8")) for _ in range(9)]
+    try:
+        with ThreadPoolExecutor(8) as callers:
+            futures = [callers.submit(lane.submit, [item]) for item in items[:8]]
+            try:
+                # All eight CPU tasks have started while no earlier task was allowed to finish.
+                all_postprocessing.wait(timeout=5)
+                assert len(forward_threads) == 1
+                assert len(postprocess_threads) == 8
+                assert forward_threads.isdisjoint(postprocess_threads)
+                with pytest.raises(ResidentRuntimeCapacityError, match="batch capacity"):
+                    lane.submit(items[8:])
+            finally:
+                release.set()
+            assert [future.result(timeout=5).results[0].item_id for future in futures] == [
+                item.item_id for item in items[:8]
+            ]
+    finally:
+        lane.close()
 
 
 def test_resident_runtime_warms_and_resolves_immutable_aliases(tmp_path: Path):
@@ -317,3 +365,131 @@ def test_resident_runtime_warms_single_channel_segmentation_without_candidate(tm
         assert warmed["capabilities"]["required_inputs"] == ["image"]
     finally:
         runtime.close()
+
+
+def test_resident_reload_reuses_verified_batch_profile_with_fresh_probe(tmp_path: Path):
+    from oracle_builder.inference.batch_profile import ResidentBatchProfile
+
+    artifact_id, run_id, fingerprint = _identity()
+    model = _artifact(tmp_path / "model", artifact_id=artifact_id, run_id=run_id, fingerprint=fingerprint)
+    device = {"gpu_model": "Test GPU", "driver_version": "1", "tensorflow_version": "2",
+              "vram_total_bytes": 10_000, "vram_free_bytes": 9_000}
+    attempted = []
+    resolved_sizes = iter([16, 8])
+
+    def load(_):
+        bundle = _FakeBundle(artifact_id=artifact_id, run_id=run_id, fingerprint=fingerprint)
+
+        def warm(sizes):
+            attempted.append(sizes)
+            return {"resolved_max_batch_size": next(resolved_sizes)}
+
+        bundle.warm_for_serving = warm
+        return bundle
+
+    def run(device_info):
+        profile = ResidentBatchProfile(tmp_path / "profiles", fingerprint=fingerprint, device=device_info,
+                                       runtime_version="test-version", read_peak_bytes=lambda: 6_000)
+        runtime = ResidentInferenceRuntime(
+            loader=load, batch_profile=profile, classification_max_batch_size=64,
+            validator=lambda _: {"valid": True, "lifecycle": "sealed", "status": "complete", "fingerprint_sha256": fingerprint},
+        )
+        try:
+            runtime.register(model)
+            runtime.warm(fingerprint)
+            return runtime.describe()[0]["runtime"]["max_batch_size"]
+        finally:
+            runtime.close()
+
+    assert run(device) == 16
+    assert run(device | {"vram_free_bytes": 4_000}) == 8
+    assert attempted == [(1, 64), (1, 9)]
+    assert ResidentBatchProfile(tmp_path / "profiles", fingerprint="b" * 64, device=device,
+                                runtime_version="test-version", read_peak_bytes=lambda: 6_000).candidate(64) is None
+
+
+def test_worker_reloads_on_same_session_with_fresh_runtime_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from oracle_builder.worker import resident_session, supervisor
+
+    commands = iter([
+        {"type": "start", "model_ref": {"artifact_id": "first"}, "lease_id": "first",
+         "lease_token": "lease", "gpu_id": "GPU-test"},
+        {"type": "unload"},
+        {"type": "start", "model_ref": {"artifact_id": "second"}, "lease_id": "second",
+         "lease_token": "lease", "gpu_id": "GPU-test"},
+        {"type": "stop"},
+    ])
+    events, roots = [], []
+
+    class WorkerSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def recv(self, **_):
+            return json.dumps(next(commands))
+
+        def send(self, value):
+            events.append(json.loads(value)["type"])
+
+    def start(root, _path, ref, _token, _gpu, batch_cache, batch_capacity):
+        assert batch_capacity == 1
+        assert batch_cache == tmp_path / "resident-batch-profiles"
+        assert batch_capacity == 1
+        assert root.is_dir() and all(not path.exists() for path in roots)
+        roots.append(root)
+        events.append("start:" + ref["artifact_id"])
+        return SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.setattr(resident_session, "connect", lambda *_, **__: WorkerSocket())
+    monkeypatch.setattr(resident_session, "_start_runtime", start)
+    monkeypatch.setattr(resident_session, "_runtime_port", lambda *_: 9999)
+    monkeypatch.setattr(supervisor, "terminate_process_group", lambda _: events.append("terminated"))
+    runtime = SimpleNamespace(
+        client=SimpleNamespace(base_url="https://control.test"),
+        scratch_root=tmp_path,
+        _materialize_ref=lambda *_, **kwargs: kwargs["destination"],
+    )
+    worker = SimpleNamespace(worker_id="worker", worker_token="token")
+    assert resident_session.offer_resident_session(runtime, worker)
+    assert events == ["start:first", "ready", "terminated", "stopped",
+                      "start:second", "ready", "terminated", "stopped"]
+
+
+def test_worker_chunks_request_across_local_calibrated_batches(tmp_path: Path):
+    artifact_id, run_id, fingerprint = _identity()
+    path = _artifact(tmp_path / "model", artifact_id=artifact_id, run_id=run_id, fingerprint=fingerprint)
+    bundle = _FakeBundle(artifact_id=artifact_id, run_id=run_id, fingerprint=fingerprint)
+    bundle.warm_report = {"resolved_max_batch_size": 2}
+    runtime = ResidentInferenceRuntime(
+        loader=lambda _: bundle, allow_request_chunking=True,
+        validator=lambda _: {"valid": True, "lifecycle": "sealed", "status": "complete", "fingerprint_sha256": fingerprint},
+    )
+    try:
+        runtime.register(path)
+        items = [InferenceItem.from_array(np.ones((2, 2), dtype="uint8")) for _ in range(5)]
+        result = runtime.predict(artifact_id, items)
+        assert bundle.batch_sizes == [2, 2, 1]
+        assert result.counts["succeeded"] == 5
+        assert result.parameters["resident_chunk_count"] == 3
+        assert [row.item_id for row in result.results] == [item.item_id for item in items]
+        assert [row.sequence_number for row in result.results] == list(range(5))
+        assert all(row.result_set_id == result.result_set_id for row in result.results)
+    finally:
+        runtime.close()
+
+
+
+def test_resident_batch_profile_rechecks_capacity_when_vram_is_freed(tmp_path: Path):
+    from oracle_builder.inference.batch_profile import ResidentBatchProfile
+
+    device = {"gpu_model": "Test GPU", "driver_version": "1", "tensorflow_version": "2",
+              "vram_total_bytes": 10_000, "vram_free_bytes": 4_000}
+    options = {"fingerprint": "a" * 64, "runtime_version": "test", "read_peak_bytes": lambda: 3_000}
+    ResidentBatchProfile(tmp_path, device=device, **options).record(8)
+    assert ResidentBatchProfile(tmp_path, device=device, **options).candidate(64) == 8
+    more_memory = device | {"vram_free_bytes": 9_000}
+    assert ResidentBatchProfile(tmp_path, device=more_memory, **options).candidate(64) == 16

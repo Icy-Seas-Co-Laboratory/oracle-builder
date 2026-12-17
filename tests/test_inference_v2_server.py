@@ -95,7 +95,7 @@ class _Runtime:
     def warm(self, selector: str):
         assert selector == FINGERPRINT
         self.warm_count += 1
-        return {"state": "ready", "runtime": {"max_batch_size": 128}}
+        return {"state": "ready", "runtime": {"max_batch_size": 128, **getattr(self, "warm_diagnostics", {})}}
 
     def predict(self, selector: str, items: list[InferenceItem]) -> InferenceResultSet:
         assert selector == FINGERPRINT
@@ -183,12 +183,15 @@ def test_sidecar_warms_catalog_pinned_model_and_reuses_materialization(tmp_path:
     app, orchestrator, runtime = _app(tmp_path)
     with TestClient(app) as client:
         first = client.post(f"/internal/v2/models/{ARTIFACT_ID}:warm", headers=_headers())
+        runtime.warm_diagnostics = {"request_capacity": 8}
         second = client.post(f"/internal/v2/models/{ARTIFACT_ID}:warm", headers=_headers())
 
     assert first.status_code == 200
     assert first.json()["model"]["artifact_fingerprint"] == FINGERPRINT
     assert first.json()["effective_max_batch_size"] == 128
+    assert first.json()["max_concurrent_batches"] == 1
     assert second.status_code == 200
+    assert second.json()["max_concurrent_batches"] == 8
     assert runtime.warm_count == 2
     assert runtime.register_count == 1
     assert orchestrator.artifact_store.materializations == 1

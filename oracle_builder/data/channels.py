@@ -56,7 +56,8 @@ def _options(settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def derive_channels_numpy(
-    intensity: np.ndarray, settings: dict[str, Any], *, foreground_mask: np.ndarray | None = None
+    intensity: np.ndarray, settings: dict[str, Any], *, foreground_mask: np.ndarray | None = None,
+    gradient_magnitude: np.ndarray | None = None,
 ) -> np.ndarray:
     """Stack configured channels from normalized intensity (H, W or H, W, 1)."""
     image = np.asarray(intensity, dtype="float32")
@@ -69,16 +70,31 @@ def derive_channels_numpy(
     if sigma <= 0:
         raise ValueError("derived channel sigma must be positive")
     names = resolve_channel_names(settings)
-    gy, gx = np.gradient(image)
-    blur = _blur_numpy(image, sigma)
-    mask = _foreground_mask_numpy(image, opts, foreground_mask)
-    values: dict[str, np.ndarray] = {
-        "intensity": image, "gx": _signed_feature(gx), "gy": _signed_feature(gy),
-        "gradient_magnitude": _positive_feature(np.hypot(gx, gy)), "gaussian_blur": blur,
-        "laplacian": _signed_feature(_laplacian_numpy(image, sigma if bool(opts.get("laplacian_of_gaussian", False)) else 0.0)),
-        "local_contrast": _positive_feature(np.abs(image - blur)), "foreground_mask": mask,
-        "foreground_distance": _foreground_distance_numpy(mask, opts),
-    }
+    requested = set(names)
+    values = {"intensity": image}
+    derive_magnitude = "gradient_magnitude" in requested and gradient_magnitude is None
+    if derive_magnitude:
+        gy, gx = np.gradient(image)
+        values["gradient_magnitude"] = _positive_feature(np.hypot(gx, gy))
+    elif "gradient_magnitude" in requested:
+        values["gradient_magnitude"] = np.clip(gradient_magnitude, 0.0, 1.0)
+    if "gx" in requested:
+        values["gx"] = _signed_feature(gx if derive_magnitude else np.gradient(image, axis=1))
+    if "gy" in requested:
+        values["gy"] = _signed_feature(gy if derive_magnitude else np.gradient(image, axis=0))
+    if requested & {"gaussian_blur", "local_contrast"}:
+        blur = _blur_numpy(image, sigma)
+        values["gaussian_blur"] = blur
+        if "local_contrast" in requested:
+            values["local_contrast"] = _positive_feature(np.abs(image - blur))
+    if "laplacian" in requested:
+        laplacian_sigma = sigma if opts.get("laplacian_of_gaussian", False) else 0.0
+        values["laplacian"] = _signed_feature(_laplacian_numpy(image, laplacian_sigma))
+    if requested & {"foreground_mask", "foreground_distance"}:
+        mask = _foreground_mask_numpy(image, opts, foreground_mask)
+        values["foreground_mask"] = mask
+        if "foreground_distance" in requested:
+            values["foreground_distance"] = _foreground_distance_numpy(mask, opts)
     return np.stack([values[name] for name in names], axis=-1).astype("float32")
 
 
@@ -131,19 +147,35 @@ def derive_channels_tensor(intensity, settings: dict[str, Any], *, foreground_ma
     x = tf.cast(intensity[..., :1], tf.float32)
     sigma = float(opts.get("sigma", opts.get("gaussian_sigma", opts.get("local_contrast_sigma", 3.0))))
     if sigma <= 0: raise ValueError("derived channel sigma must be positive")
-    blur = _gaussian_blur_tensor(x, sigma)
-    # Sobel output ordering is dy, dx.
-    sobel = tf.image.sobel_edges(x); gy, gx = sobel[..., 0], sobel[..., 1]
-    magnitude = tf.sqrt(tf.square(gx) + tf.square(gy) + 1e-12)
-    laplacian = tf.nn.depthwise_conv2d(x, tf.constant([[[[0.]], [[1.]], [[0.]]], [[[1.]], [[-4.]], [[1.]]], [[[0.]], [[1.]], [[0.]]]]), [1, 1, 1, 1], "SAME")
-    mask = tf.cast((foreground_mask if foreground_mask is not None else x) > float(opts.get("foreground_threshold", opts.get("mask_threshold", 0.0))), tf.float32)
-    values = {"intensity": x, "gx": _signed_tensor(gx), "gy": _signed_tensor(gy),
-              "gradient_magnitude": _positive_tensor(magnitude), "gaussian_blur": blur,
-              "laplacian": _signed_tensor(laplacian), "local_contrast": _positive_tensor(tf.abs(x - blur)),
-              "foreground_mask": mask}
-    if "foreground_distance" in names:
-        distance = tf.numpy_function(lambda m: np.stack([_foreground_distance_numpy(v[..., 0], opts) for v in m], axis=0)[..., None], [mask], tf.float32)
-        distance.set_shape(mask.shape); values["foreground_distance"] = distance
+    requested = set(names)
+    values = {"intensity": x}
+    if requested & {"gx", "gy", "gradient_magnitude"}:
+        sobel = tf.image.sobel_edges(x)
+        gy, gx = sobel[..., 0], sobel[..., 1]
+        if "gx" in requested:
+            values["gx"] = _signed_tensor(gx)
+        if "gy" in requested:
+            values["gy"] = _signed_tensor(gy)
+        if "gradient_magnitude" in requested:
+            magnitude = tf.sqrt(tf.square(gx) + tf.square(gy) + 1e-12)
+            values["gradient_magnitude"] = _positive_tensor(magnitude)
+    if requested & {"gaussian_blur", "local_contrast"}:
+        blur = _gaussian_blur_tensor(x, sigma)
+        values["gaussian_blur"] = blur
+        if "local_contrast" in requested:
+            values["local_contrast"] = _positive_tensor(tf.abs(x - blur))
+    if "laplacian" in requested:
+        kernel = tf.reshape(tf.constant([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]]), (3, 3, 1, 1))
+        values["laplacian"] = _signed_tensor(tf.nn.depthwise_conv2d(x, kernel, [1, 1, 1, 1], "SAME"))
+    if requested & {"foreground_mask", "foreground_distance"}:
+        source = foreground_mask if foreground_mask is not None else x
+        threshold = float(opts.get("foreground_threshold", opts.get("mask_threshold", 0.0)))
+        mask = tf.cast(source > threshold, tf.float32)
+        values["foreground_mask"] = mask
+        if "foreground_distance" in requested:
+            distance = tf.numpy_function(lambda m: np.stack([_foreground_distance_numpy(v[..., 0], opts) for v in m], axis=0)[..., None], [mask], tf.float32)
+            distance.set_shape(mask.shape)
+            values["foreground_distance"] = distance
     return tf.concat([values[name] for name in names], axis=-1)
 
 

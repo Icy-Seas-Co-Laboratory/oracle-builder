@@ -200,11 +200,8 @@ def prepare_classification_input(
         value = derive_channels_numpy(
             value[..., :1], settings,
             foreground_mask=np.asarray(geometry_channels["foreground_mask"]) if refined_mask is not None else None,
+            gradient_magnitude=np.asarray(geometry_channels["gradient_magnitude"]) if gradient is not None else None,
         )
-        if gradient is not None:
-            value[..., channel_names.index("gradient_magnitude")] = np.clip(
-                np.asarray(geometry_channels["gradient_magnitude"]), 0.0, 1.0
-            )
     if value.shape != target:
         raise ValueError(
             f"Preprocessing produced {value.shape}; expected {target}."

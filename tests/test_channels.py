@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from oracle_builder.data import channels
 from oracle_builder.data.channels import derive_channels_numpy, resolve_channel_names
 
 
@@ -24,6 +25,45 @@ def test_registry_supports_new_derivatives_and_provided_foreground_mask():
     assert output.shape[-1] == 7
     assert np.array_equal(output[..., 5], mask)
     assert np.all((output >= 0) & (output <= 1))
+
+
+def test_numpy_selective_channels_match_full_derivation(monkeypatch):
+    image = np.random.default_rng(0).random((8, 11), dtype=np.float32)
+    mask = image > 0.7
+    settings = {"channels": ["foreground_mask", "intensity", "gradient_magnitude"]}
+    all_names = channels.CHANNEL_ORDER
+    full = derive_channels_numpy(image, {"channels": all_names}, foreground_mask=mask)
+    indices = [all_names.index(name) for name in settings["channels"]]
+
+    def unused(*args, **kwargs):
+        pytest.fail("Computed an unrequested channel")
+
+    for name in ("_blur_numpy", "_laplacian_numpy", "_foreground_distance_numpy", "_signed_feature"):
+        monkeypatch.setattr(channels, name, unused)
+    selected = derive_channels_numpy(image, settings, foreground_mask=mask)
+    np.testing.assert_array_equal(selected, full[..., indices])
+
+    monkeypatch.setattr(channels.np, "gradient", unused)
+    expected = np.stack((mask, image, image), axis=-1)
+    supplied = derive_channels_numpy(image, settings, foreground_mask=mask, gradient_magnitude=image)
+    np.testing.assert_array_equal(supplied, expected)
+
+
+def test_tensor_selective_channels_match_full_derivation(monkeypatch):
+    tf = pytest.importorskip("tensorflow")
+    image = tf.constant(np.random.default_rng(0).random((2, 8, 11, 1), dtype=np.float32))
+    names = ["foreground_mask", "intensity", "gradient_magnitude"]
+    all_names = channels.CHANNEL_ORDER
+    full = channels.derive_channels_tensor(image, {"channels": all_names}).numpy()
+
+    def unused(*args, **kwargs):
+        pytest.fail("Computed an unrequested channel")
+
+    monkeypatch.setattr(channels, "_gaussian_blur_tensor", unused)
+    monkeypatch.setattr(channels, "_signed_tensor", unused)
+    monkeypatch.setattr(tf, "numpy_function", unused)
+    selected = channels.derive_channels_tensor(image, {"channels": names}).numpy()
+    np.testing.assert_array_equal(selected, full[..., [all_names.index(name) for name in names]])
 
 
 def test_tensor_derivation_operates_after_augmentation_and_matches_contract():

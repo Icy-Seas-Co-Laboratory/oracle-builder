@@ -13,13 +13,14 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 import numpy as np
 
+from oracle_builder.inference.batch_profile import ResidentBatchProfile
 from oracle_builder.inference.image_contract_v2 import classification_input_capabilities
 from oracle_builder.artifacts import validate_run_artifact
 from oracle_builder.evaluation.segmentation_targets import CANDIDATE_DELTA, segmentation_target_mode
@@ -102,6 +103,7 @@ class _PredictionLane:
         max_batch_size: int,
         max_wait_ms: int,
         queue_capacity: int,
+        postprocess_workers: int | None = None,
     ):
         self.bundle = bundle
         self.task = str(bundle.model_reference.task)
@@ -110,6 +112,18 @@ class _PredictionLane:
         self._queue: queue.Queue[_PendingRequest | None] = queue.Queue(
             maxsize=max(1, int(queue_capacity))
         )
+        self._postprocess_workers = postprocess_workers
+        self._admission = (
+            threading.BoundedSemaphore(postprocess_workers)
+            if postprocess_workers is not None
+            else None
+        )
+        self._postprocess = (
+            ThreadPoolExecutor(postprocess_workers, thread_name_prefix="oracle-resident-evidence")
+            if postprocess_workers is not None and getattr(bundle, "can_split_classification_batch", False)
+            else None
+        )
+        self._submission_lock = threading.Lock()
         self._closed = threading.Event()
         self._stats_lock = threading.Lock()
         self._stats: dict[str, float | int] = {
@@ -120,7 +134,7 @@ class _PredictionLane:
             "execution_ms": 0.0,
         }
         self._thread = threading.Thread(
-            target=self._run,
+            target=self._run_until_closed,
             name="oracle-resident-inference",
             daemon=True,
         )
@@ -138,26 +152,65 @@ class _PredictionLane:
             raise ValueError(
                 f"Inference request exceeds the {self.max_batch_size}-item limit"
             )
-        if self._closed.is_set():
-            raise ResidentRuntimeError("Inference runtime is closed")
-        pending = _PendingRequest(materialized, Future(), time.perf_counter())
+        with self._submission_lock:
+            if self._closed.is_set():
+                raise ResidentRuntimeError("Inference runtime is closed")
+            if self._admission is not None and not self._admission.acquire(blocking=False):
+                raise ResidentRuntimeCapacityError("Inference batch capacity is exhausted")
+            pending = _PendingRequest(materialized, Future(), time.perf_counter())
+            try:
+                self._queue.put_nowait(pending)
+            except queue.Full as exc:
+                if self._admission is not None:
+                    self._admission.release()
+                raise ResidentRuntimeCapacityError("Inference queue is full") from exc
         try:
-            self._queue.put_nowait(pending)
-        except queue.Full as exc:
-            raise ResidentRuntimeCapacityError("Inference queue is full") from exc
-        return pending.future.result()
+            return pending.future.result()
+        finally:
+            if self._admission is not None:
+                self._admission.release()
+
+    def submit_chunked(self, items: Iterable[InferenceItem]) -> InferenceResultSet:
+        """Keep a public request whole across workers with different GPU limits."""
+        values = list(items)
+        if not self.classification_batched or len(values) <= self.max_batch_size:
+            return self.submit(values)
+        combined = InferenceResultSet(model=self.bundle.model_reference)
+        chunk_count = 0
+        for offset in range(0, len(values), self.max_batch_size):
+            part = self.submit(values[offset:offset + self.max_batch_size])
+            if chunk_count == 0:
+                combined.execution = part.execution
+                diagnostics = part.parameters.get("batch_diagnostics", {})
+                combined.parameters["batch_diagnostics"] = {
+                    "item_count": len(values), "scope": "resident_request_chunks",
+                    **{key: diagnostics[key] for key in (
+                        "identity_evidence_algorithm", "identity_evidence_tie_resolution",
+                        "identity_evidence_support_tie_resolution",
+                    ) if key in diagnostics},
+                }
+            for row in part.results:
+                row.result_set_id = combined.result_set_id
+                row.sequence_number = len(combined.results)
+                combined.append(row)
+            chunk_count += 1
+        combined.parameters.update(
+            resident_scheduling="classification_chunked",
+            resident_chunk_count=chunk_count,
+            resident_max_batch_size=self.max_batch_size,
+        )
+        return combined.complete()
 
     def close(self) -> None:
-        if self._closed.is_set():
-            return
-        self._closed.set()
-        # A full queue means this lane is busy.  Its daemon thread will drain
-        # after the active request; leaving it to do so is safer than dropping
-        # accepted inference requests during cache eviction.
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        with self._submission_lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                # The GPU lane will drain the accepted batches without a sentinel.
+                pass
         self._thread.join(timeout=5)
 
     def diagnostics(self) -> dict[str, Any]:
@@ -165,6 +218,8 @@ class _PredictionLane:
             stats = dict(self._stats)
         batches = max(int(stats["batches"]), 1)
         return {
+            "request_capacity": self._postprocess_workers or 1,
+            "postprocess_workers": self._postprocess_workers if self._postprocess else 0,
             "mode": "classification_microbatch" if self.classification_batched else "segmentation_item",
             "max_batch_size": self.max_batch_size if self.classification_batched else 1,
             "max_wait_ms": self.max_wait_ms if self.classification_batched else 0,
@@ -177,6 +232,13 @@ class _PredictionLane:
             "mean_queue_wait_ms": stats["queue_wait_ms"] / max(int(stats["requests"]), 1),
             "mean_execution_ms": stats["execution_ms"] / batches,
         }
+
+    def _run_until_closed(self) -> None:
+        try:
+            self._run()
+        finally:
+            if self._postprocess is not None:
+                self._postprocess.shutdown(wait=False)
 
     def _run(self) -> None:
         carry: _PendingRequest | None = None
@@ -223,11 +285,24 @@ class _PredictionLane:
         all_items = [item for request in pending for item in request.items]
         started = time.perf_counter()
         try:
-            # For segmentation this intentionally executes one accepted request
-            # at a time.  ``InferenceBundle`` expands its ROIs into tiles and
-            # reassembles them, so cross-request tile batching would require a
-            # separate geometry scheduler to preserve result correlation.
-            combined = self.bundle.predict_batch(all_items)
+            if self._postprocess is not None:
+                finish = self.bundle.forward_classification_batch(all_items)
+                self._postprocess.submit(self._complete, pending, len(all_items), started, finish)
+            else:
+                self._complete(pending, len(all_items), started, lambda: self.bundle.predict_batch(all_items))
+        except Exception as exc:
+            for request in pending:
+                request.future.set_exception(exc)
+
+    def _complete(
+        self,
+        pending: list[_PendingRequest],
+        item_count: int,
+        started: float,
+        finish: Callable[[], InferenceResultSet],
+    ) -> None:
+        try:
+            combined = finish()
             duration_ms = (time.perf_counter() - started) * 1000.0
             offset = 0
             for request in pending:
@@ -241,7 +316,7 @@ class _PredictionLane:
                 )
                 result_set.parameters.update(
                     {
-                        "resident_batch_item_count": len(all_items),
+                        "resident_batch_item_count": item_count,
                         "resident_batch_request_count": len(pending),
                         "resident_scheduling": (
                             "classification_microbatch"
@@ -265,16 +340,16 @@ class _PredictionLane:
                         and value >= 0
                     }
                     prepared_item_count = batch_diagnostics.get(
-                        "prepared_item_count", len(all_items)
+                        "prepared_item_count", item_count
                     )
                     if not isinstance(prepared_item_count, int) or isinstance(
                         prepared_item_count, bool
                     ):
-                        prepared_item_count = len(all_items)
+                        prepared_item_count = item_count
                     result_set.parameters["batch_diagnostics"] = {
-                        "item_count": len(all_items),
+                        "item_count": item_count,
                         "prepared_item_count": max(
-                            0, min(prepared_item_count, len(all_items))
+                            0, min(prepared_item_count, item_count)
                         ),
                         "phase_timings_ms": bounded_timings,
                         "scope": (
@@ -291,7 +366,7 @@ class _PredictionLane:
                     ):
                         result_set.parameters["batch_diagnostics"][
                             "scalar_compatibility_fallback_count"
-                        ] = max(0, min(fallback_count, len(all_items)))
+                        ] = max(0, min(fallback_count, item_count))
                     algorithm = batch_diagnostics.get("identity_evidence_algorithm")
                     if isinstance(algorithm, str) and algorithm:
                         result_set.parameters["batch_diagnostics"]["identity_evidence_algorithm"] = algorithm
@@ -317,7 +392,7 @@ class _PredictionLane:
                 request.future.set_result(result_set.complete())
             with self._stats_lock:
                 self._stats["requests"] += len(pending)
-                self._stats["items"] += len(all_items)
+                self._stats["items"] += item_count
                 self._stats["batches"] += 1
                 self._stats["queue_wait_ms"] += sum(
                     (started - request.enqueued_at) * 1000.0 for request in pending
@@ -325,7 +400,8 @@ class _PredictionLane:
                 self._stats["execution_ms"] += duration_ms
         except Exception as exc:
             for request in pending:
-                request.future.set_exception(exc)
+                if not request.future.done():
+                    request.future.set_exception(exc)
 
 
 class ResidentInferenceRuntime:
@@ -343,8 +419,11 @@ class ResidentInferenceRuntime:
         classification_max_batch_size: int = 1024,
         classification_max_wait_ms: int = 8,
         queue_capacity: int = 1024,
+        postprocess_workers: int | None = None,
         loader: Callable[[Path], InferenceBundle] | None = None,
         validator: Callable[[str | Path], dict[str, Any]] | None = None,
+        batch_profile: ResidentBatchProfile | None = None,
+        allow_request_chunking: bool = False,
     ):
         if max_loaded_models < 1:
             raise ValueError("max_loaded_models must be at least one")
@@ -352,8 +431,13 @@ class ResidentInferenceRuntime:
         self.classification_max_batch_size = max(1, int(classification_max_batch_size))
         self.classification_max_wait_ms = max(0, int(classification_max_wait_ms))
         self.queue_capacity = max(1, int(queue_capacity))
+        self.postprocess_workers = postprocess_workers
+        if postprocess_workers is not None and postprocess_workers < 1:
+            raise ValueError("postprocess_workers must be positive")
         self._loader = loader or _load_bundle
         self._validator = validator or validate_run_artifact
+        self._batch_profile = batch_profile
+        self._allow_request_chunking = allow_request_chunking
         self._entries: dict[str, _Entry] = {}
         self._aliases: dict[str, str] = {}
         self._lock = threading.RLock()
@@ -408,6 +492,8 @@ class ResidentInferenceRuntime:
         try:
             if entry.lane is None:  # defensive: acquire only returns ready entries
                 raise ResidentRuntimeError("Model prediction lane is unavailable")
+            if self._allow_request_chunking:
+                return entry.lane.submit_chunked(items)
             return entry.lane.submit(items)
         finally:
             self._release(entry)
@@ -474,6 +560,7 @@ class ResidentInferenceRuntime:
                 max_batch_size=resolved_batch,
                 max_wait_ms=self.classification_max_wait_ms,
                 queue_capacity=self.queue_capacity,
+                postprocess_workers=self.postprocess_workers,
             )
         except Exception as exc:
             with self._changed:
@@ -631,11 +718,16 @@ class ResidentInferenceRuntime:
     def _warm_bundle(self, bundle: InferenceBundle) -> dict[str, Any]:
         task = str(bundle.model_reference.task)
         if task in {"classification", "clustering", "embedding"}:
-            return dict(
-                bundle.warm_for_serving(
-                    (1, self.classification_max_batch_size)
-                )
-            )
+            maximum = self.classification_max_batch_size
+            hint = self._batch_profile.candidate(maximum) if self._batch_profile else None
+            report = dict(bundle.warm_for_serving((1, hint or maximum)))
+            if self._batch_profile is not None:
+                self._batch_profile.record(self._resolved_batch_size(report))
+                report["batch_calibration"] = {
+                    "initial_batch_size": hint or maximum,
+                    "cached_hint_used": hint is not None,
+                }
+            return report
         if task != "segmentation":
             raise ValueError(f"Unsupported resident inference task: {task}")
         # Segmentation's normal warm helper cannot invoke a model because each
