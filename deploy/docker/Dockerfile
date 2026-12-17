@@ -20,6 +20,16 @@ COPY . .
 RUN uv sync --frozen --no-dev --extra storage-s3
 
 FROM base AS worker
+ARG ORACLE_DOCKER_WORKER_GPU=0
+RUN case "$ORACLE_DOCKER_WORKER_GPU" in \
+      0) ;; \
+      1) uv sync --frozen --no-dev --extra storage-s3 --extra gpu-linux \
+          && find "$UV_PROJECT_ENVIRONMENT/lib/python3.12/site-packages/nvidia" \
+               -mindepth 2 -maxdepth 2 -type d -name lib > /etc/ld.so.conf.d/oracle-cuda.conf \
+          && test -s /etc/ld.so.conf.d/oracle-cuda.conf \
+          && ldconfig ;; \
+      *) echo "ORACLE_DOCKER_WORKER_GPU must be 0 or 1" >&2; exit 1 ;; \
+    esac
 CMD ["oracle-worker"]
 
 FROM base AS orchestrator

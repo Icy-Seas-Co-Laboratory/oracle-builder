@@ -33,6 +33,16 @@ generated at startup and stays inside the container. For a GPU deployment,
 attach a GPU to the Orchestrator and set `ORACLE_RESIDENT_REQUIRE_GPU=1` so the
 runtime fails startup if TensorFlow cannot see the device.
 
+To dedicate the GPU to a worker managed by the local Orchestrator, set
+`ORACLE_RESIDENT_FLEET_ONLY=1` and `ORACLE_DOCKER_WORKER_GPU=1` in `.env`
+before building. The first setting selects resident inference on workers.
+The second builds the worker image with the locked Linux CUDA dependencies.
+Use an NVIDIA Container Toolkit host and a
+[GPU worker profile](../../docs/oracle-worker.md#launch-a-worker-from-the-web-gui)
+on the `oracle-builder` network. The profile needs the local pool ID, one
+`gpu_ids` capability, and matching `--gpus device=GPU-…` resource arguments.
+Use `oracle-builder/worker:demo` for the stock Compose build.
+
 ## 1. Prepare the host
 
 Use a Linux host with Docker Compose v2, enough disk for TensorFlow images and
@@ -83,6 +93,14 @@ docker compose ps
 docker compose logs -f orchestrator
 ```
 
+On a GPU worker host, validate the image before starting the deployment.
+Substitute the UUID from `nvidia-smi -L`.
+
+```bash
+docker run --rm --gpus device=GPU-UUID oracle-builder/worker:demo \
+  python -c 'import tensorflow as tf; assert tf.config.list_physical_devices("GPU")'
+```
+
 The Web GUI is production-built with SvelteKit's Node adapter. Caddy exposes
 only ports 80 and 443; Orchestrator and Web GUI ports remain inside the Docker
 network. Check readiness through Caddy:
@@ -93,6 +111,10 @@ curl --fail https://YOUR_HOST/health/ready
 
 Use `http://localhost/health/ready` or the locally trusted Caddy certificate
 when testing the default local host.
+
+If the host has an additional training catalog, mount it read-only and use a
+Compose override to pass `--training-catalog-root` to the Orchestrator.
+Repeat the option for each catalog you want it to scan.
 
 ## 3. Create and start an Orchestrator-managed worker
 

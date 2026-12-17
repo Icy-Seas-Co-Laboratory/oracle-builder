@@ -35,6 +35,8 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
       target: worker
+      args:
+        ORACLE_DOCKER_WORKER_GPU: ${ORACLE_DOCKER_WORKER_GPU:-0}
     image: oracle-builder/worker:demo
     profiles: [image]
     networks: [oracle]

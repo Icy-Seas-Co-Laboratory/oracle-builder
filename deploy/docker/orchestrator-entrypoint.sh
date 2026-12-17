@@ -20,4 +20,4 @@ fi
 # Values above are operator-controlled environment configuration, never API
 # input. They contain no raw role tokens; the CLI reads only their SHA-256 map.
 # shellcheck disable=SC2086
-exec python /usr/local/bin/oracle-orchestrator-supervisor.py ${args}
+exec python /usr/local/bin/oracle-orchestrator-supervisor.py ${args} "$@"
