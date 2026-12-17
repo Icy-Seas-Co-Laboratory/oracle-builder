@@ -9,6 +9,10 @@ from oracle_data_contracts.inference_v2 import (
     decode_v2_inference_request, decode_v2_inference_result_set,
     encode_v2_inference_request,
 )
+from oracle_data_contracts.model_pca import (
+    MODEL_PCA_NPZ_MEDIA_TYPE, MODEL_PCA_NPZ_SCHEMA, MODEL_PCA_NPZ_VERSION,
+    ModelPcaTransportError, decode_model_pca_npz, encode_model_pca_npz,
+)
 
 __all__ = [
     "SCHEMA_NAME", "SCHEMA_VERSION", "ArtifactRef", "WORK_UNIT_SCHEMA_NAME",
@@ -17,4 +21,6 @@ __all__ = [
     "V2InferenceTransportError", "V2ResponseOptions",
     "decode_v2_inference_request", "decode_v2_inference_result_set",
     "encode_v2_inference_request",
+    "MODEL_PCA_NPZ_MEDIA_TYPE", "MODEL_PCA_NPZ_SCHEMA", "MODEL_PCA_NPZ_VERSION",
+    "ModelPcaTransportError", "decode_model_pca_npz", "encode_model_pca_npz",
 ]

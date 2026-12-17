@@ -72,6 +72,16 @@ class prototypes. `secondary_heads` is reserved for typed, versioned
 auxiliary-head results. The image-output version is independent of the NPZ
 transport version.
 
+Classification clients can set `V2ResponseOptions(evidence_format="packed_f32_v1")`
+to receive binary float32 probability, embedding, logit, and prototype vectors
+with shared class metadata. Standard results remain supported. The SDK decoder
+reconstructs the standard fields by default. Consumers that can store the
+vectors directly can pass `unpack_packed=False`.
+
+The pinned `GET /v2/inference/models/{artifact_id}/pca` endpoint also supports
+`Accept: application/vnd.oracle-builder.embedding-pca.v1+npz` for embedding PCA
+arrays in their sealed dtypes. The default response is JSON.
+
 Mask refinement defaults to the final refined `mask`. Dense `probability_map` and `logits` are
 opt-in. For candidate-delta models, `mask` and `probability_map` are the
 reconstructed result; raw model-target outputs are available as `delta_mask`

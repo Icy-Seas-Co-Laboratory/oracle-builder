@@ -95,6 +95,52 @@ class _FakeBundle:
         return result_set.results[0]
 
 
+def test_resident_prepares_next_batch_while_gpu_is_busy():
+    artifact_id, run_id, fingerprint = _identity()
+    first_gpu = threading.Event()
+    second_prepared = threading.Event()
+    release_first = threading.Event()
+    forwarded = []
+
+    class PreparedBundle(_FakeBundle):
+        can_split_classification_batch = True
+
+        def prepare_classification_batch(self, items):
+            if items[0] is second:
+                second_prepared.set()
+
+            def forward():
+                if items[0] is first:
+                    first_gpu.set()
+                    assert release_first.wait(timeout=5)
+                forwarded.append(items[0].item_id)
+                return lambda: self.predict_batch(items)
+
+            return forward
+
+    bundle = PreparedBundle(artifact_id=artifact_id, run_id=run_id, fingerprint=fingerprint)
+    lane = _PredictionLane(bundle, max_batch_size=1, max_wait_ms=0, queue_capacity=2, postprocess_workers=2)
+    first, second, overflow = [InferenceItem.from_array(np.ones((2, 2), dtype="uint8")) for _ in range(3)]
+    try:
+        with ThreadPoolExecutor(2) as callers:
+            one = callers.submit(lane.submit, [first])
+            two = None
+            try:
+                assert first_gpu.wait(timeout=5)
+                two = callers.submit(lane.submit, [second])
+                assert second_prepared.wait(timeout=5)
+                assert not forwarded
+                with pytest.raises(ResidentRuntimeCapacityError):
+                    lane.submit([overflow])
+            finally:
+                release_first.set()
+            assert one.result(timeout=5).results[0].item_id == first.item_id
+            assert two.result(timeout=5).results[0].item_id == second.item_id
+            assert forwarded == [first.item_id, second.item_id]
+    finally:
+        lane.close()
+
+
 def test_resident_lane_overlaps_gpu_and_eight_cpu_batches():
     artifact_id, run_id, fingerprint = _identity()
     release = threading.Event()

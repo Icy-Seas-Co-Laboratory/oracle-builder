@@ -43,6 +43,16 @@ def test_shared_request_codec_round_trips_image_and_candidate_mask():
     np.testing.assert_array_equal(decoded_mask.items[0].inputs["candidate_mask"].values, mask_item.inputs["candidate_mask"].values)
 
 
+def test_shared_request_codec_round_trips_packed_evidence_option():
+    request_id = str(uuid.uuid4())
+    request = V2InferenceRequest(
+        request_id, "classification",
+        [InferenceItem.from_array(np.ones((2, 2), dtype=np.uint8), request_id=request_id)],
+        V2ResponseOptions(evidence_format="packed_f32_v1"),
+    )
+    assert decode_v2_inference_request(encode_v2_inference_request(request)).response_options.evidence_format == "packed_f32_v1"
+
+
 @pytest.mark.parametrize("compression,compresslevel", [
     (zipfile.ZIP_DEFLATED, None),
     (zipfile.ZIP_DEFLATED, 1),

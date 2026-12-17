@@ -123,6 +123,12 @@ class _PredictionLane:
             if postprocess_workers is not None and getattr(bundle, "can_split_classification_batch", False)
             else None
         )
+        self._prepare = self._gpu = None
+        if self._postprocess is not None and callable(getattr(bundle, "prepare_classification_batch", None)):
+            self._prepare = ThreadPoolExecutor(
+                min(2, postprocess_workers), thread_name_prefix="oracle-resident-prepare",
+            )
+            self._gpu = ThreadPoolExecutor(1, thread_name_prefix="oracle-resident-gpu")
         self._submission_lock = threading.Lock()
         self._closed = threading.Event()
         self._stats_lock = threading.Lock()
@@ -237,8 +243,11 @@ class _PredictionLane:
         try:
             self._run()
         finally:
+            if self._prepare is not None:
+                self._prepare.shutdown()
+                self._gpu.shutdown()
             if self._postprocess is not None:
-                self._postprocess.shutdown(wait=False)
+                self._postprocess.shutdown(wait=self._prepare is not None)
 
     def _run(self) -> None:
         carry: _PendingRequest | None = None
@@ -285,11 +294,47 @@ class _PredictionLane:
         all_items = [item for request in pending for item in request.items]
         started = time.perf_counter()
         try:
-            if self._postprocess is not None:
+            if self._prepare is not None:
+                self._prepare.submit(self._prepare_and_dispatch, pending, all_items, started)
+            elif self._postprocess is not None:
                 finish = self.bundle.forward_classification_batch(all_items)
                 self._postprocess.submit(self._complete, pending, len(all_items), started, finish)
             else:
                 self._complete(pending, len(all_items), started, lambda: self.bundle.predict_batch(all_items))
+        except Exception as exc:
+            for request in pending:
+                request.future.set_exception(exc)
+
+    def _prepare_and_dispatch(
+        self, pending: list[_PendingRequest], items: list[InferenceItem], started: float,
+    ) -> None:
+        try:
+            forward = self.bundle.prepare_classification_batch(items)
+            prepared_at = time.perf_counter()
+            self._gpu.submit(self._run_prepared, pending, len(items), started, prepared_at, forward)
+        except Exception as exc:
+            for request in pending:
+                request.future.set_exception(exc)
+
+    def _run_prepared(
+        self, pending: list[_PendingRequest], item_count: int, started: float, prepared_at: float,
+        forward: Callable[[], Callable[[], InferenceResultSet]],
+    ) -> None:
+        try:
+            gpu_started = time.perf_counter()
+            finish = forward()
+            forwarded_at = time.perf_counter()
+
+            def timed_finish() -> InferenceResultSet:
+                postprocess_started = time.perf_counter()
+                result = finish()
+                result.parameters["batch_diagnostics"]["phase_timings_ms"].update(
+                    gpu_queue=(gpu_started - prepared_at) * 1000.0,
+                    postprocess_queue=(postprocess_started - forwarded_at) * 1000.0,
+                )
+                return result
+
+            self._postprocess.submit(self._complete, pending, item_count, started, timed_finish)
         except Exception as exc:
             for request in pending:
                 request.future.set_exception(exc)
@@ -330,7 +375,7 @@ class _PredictionLane:
                     phase_timings = batch_diagnostics.get("phase_timings_ms")
                     bounded_timings = {
                         name: float(value)
-                        for name in ("prepare", "model", "evidence")
+                        for name in ("prepare", "model", "evidence", "gpu_queue", "postprocess_queue")
                         if isinstance(phase_timings, dict)
                         and isinstance(
                             (value := phase_timings.get(name)), (int, float)

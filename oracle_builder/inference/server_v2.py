@@ -284,7 +284,10 @@ def create_inference_runtime_app(
                 supported_outputs=supported,
                 default_outputs=frozenset(capabilities["default_outputs"]),
             )
-            encoded = await run_in_threadpool(encode_v2_inference_result_set, projected)
+            encoded = await run_in_threadpool(
+                encode_v2_inference_result_set, projected,
+                evidence_format=parsed.response_options.evidence_format,
+            )
         except V2InferenceOutputLimitError as exc:
             raise _detail(413, str(exc)) from exc
         except V2InferenceContractError as exc:

@@ -83,6 +83,7 @@ def offer_resident_session(runtime, credentials) -> bool:
             ) as client, ThreadPoolExecutor(max_workers=RESIDENT_MAX_BATCHES, thread_name_prefix="resident-forward") as executor:
                 try:
                     active = deque()
+                    correlated = False
 
                     def receive_body(command):
                         body = ws.recv(timeout=10) if command.get("payload") else None
@@ -99,13 +100,20 @@ def offer_resident_session(runtime, credentials) -> bool:
                         )
 
                     while True:
-                        # Inference may finish out of order. Emit only the FIFO
-                        # head to preserve request correlation on the wire.
-                        if active and active[0].done():
-                            response = active.popleft().result()
+                        completed = (
+                            next((entry for entry in active if entry[1].done()), None)
+                            if correlated else active[0] if active and active[0][1].done() else None
+                        )
+                        if completed is not None:
+                            active.remove(completed)
+                            request_id, future, received_at = completed
+                            response = future.result()
                             if len(response.content) > _REQUEST_LIMIT:
                                 raise ValueError("Resident response exceeds the transfer limit")
-                            ws.send(json.dumps({"type": "result", "status": response.status_code}))
+                            reply = {"type": "result", "status": response.status_code}
+                            if correlated:
+                                reply.update(request_id=request_id, worker_ms=(time.perf_counter() - received_at) * 1000.0)
+                            ws.send(json.dumps(reply))
                             ws.send(response.content)
                             continue
                         try:
@@ -117,7 +125,7 @@ def offer_resident_session(runtime, credentials) -> bool:
                         if command["type"] in {"stop", "unload"}:
                             # A cancelled client request may already be in the
                             # runtime lane. Drain accepted work before release.
-                            for future in active:
+                            for _, future, _ in active:
                                 future.result()
                             if command["type"] == "stop":
                                 break
@@ -144,6 +152,7 @@ def offer_resident_session(runtime, credentials) -> bool:
                             if type(requested) is not int or not 1 <= requested <= RESIDENT_MAX_BATCHES:
                                 raise ValueError("Invalid resident batch capacity")
                             batch_capacity = requested
+                            correlated = command.get("correlation_ids") is True
                             process = _start_runtime(
                                 root, model_path, ref, token, command["gpu_id"], batch_cache, batch_capacity,
                             )
@@ -151,6 +160,7 @@ def offer_resident_session(runtime, credentials) -> bool:
                             ws.send(json.dumps({
                                 "type": "ready", "batch_capacity": batch_capacity,
                                 "lookahead": batch_capacity > 1, "reload": True,
+                                "correlation_ids": correlated,
                             }))
                         elif command["type"] == "request" and process is not None:
                             action = command["action"]
@@ -158,7 +168,13 @@ def offer_resident_session(runtime, credentials) -> bool:
                                 raise ValueError("Unknown resident inference action")
                             if len(active) >= batch_capacity:
                                 raise ValueError("Resident batch capacity is exhausted")
-                            active.append(executor.submit(forward, action, receive_body(command)))
+                            request_id = command.get("request_id")
+                            if correlated and (type(request_id) is not int or request_id < 1
+                                               or any(entry[0] == request_id for entry in active)):
+                                raise ValueError("Invalid resident request correlation ID")
+                            received_at = time.perf_counter()
+                            response = executor.submit(forward, action, receive_body(command))
+                            active.append((request_id, response, received_at))
                         else:
                             raise ValueError("Unknown resident inference command")
                 except Exception as exc:

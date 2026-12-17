@@ -254,6 +254,48 @@ def test_v2_image_output_preserves_evidence_identity_units_and_logits():
     assert inferred["knn"] is not None and inferred["prototype_similarity"] is not None
 
 
+def test_packed_classification_evidence_factors_catalog_and_restores_legacy_shape():
+    from oracle_data_contracts.inference_v2 import decode_v2_inference_result_set as decode_shared_result_set
+    request_id = str(uuid.uuid4())
+    item = _item(request_id)
+    reference = _reference("classification")
+    result_set = InferenceResultSet(model=reference)
+    for _ in range(2):
+        result_set.append(InferenceResult(
+            request_id=request_id, item_id=str(uuid.uuid4()), model=reference,
+            result_set_id=result_set.result_set_id, input_sha256=item.input_sha256,
+            output={
+                "type": "classification",
+                "probabilities": [
+                    {"class_index": 0, "label_id": "salmon", "label_name": "Salmon", "probability": 0.9},
+                    {"class_index": 1, "label_id": "halibut", "label_name": "Halibut", "probability": 0.1},
+                ],
+                "decision": {"class_index": 0, "label_id": "salmon"},
+                "logits": [2.0, -0.2], "logits_source": "model",
+                "embedding": ArrayPayload(np.array([0.6, 0.8], dtype="float32")),
+                "embedding_normalized": True,
+                "evidence": {"knn": {"neighbors": []}, "prototype": {"similarities": {"0": 0.9, "1": 0.1}}},
+            },
+        ))
+    supported = frozenset({"class_probabilities", "primary_decision", "embedding", "embedding_normalized", "prototype_similarity", "diagnostics"})
+    projected = project_v2_result_set(
+        result_set, V2ResponseOptions(), "classification",
+        supported_outputs=supported, default_outputs=supported,
+    )
+    payload = encode_v2_inference_result_set(projected, evidence_format="packed_f32_v1")
+    direct = decode_shared_result_set(payload, unpack_packed=False)
+    assert len(direct["classification_class_catalogs"]) == 1
+    packed = direct["results"][0]["output"]["packed_classification"]
+    assert packed["class_probabilities"].dtype == np.float32
+    assert packed["embedding_values"].dtype == np.float32
+    restored = decode_shared_result_set(payload)
+    output = restored["results"][0]["output"]
+    assert output["class_probabilities"]["classes"][0]["label_name"] == "Salmon"
+    assert output["prototype_similarity"]["similarities"]["0"] == pytest.approx(0.9)
+    assert output["diagnostics"]["class_logits"] == pytest.approx([2.0, -0.2])
+    assert output["embedding"]["values"].dtype == np.float32
+
+
 def test_v2_decoder_rejects_missing_required_image_field():
     request_id = str(uuid.uuid4())
     item = _item(request_id)

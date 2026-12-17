@@ -348,6 +348,15 @@ class InferenceBundle:
         source_dataset: dict[str, Any] | None = None,
     ) -> Callable[[], InferenceResultSet]:
         """Run the model and return a CPU-only completion for its NumPy outputs."""
+        return self.prepare_classification_batch(items, source_dataset=source_dataset)()
+
+    def prepare_classification_batch(
+        self,
+        items: Iterable[InferenceItem],
+        *,
+        source_dataset: dict[str, Any] | None = None,
+    ) -> Callable[[], Callable[[], InferenceResultSet]]:
+        """Prepare a classification batch on the CPU and return its GPU operation."""
         result_set = InferenceResultSet(
             model=self.model_reference,
             source_dataset=source_dataset,
@@ -372,113 +381,123 @@ class InferenceBundle:
                     sequence_number=index,
                     started=started[index],
                 )
+        stacked_inputs = None
+        stack_error = None
+        if prepared:
+            try:
+                stacked_inputs = self._stack_classification_inputs(prepared)
+            except Exception as exc:
+                stack_error = exc
+        del prepared
         phase_timings_ms = {
             "prepare": (time.perf_counter() - prepare_started) * 1000.0,
             "model": 0.0,
             "evidence": 0.0,
         }
-        values = None
-        forward_error = None
-        if prepared:
-            model_started = time.perf_counter()
-            try:
-                values = self._classification_executor.predict(
-                    self._stack_classification_inputs(prepared)
-                )
-            except Exception as exc:
-                forward_error = exc
-            finally:
-                phase_timings_ms["model"] = (time.perf_counter() - model_started) * 1000.0
+        def forward() -> Callable[[], InferenceResultSet]:
+            values = None
+            forward_error = stack_error
+            if stacked_inputs is not None:
+                model_started = time.perf_counter()
+                try:
+                    values = self._classification_executor.predict(stacked_inputs)
+                except Exception as exc:
+                    forward_error = exc
+                finally:
+                    phase_timings_ms["model"] = (time.perf_counter() - model_started) * 1000.0
 
-        def finish() -> InferenceResultSet:
-            identity_evidence_diagnostics: dict[str, Any] | None = None
-            try:
-                if forward_error is not None:
-                    raise forward_error
-                if values is not None:
-                    evidence_started = time.perf_counter()
-                    cluster_packets = None
-                    identity_packets = None
-                    try:
-                        if values["features"] is not None:
-                            embeddings = np.asarray(values["features"], dtype="float32")
-                            query_uuids = [
-                                materialized_items[item_index].source.resource_id
-                                if materialized_items[item_index].source is not None
-                                else None
-                                for item_index in prepared_indices
-                            ]
-                            if (
-                                self.model_reference.task == "classification"
-                                and self.evidence_index is not None
-                            ):
-                                identity_evidence_diagnostics = {}
-                                identity_packets = self.evidence_index.packet_batch(
-                                    embeddings,
-                                    np.asarray(values["probabilities"]),
-                                    query_uuids=query_uuids,
-                                    k=int(self.config.get("evidence", {}).get("knn_k", 5)),
-                                    diagnostics=identity_evidence_diagnostics,
-                                )
-                            if self.cluster_index is not None:
-                                cluster_packets = self.cluster_index.packet_many(
-                                    embeddings,
-                                    query_uuids=query_uuids,
-                                    top_k=int(
-                                        self.config.get("clustering", {}).get("top_k", 5)
-                                    ),
-                                )
-                    finally:
-                        phase_timings_ms["evidence"] = (
-                            time.perf_counter() - evidence_started
-                        ) * 1000.0
-                    for batch_index, item_index in enumerate(prepared_indices):
-                        item = materialized_items[item_index]
-                        results[item_index] = self._success_result(
-                            item,
-                            self._classification_output_from_values(
+            def finish() -> InferenceResultSet:
+                identity_evidence_diagnostics: dict[str, Any] | None = None
+                try:
+                    if forward_error is not None:
+                        raise forward_error
+                    if values is not None:
+                        evidence_started = time.perf_counter()
+                        cluster_packets = None
+                        identity_packets = None
+                        try:
+                            if values["features"] is not None:
+                                embeddings = np.asarray(values["features"], dtype="float32")
+                                query_uuids = [
+                                    materialized_items[item_index].source.resource_id
+                                    if materialized_items[item_index].source is not None
+                                    else None
+                                    for item_index in prepared_indices
+                                ]
+                                if (
+                                    self.model_reference.task == "classification"
+                                    and self.evidence_index is not None
+                                ):
+                                    identity_evidence_diagnostics = {}
+                                    identity_packets = self.evidence_index.packet_batch(
+                                        embeddings,
+                                        np.asarray(values["probabilities"]),
+                                        query_uuids=query_uuids,
+                                        k=int(self.config.get("evidence", {}).get("knn_k", 5)),
+                                        diagnostics=identity_evidence_diagnostics,
+                                    )
+                                if self.cluster_index is not None:
+                                    cluster_packets = self.cluster_index.packet_many(
+                                        embeddings,
+                                        query_uuids=query_uuids,
+                                        top_k=int(
+                                            self.config.get("clustering", {}).get("top_k", 5)
+                                        ),
+                                    )
+                        finally:
+                            phase_timings_ms["evidence"] = (
+                                time.perf_counter() - evidence_started
+                            ) * 1000.0
+                        for batch_index, item_index in enumerate(prepared_indices):
+                            item = materialized_items[item_index]
+                            results[item_index] = self._success_result(
                                 item,
-                                values,
-                                batch_index,
-                                evidence_packet=(
-                                    identity_packets[batch_index]
-                                    if identity_packets is not None
-                                    else None
+                                self._classification_output_from_values(
+                                    item,
+                                    values,
+                                    batch_index,
+                                    evidence_packet=(
+                                        identity_packets[batch_index]
+                                        if identity_packets is not None
+                                        else None
+                                    ),
+                                    cluster_packet=(
+                                        cluster_packets[batch_index]
+                                        if cluster_packets is not None
+                                        else None
+                                    ),
                                 ),
-                                cluster_packet=(
-                                    cluster_packets[batch_index]
-                                    if cluster_packets is not None
-                                    else None
-                                ),
-                            ),
+                                result_set_id=result_set.result_set_id,
+                                sequence_number=item_index,
+                                started=started[item_index],
+                            )
+                except Exception as exc:
+                    for item_index in prepared_indices:
+                        results[item_index] = self._error_result(
+                            materialized_items[item_index],
+                            exc,
                             result_set_id=result_set.result_set_id,
                             sequence_number=item_index,
                             started=started[item_index],
                         )
-            except Exception as exc:
-                for item_index in prepared_indices:
-                    results[item_index] = self._error_result(
-                        materialized_items[item_index],
-                        exc,
-                        result_set_id=result_set.result_set_id,
-                        sequence_number=item_index,
-                        started=started[item_index],
+                for result in results:
+                    assert result is not None
+                    result_set.append(result)
+                result_set.parameters["batch_diagnostics"] = {
+                    "item_count": len(materialized_items),
+                    "prepared_item_count": len(prepared_indices),
+                    "phase_timings_ms": phase_timings_ms,
+                }
+                if identity_evidence_diagnostics is not None:
+                    result_set.parameters["batch_diagnostics"].update(
+                        identity_evidence_diagnostics
                     )
-            for result in results:
-                assert result is not None
-                result_set.append(result)
-            result_set.parameters["batch_diagnostics"] = {
-                "item_count": len(materialized_items),
-                "prepared_item_count": len(prepared_indices),
-                "phase_timings_ms": phase_timings_ms,
-            }
-            if identity_evidence_diagnostics is not None:
-                result_set.parameters["batch_diagnostics"].update(
-                    identity_evidence_diagnostics
-                )
-            return result_set.complete()
+                return result_set.complete()
 
-        return finish
+
+            return finish
+
+        return forward
 
     def predict_stream(
         self, items: Iterable[InferenceItem]

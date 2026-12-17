@@ -9,11 +9,12 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from oracle_builder.inference.transport_v2 import V2_NPZ_MEDIA_TYPE
+from oracle_data_contracts.model_pca import MODEL_PCA_NPZ_MEDIA_TYPE
 
 from oracle_builder.orchestration.service import Orchestrator
-from oracle_builder.orchestration.pca_read import PcaIntegrityError, PcaUnavailable, read_pca
+from oracle_builder.orchestration.pca_read import PcaIntegrityError, PcaUnavailable, read_pca, read_pca_npz
 from oracle_builder.orchestration.label_read import LabelIntegrityError, LabelUnavailable, read_labels
 
 
@@ -126,7 +127,21 @@ def register_inference_v2_routes(
         try:
             ref = orchestrator._model_artifact_ref_for_inference(artifact)
             root = orchestrator.artifact_store.resolve(ref)
-            return read_pca(root, artifact_id=artifact_id, fingerprint=str(artifact["fingerprint_sha256"]).lower())
+            fingerprint = str(artifact["fingerprint_sha256"]).lower()
+            # Only an explicit request opts into the binary representation;
+            # generic */* and older JSON-only clients retain the public JSON
+            # response contract unchanged.
+            accepts_binary = MODEL_PCA_NPZ_MEDIA_TYPE in request.headers.get("accept", "").casefold()
+            if accepts_binary:
+                return Response(
+                    read_pca_npz(root, artifact_id=artifact_id, fingerprint=fingerprint),
+                    media_type=MODEL_PCA_NPZ_MEDIA_TYPE,
+                    headers={"Vary": "Accept"},
+                )
+            return JSONResponse(
+                read_pca(root, artifact_id=artifact_id, fingerprint=fingerprint),
+                headers={"Vary": "Accept"},
+            )
         except PcaUnavailable as exc:
             raise HTTPException(404, {"code": "pca_unavailable", "message": str(exc)}) from exc
         except FileNotFoundError as exc:
@@ -186,7 +201,12 @@ def register_inference_v2_routes(
             chunks.append(chunk)
         payload = b"".join(chunks)
         reply = await forward(artifact, "predict", payload)
-        return Response(reply.content, status_code=reply.status_code, media_type=reply.headers.get("content-type", NPZ_MEDIA_TYPE_V2))
+        timing = reply.headers.get("server-timing")
+        return Response(
+            reply.content, status_code=reply.status_code,
+            media_type=reply.headers.get("content-type", NPZ_MEDIA_TYPE_V2),
+            headers={"server-timing": timing} if timing else None,
+        )
 
     @app.websocket("/v2/inference/models/{artifact_id}/stream")
     async def stream_model(websocket: WebSocket, artifact_id: str) -> None:

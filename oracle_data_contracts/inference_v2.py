@@ -23,6 +23,8 @@ V2_INFERENCE_TRANSPORT_VERSION = "2.0.0"
 V2_NPZ_MEDIA_TYPE = "application/vnd.oracle-builder.inference.v2+npz"
 IMAGE_OUTPUT_SCHEMA = "oracle_builder.inference.v2.image_output"
 IMAGE_OUTPUT_VERSION = "1.0.0"
+PACKED_CLASSIFICATION_EVIDENCE_FORMAT = "packed_f32_v1"
+_SUPPORTED_EVIDENCE_FORMATS = frozenset({"standard", PACKED_CLASSIFICATION_EVIDENCE_FORMAT})
 
 InferenceTask = Literal["classification", "mask_refinement"]
 DEFAULT_MAX_ARRAY_BYTES = 128 * 1024 * 1024
@@ -132,14 +134,17 @@ def update_feature_input_hash(digest: Any, metadata: dict[str, Any]) -> None:
 class V2ResponseOptions:
     outputs: frozenset[str] | None = None
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    evidence_format: str = "standard"
     def resolved_outputs(self, task: InferenceTask) -> frozenset[str]:
         _validate_task(task); requested = self.outputs if self.outputs is not None else _DEFAULT_OUTPUTS[task]
         unsupported = requested - _OUTPUTS[task]
         if unsupported: raise V2InferenceTransportError(f"Unsupported {task} outputs: {', '.join(sorted(unsupported))}")
         if not 1 <= self.max_output_bytes <= MAX_CLIENT_OUTPUT_BYTES: raise V2InferenceTransportError(f"max_output_bytes must be between 1 and {MAX_CLIENT_OUTPUT_BYTES}")
+        if self.evidence_format not in _SUPPORTED_EVIDENCE_FORMATS:
+            raise V2InferenceTransportError("evidence_format must be 'standard' or 'packed_f32_v1'")
         return requested
     def to_dict(self, task: InferenceTask) -> dict[str, Any]:
-        return {"outputs": sorted(self.resolved_outputs(task)) if self.outputs is not None or task == "mask_refinement" else None, "max_output_bytes": self.max_output_bytes}
+        return {"outputs": sorted(self.resolved_outputs(task)) if self.outputs is not None or task == "mask_refinement" else None, "max_output_bytes": self.max_output_bytes, "evidence_format": self.evidence_format}
 
 @dataclass(frozen=True)
 class V2InferenceRequest:
@@ -264,8 +269,10 @@ def decode_v2_inference_request(payload: bytes, *, max_payload_bytes: int = 256 
         _validate_task(task); raw_options = manifest.get("response_options") or {}
         if not isinstance(raw_options, dict): raise V2InferenceTransportError("response_options must be an object")
         raw_outputs = raw_options.get("outputs"); raw_budget = raw_options.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
+        raw_evidence_format = raw_options.get("evidence_format", "standard")
         if raw_outputs is not None and (not isinstance(raw_outputs, list) or not all(isinstance(value, str) for value in raw_outputs)): raise V2InferenceTransportError("response_options.outputs must be an array of strings")
         if isinstance(raw_budget, bool) or not isinstance(raw_budget, int): raise V2InferenceTransportError("max_output_bytes must be an integer")
+        if not isinstance(raw_evidence_format, str): raise V2InferenceTransportError("evidence_format must be a string")
         rows = manifest.get("items")
         if not isinstance(rows, list) or not rows: raise V2InferenceTransportError("V2 inference request must contain at least one item")
         if max_items is not None and len(rows) > max_items: raise V2InferenceTransportError(f"Inference request exceeds the {max_items}-item limit")
@@ -286,7 +293,7 @@ def decode_v2_inference_request(payload: bytes, *, max_payload_bytes: int = 256 
             if row.get("input_sha256") != item.input_sha256: raise V2InferenceTransportError("V2 item input_sha256 does not match its input assets")
             items.append(item)
         if set(archive.files) != expected: raise V2InferenceTransportError("NPZ payload contains unreferenced arrays")
-        return V2InferenceRequest(request_id, task, items, V2ResponseOptions(frozenset(raw_outputs) if raw_outputs is not None else None, raw_budget))
+        return V2InferenceRequest(request_id, task, items, V2ResponseOptions(frozenset(raw_outputs) if raw_outputs is not None else None, raw_budget, raw_evidence_format))
 
 def _validate_image_output(output: Any) -> None:
     if not isinstance(output, dict): raise V2InferenceTransportError("Image result output must be an object")
@@ -296,8 +303,124 @@ def _validate_image_output(output: Any) -> None:
     if output["type"] != "image_analysis" or output["model_task"] not in {"classification", "embedding", "clustering"}: raise V2InferenceTransportError("Image result has an invalid model task")
     if output["secondary_heads"] is not None and not isinstance(output["secondary_heads"], list): raise V2InferenceTransportError("secondary_heads must be an array or null")
 
-def decode_v2_inference_result_set(payload: bytes, *, max_payload_bytes: int = 256 * 1024 * 1024, max_array_bytes: int = DEFAULT_MAX_ARRAY_BYTES, max_total_array_bytes: int = DEFAULT_MAX_TOTAL_ARRAY_BYTES) -> dict[str, Any]:
-    """Decode and integrity-check a V2 result archive, restoring arrays as ndarrays."""
+_PACKED_VECTOR_FIELDS = frozenset({"class_probabilities", "embedding", "prototype_similarity", "diagnostics"})
+
+
+def _packed_float32_vector(value: Any, *, field: str) -> np.ndarray:
+    if not isinstance(value, np.ndarray) or value.dtype != np.dtype("float32") or value.ndim != 1:
+        raise V2InferenceTransportError(f"Packed {field} must be a one-dimensional float32 ndarray")
+    if not np.isfinite(value).all():
+        raise V2InferenceTransportError(f"Packed {field} values must be finite")
+    return value
+
+
+def _validate_packed_classification_output(packed: dict[str, Any], catalogs: dict[str, Any]) -> None:
+    if packed.get("format") != PACKED_CLASSIFICATION_EVIDENCE_FORMAT:
+        raise V2InferenceTransportError("Unsupported packed classification evidence format")
+    fields = packed.get("fields")
+    if not isinstance(fields, dict):
+        raise V2InferenceTransportError("Packed classification fields must be an object")
+    missing = (_IMAGE_REQUIRED_FIELDS - _PACKED_VECTOR_FIELDS) - set(fields)
+    if missing:
+        raise V2InferenceTransportError(f"Packed image result is missing required fields: {', '.join(sorted(missing))}")
+    if fields.get("schema_name") != IMAGE_OUTPUT_SCHEMA or fields.get("schema_version") != IMAGE_OUTPUT_VERSION:
+        raise V2InferenceTransportError("Unsupported packed image-result schema or version")
+    if fields.get("type") != "image_analysis" or fields.get("model_task") not in {"classification", "embedding", "clustering"}:
+        raise V2InferenceTransportError("Packed image result has an invalid model task")
+    catalog_id = packed.get("class_catalog_id")
+    probabilities = packed.get("class_probabilities")
+    if catalog_id is None:
+        if probabilities is not None or fields.get("model_task") == "classification":
+            raise V2InferenceTransportError("Packed class probabilities require a class catalog")
+    else:
+        catalog = catalogs.get(str(catalog_id))
+        scores = _packed_float32_vector(probabilities, field="class probabilities")
+        if not isinstance(catalog, list) or not catalog or len(catalog) != len(scores):
+            raise V2InferenceTransportError("Packed class probability catalog and vector lengths differ")
+        if any(not isinstance(row, dict) or type(row.get("class_index")) is not int
+               or row["class_index"] != index for index, row in enumerate(catalog)):
+            raise V2InferenceTransportError("Packed class catalog must be in contiguous model class order")
+    embedding_meta = packed.get("embedding_meta")
+    embedding_values = packed.get("embedding_values")
+    if embedding_meta is not None:
+        if not isinstance(embedding_meta, dict):
+            raise V2InferenceTransportError("Packed embedding metadata must be an object")
+        values = _packed_float32_vector(embedding_values, field="embedding")
+        if embedding_meta.get("dtype") != "float32" or embedding_meta.get("dimension") != int(values.size):
+            raise V2InferenceTransportError("Packed embedding metadata does not match its float32 vector")
+        if not isinstance(embedding_meta.get("normalized"), bool):
+            raise V2InferenceTransportError("Packed embedding normalization must be declared")
+    elif embedding_values is not None:
+        raise V2InferenceTransportError("Packed embedding vector requires metadata")
+    for metadata_key, vector_key, field in (
+        ("prototype_similarity_meta", "prototype_similarity_values", "prototype similarity"),
+        ("diagnostics_meta", "class_logits", "class logits"),
+    ):
+        metadata, vector = packed.get(metadata_key), packed.get(vector_key)
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise V2InferenceTransportError(f"Packed {field} metadata must be an object")
+            if vector is not None:
+                _packed_float32_vector(vector, field=field)
+        elif vector is not None:
+            raise V2InferenceTransportError(f"Packed {field} vector requires metadata")
+
+
+def _unpack_classification_output(
+    packed: dict[str, Any], catalogs: dict[str, Any],
+) -> dict[str, Any]:
+    """Restore the stable image-output shape from packed float32 evidence."""
+    _validate_packed_classification_output(packed, catalogs)
+    fields = packed.get("fields")
+    if not isinstance(fields, dict):
+        raise V2InferenceTransportError("Packed classification fields must be an object")
+    output = dict(fields)
+    catalog_id = packed.get("class_catalog_id")
+    probabilities = packed.get("class_probabilities")
+    if catalog_id is None:
+        output["class_probabilities"] = None
+    else:
+        catalog = catalogs[str(catalog_id)]
+        scores = _packed_float32_vector(probabilities, field="class probabilities")
+        output["class_probabilities"] = {
+            **dict(packed.get("class_probabilities_meta") or {}),
+            "classes": [{**dict(row), "probability": float(score)} for row, score in zip(catalog, scores, strict=True)],
+        }
+    for field, vector_key, value_key in (
+        ("embedding", "embedding_values", "values"),
+        ("prototype_similarity", "prototype_similarity_values", "similarities"),
+        ("diagnostics", "class_logits", "class_logits"),
+    ):
+        metadata = packed.get(f"{field}_meta")
+        vector = packed.get(vector_key)
+        if metadata is None:
+            output.setdefault(field, None)
+            continue
+        if not isinstance(metadata, dict):
+            raise V2InferenceTransportError(f"Packed {field} metadata must be an object")
+        restored = dict(metadata)
+        if vector is not None:
+            values = _packed_float32_vector(vector, field=field)
+            if field == "prototype_similarity":
+                restored[value_key] = {str(index): float(value) for index, value in enumerate(values)}
+            elif field == "diagnostics":
+                restored[value_key] = [float(value) for value in values]
+            else:
+                restored[value_key] = values
+        elif field == "diagnostics":
+            restored[value_key] = None
+        output[field] = restored
+    return output
+
+
+def decode_v2_inference_result_set(payload: bytes, *, max_payload_bytes: int = 256 * 1024 * 1024, max_array_bytes: int = DEFAULT_MAX_ARRAY_BYTES, max_total_array_bytes: int = DEFAULT_MAX_TOTAL_ARRAY_BYTES, unpack_packed: bool = True) -> dict[str, Any]:
+    """Decode a result archive.
+
+    Packed responses rehydrate to the ordinary image-output dictionaries by
+    default.  Set ``unpack_packed=False`` to retain packed float32 vectors and
+    the response-level ``classification_class_catalogs`` without allocating
+    repeated per-class dictionaries.
+    """
     _validate_limits(max_payload_bytes, max_array_bytes, max_total_array_bytes)
     with _load_npz(payload, max_payload_bytes=max_payload_bytes, max_decompressed_bytes=max_total_array_bytes + 1024 * 1024) as archive:
         manifest = _read_manifest(archive)
@@ -315,9 +438,21 @@ def decode_v2_inference_result_set(payload: bytes, *, max_payload_bytes: int = 2
             return value
         restored = restore(manifest)
         if set(archive.files) != expected: raise V2InferenceTransportError("NPZ result contains unreferenced arrays")
+        catalogs = restored.get("classification_class_catalogs") or {}
+        if not isinstance(catalogs, dict):
+            raise V2InferenceTransportError("classification_class_catalogs must be an object")
         for row in restored.get("results", []):
             if not isinstance(row, dict): raise V2InferenceTransportError("V2 result entry must be an object")
-            if row.get("status") == "ok" and (row.get("model") or {}).get("task") in {"classification", "embedding", "clustering"}: _validate_image_output(row.get("output"))
+            output = row.get("output")
+            if isinstance(output, dict) and "packed_classification" in output:
+                packed = output["packed_classification"]
+                if not isinstance(packed, dict):
+                    raise V2InferenceTransportError("packed_classification must be an object")
+                _validate_packed_classification_output(packed, catalogs)
+                if unpack_packed:
+                    row["output"] = _unpack_classification_output(packed, catalogs)
+            is_packed = isinstance(output, dict) and "packed_classification" in output
+            if row.get("status") == "ok" and (row.get("model") or {}).get("task") in {"classification", "embedding", "clustering"} and not (is_packed and not unpack_packed): _validate_image_output(row.get("output"))
         return restored
 
-__all__ = ["ArrayPayload", "DEFAULT_MAX_ARRAY_BYTES", "DEFAULT_MAX_OUTPUT_BYTES", "DEFAULT_MAX_TOTAL_ARRAY_BYTES", "InferenceItem", "SourceReference", "V2_INFERENCE_REQUEST_SCHEMA", "V2_INFERENCE_RESULT_SET_SCHEMA", "V2_INFERENCE_TRANSPORT_VERSION", "V2_NPZ_MEDIA_TYPE", "V2InferenceOutputLimitError", "V2InferenceRequest", "V2InferenceTransportError", "V2ResponseOptions", "decode_v2_inference_request", "decode_v2_inference_result_set", "encode_v2_inference_request"]
+__all__ = ["ArrayPayload", "DEFAULT_MAX_ARRAY_BYTES", "DEFAULT_MAX_OUTPUT_BYTES", "DEFAULT_MAX_TOTAL_ARRAY_BYTES", "InferenceItem", "PACKED_CLASSIFICATION_EVIDENCE_FORMAT", "SourceReference", "V2_INFERENCE_REQUEST_SCHEMA", "V2_INFERENCE_RESULT_SET_SCHEMA", "V2_INFERENCE_TRANSPORT_VERSION", "V2_NPZ_MEDIA_TYPE", "V2InferenceOutputLimitError", "V2InferenceRequest", "V2InferenceTransportError", "V2ResponseOptions", "decode_v2_inference_request", "decode_v2_inference_result_set", "encode_v2_inference_request"]

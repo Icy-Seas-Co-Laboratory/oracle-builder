@@ -88,8 +88,8 @@ def test_resident_worker_keeps_model_between_polls_then_yields(monkeypatch):
             assert finished.wait(timeout=2)
 
 
-@pytest.mark.parametrize("batch_capacity", [2, 8])
-def test_resident_worker_stages_predictions_and_preserves_fifo(monkeypatch, batch_capacity):
+@pytest.mark.parametrize("batch_capacity, correlated", [(2, False), (8, False), (8, True)])
+def test_resident_worker_stages_and_correlates_predictions(monkeypatch, batch_capacity, correlated):
     monkeypatch.setattr(resident_fleet, "_POLL_SECONDS", 0.25)
     yield_requested = Event()
     admission_blocked = Event()
@@ -132,27 +132,48 @@ def test_resident_worker_stages_predictions_and_preserves_fifo(monkeypatch, batc
             ready = {"type": "ready", "lookahead": True}
             if batch_capacity > 2:
                 ready["batch_capacity"] = batch_capacity
+            if correlated:
+                assert start["correlation_ids"] is True
+                ready["correlation_ids"] = True
             ws.send_json(ready)
+            correlation_ids = {}
+
+            def receive_request(value):
+                command = ws.receive_json()
+                if correlated:
+                    correlation_ids[value] = command.pop("request_id")
+                assert command == {"type": "request", "action": "predict", "payload": True}
+                assert ws.receive_bytes() == str(value).encode()
+
+            def send_reply(value):
+                reply = {"type": "result", "status": 200}
+                if correlated:
+                    reply.update(request_id=correlation_ids[value], worker_ms=5.5)
+                ws.send_json(reply)
+                ws.send_bytes(str(value).encode())
+
             for value in range(batch_capacity):
                 if value:
                     requests.append(executor.submit(client.post, f"/predict/{value}"))
-                assert ws.receive_json() == {"type": "request", "action": "predict", "payload": True}
-                assert ws.receive_bytes() == str(value).encode()
+                receive_request(value)
             assert all(not request.done() for request in requests)
 
             # The first response opens a single admission credit.
             requests.append(executor.submit(client.post, f"/predict/{batch_capacity}"))
             assert admission_blocked.wait(timeout=2)
-            ws.send_json({"type": "result", "status": 200})
-            ws.send_bytes(b"0")
-            assert requests[0].result(timeout=2).json() == "0"
-            assert ws.receive_json() == {"type": "request", "action": "predict", "payload": True}
-            assert ws.receive_bytes() == str(batch_capacity).encode()
+            first_completed = batch_capacity - 1 if correlated else 0
+            send_reply(first_completed)
+            assert requests[first_completed].result(timeout=2).json() == str(first_completed)
+            if correlated:
+                assert not requests[0].done()
+            receive_request(batch_capacity)
 
-            for value, request in enumerate(requests[1:], 1):
-                ws.send_json({"type": "result", "status": 200})
-                ws.send_bytes(str(value).encode())
-                assert request.result(timeout=2).json() == str(value)
+            remaining = [value for value in range(batch_capacity + 1) if value != first_completed]
+            if correlated:
+                remaining.reverse()
+            for value in remaining:
+                send_reply(value)
+                assert requests[value].result(timeout=2).json() == str(value)
             yield_requested.set()
             assert ws.receive_json()["type"] == "stop"
             ws.send_json({"type": "stopped"})
@@ -316,6 +337,18 @@ def test_gateway_pca_requires_role_fingerprint_and_reads_without_runtime(tmp_pat
         response = client.get("/v2/inference/models/model-1/pca", headers=good)
         assert response.status_code == 200
         assert response.json()["components_returned"] == 32
+        from oracle_data_contracts.model_pca import (
+            MODEL_PCA_NPZ_MEDIA_TYPE, decode_model_pca_npz,
+        )
+        binary = client.get(
+            "/v2/inference/models/model-1/pca",
+            headers={**good, "Accept": MODEL_PCA_NPZ_MEDIA_TYPE},
+        )
+        assert binary.status_code == 200
+        assert binary.headers["content-type"].split(";", 1)[0] == MODEL_PCA_NPZ_MEDIA_TYPE
+        manifest, arrays = decode_model_pca_npz(binary.content)
+        assert manifest["artifact_id"] == "model-1"
+        assert arrays["components"].shape[0] == 32
         (root / "model/embedding_pca.npz").unlink()
         missing = client.get("/v2/inference/models/model-1/pca", headers=good)
         assert missing.status_code == 404

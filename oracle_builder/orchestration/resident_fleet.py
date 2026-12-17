@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from itertools import count
 
 import httpx
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -38,6 +39,8 @@ class ResidentRequest:
     result: asyncio.Future[httpx.Response]
     dispatched: bool = False
     enqueued_at: float = 0.0
+    dispatched_at: float = 0.0
+    correlation_id: int | None = None
 
     @property
     def model_key(self) -> tuple[str, str]:
@@ -273,6 +276,19 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
         idle_deadline = None
         warm_started = None
         loop = asyncio.get_running_loop()
+        request_ids = count(1)
+        correlated = False
+
+        async def dispatch(request: ResidentRequest) -> None:
+            request.dispatched = True
+            request.dispatched_at = loop.time()
+            command = {"type": "request", "action": request.action, "payload": request.payload is not None}
+            if correlated:
+                request.correlation_id = next(request_ids)
+                command["request_id"] = request.correlation_id
+            await websocket.send_json(command)
+            if request.payload is not None:
+                await websocket.send_bytes(request.payload)
 
         async def receive_result() -> tuple[dict, bytes]:
             reply = await websocket.receive_json()
@@ -358,7 +374,7 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                     await websocket.send_json({"type": "start", "lease_id": lease["lease_id"],
                                                "lease_token": lease["lease_token"], "model_ref": allocation["model_ref"],
                                                "gpu_id": allocation["gpu_id"],
-                                               "batch_capacity": allocated_batches})
+                                               "batch_capacity": allocated_batches, "correlation_ids": True})
                     ready = await asyncio.wait_for(websocket.receive_json(), timeout=900)
                     if ready.get("type") != "ready":
                         failed = True
@@ -372,6 +388,7 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                     else:
                         raise ValueError("Invalid resident batch capacity")
                     slot.supports_reload = ready.get("reload") is True
+                    correlated = ready.get("correlation_ids") is True
                     slot.model_key = pending.model_key
                     slot.loading_key = None
                     await run_in_threadpool(orchestrator.resident_lease_ready, lease["lease_id"])
@@ -385,11 +402,7 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                         fleet.available.set()
                     continue
                 if not pending.dispatched:
-                    pending.dispatched = True
-                    await websocket.send_json({"type": "request", "action": pending.action,
-                                               "payload": pending.payload is not None})
-                    if pending.payload is not None:
-                        await websocket.send_bytes(pending.payload)
+                    await dispatch(pending)
 
                 # Send queued predictions while the worker completes earlier ones.
                 # Every dispatched request stays in FIFO order through cancellation.
@@ -403,7 +416,7 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                 queued = (asyncio.create_task(next_prediction())
                           if slot.batch_capacity > 1 and pending.action == "predict" else None)
                 receive = asyncio.create_task(receive_result())
-                response_deadline = loop.time() + _WORKER_REPLY_DEADLINE_SECONDS
+                response_deadline = pending.dispatched_at + _WORKER_REPLY_DEADLINE_SECONDS
                 try:
                     while True:
                         wait_for = {receive}
@@ -431,11 +444,7 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                                         and not await run_in_threadpool(orchestrator.resident_should_yield, worker_id)):
                                     reserved = None
                                     staged.append(candidate)
-                                    candidate.dispatched = True
-                                    await websocket.send_json({"type": "request", "action": candidate.action,
-                                                               "payload": candidate.payload is not None})
-                                    if candidate.payload is not None:
-                                        await websocket.send_bytes(candidate.payload)
+                                    await dispatch(candidate)
                             if receive not in done and reserved is None:
                                 queued = asyncio.create_task(next_prediction())
                         if receive in done:
@@ -458,21 +467,42 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
                     raise ValueError("Resident response exceeds the transfer limit")
                 if not isinstance(status, int) or status not in {200, 400, 404, 409, 413, 415, 422, 500, 503}:
                     raise ValueError("Invalid resident response status")
-                if not pending.result.done():
-                    media_type = V2_NPZ_MEDIA_TYPE if status == 200 and pending.action == "predict" else "application/json"
-                    pending.result.set_result(httpx.Response(status, content=content, headers={"content-type": media_type}))
+                completed = pending
+                if correlated:
+                    request_id = reply.get("request_id")
+                    if type(request_id) is not int:
+                        raise ValueError("Resident response is missing its correlation ID")
+                    if request_id != pending.correlation_id:
+                        completed = next((request for request in staged if request.correlation_id == request_id), None)
+                        if completed is None:
+                            raise ValueError("Unknown resident response correlation ID")
+                        staged.remove(completed)
+
+                if not completed.result.done():
+                    media_type = V2_NPZ_MEDIA_TYPE if status == 200 and completed.action == "predict" else "application/json"
+                    now = loop.time()
+                    timing = [
+                        f"oracle_dispatch;dur={(completed.dispatched_at - completed.enqueued_at) * 1000.0:.3f}",
+                        f"oracle_worker_round_trip;dur={(now - completed.dispatched_at) * 1000.0:.3f}",
+                    ]
+                    worker_ms = reply.get("worker_ms")
+                    if type(worker_ms) in {float, int} and 0 <= worker_ms <= 1e6:
+                        timing.append(f"oracle_worker;dur={worker_ms:.3f}")
+                    completed.result.set_result(httpx.Response(status, content=content, headers={
+                        "content-type": media_type, "server-timing": ", ".join(timing),
+                    }))
                 if warm_started is not None:
                     slot.warm_seconds = loop.time() - warm_started
                     if status == 200:
                         fleet.record_model(slot)
-                    elif status >= 500 or (pending.action == "warm" and status == 409):
-                        fleet.record_load_failure(slot, pending.model_key, loop.time())
+                    elif status >= 500 or (completed.action == "warm" and status == 409):
+                        fleet.record_load_failure(slot, completed.model_key, loop.time())
                     warm_started = None
                 idle_deadline = loop.time() + _RESIDENT_IDLE_SECONDS
-                # A dispatched cancellation must still drain its FIFO worker
-                # response.  It is simply not delivered to the cancelled
-                # caller, preserving the next request's result correlation.
-                pending = staged.popleft() if staged else None
+                # A dispatched cancellation still owns its admission credit
+                # until its reply is drained, even if other replies arrive first.
+                if completed is pending:
+                    pending = staged.popleft() if staged else None
                 slot.outstanding -= 1
                 fleet.available.set()
         except WebSocketDisconnect:
