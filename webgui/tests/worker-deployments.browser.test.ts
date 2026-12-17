@@ -9,7 +9,7 @@ const apiMock = vi.hoisted(() => ({
 	createWorkerDeployment: vi.fn(),
 	startWorkerDeployment: vi.fn()
 }));
-vi.mock('$lib/api', () => ({ api: apiMock }));
+vi.mock('$lib/api', async (original) => ({ ...(await original<typeof import('$lib/api')>()), api: apiMock }));
 
 import WorkerDeployments from '$lib/WorkerDeployments.svelte';
 
@@ -56,4 +56,13 @@ it('launches the selected remote profile in its approved pool and shows registra
 		name: 'gpu-extra', pool_id: 'compute', profile_id: 'plankline-9-gpu-0'
 	});
 	await vi.waitFor(() => expect(document.querySelector('tbody')?.textContent).toContain('Waiting to register'));
+});
+
+it('shows a compatibility message when the Orchestrator lacks deployment profiles', async () => {
+	const { ApiRequestError } = await import('$lib/api');
+	apiMock.workerDeploymentProfiles.mockRejectedValue(new ApiRequestError('Not Found', 404));
+	apiMock.workerDeployments.mockResolvedValue({ deployments: [] });
+	mounted.push(mount(WorkerDeployments, { target: document.body }));
+	await vi.waitFor(() => expect(document.body.textContent).toContain('does not support launching workers'));
+	expect(document.querySelector('[role="alert"]')).toBeNull();
 });

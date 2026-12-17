@@ -32,6 +32,43 @@ class FakeSegmentationModel:
         return np.zeros((*x.shape[:3], 1), dtype="float32")
 
 
+def test_external_prediction_set_keeps_model_labels_and_binds_the_input_dataset(tmp_path):
+    source = tmp_path / "external.sqlite"
+    output = tmp_path / "predictions.sqlite"
+    create_synthetic_classification(source, n=6, shape=(8, 8, 1), classes=2)
+    config = {
+        "run": {"task": "classification", "model": "simple_cnn", "seed": 123},
+        "dataset": {
+            "dataset_id": "model-training-dataset",
+            "fingerprint_sha256": "a" * 64,
+            "labels": [{"class_index": 0, "name": "Model class"}],
+        },
+        "data": {"input_shape": [8, 8, 1], "num_classes": 2},
+        "_external_inference": True,
+    }
+    x, y, records = load_prediction_arrays(source, config)
+    write_predictions_db(
+        FakeClassificationModel(), x, y, records, config, output, source_sqlite=source,
+    )
+    with sqlite3.connect(output) as db:
+        dataset_id, captured = db.execute("SELECT dataset_id, config_json FROM prediction_sets").fetchone()
+        assert dataset_id == read_dataset_info(db)["dataset_id"]
+        assert json.loads(captured)["dataset"]["labels"] == config["dataset"]["labels"]
+        assert db.execute("SELECT COUNT(*) FROM predictions WHERE metrics_json IS NOT NULL").fetchone()[0] == 0
+
+    from oracle_builder.orchestration.inference_review import classification_page, classification_summary
+    from oracle_builder.orchestration.service import Orchestrator
+
+    (tmp_path / "artifact.json").write_text(json.dumps({"parameters": {"prediction_set": None}}))
+    review = classification_summary(tmp_path)
+    assert review["mode"] == "mapping"
+    assert review["total"] == 6
+    page = classification_page(tmp_path, actual=None, unlabeled=False, predicted=0,
+                               sort="confidence", descending=True, offset=0, limit=1)
+    image = Orchestrator._sqlite_preview_image(output, page["rows"][0]["item_id"], max_size=96)
+    assert image.startswith(b"\xff\xd8")
+
+
 def test_prediction_database_copies_source_and_supports_multiple_sets(tmp_path):
     source = tmp_path / "training.sqlite"
     output = tmp_path / "training_with_predictions.sqlite"

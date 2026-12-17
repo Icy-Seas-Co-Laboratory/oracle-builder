@@ -2848,10 +2848,14 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 FROM inference_runs LEFT JOIN jobs USING(job_id) WHERE inference_run_id=?""", (inference_run_id,)).fetchone()
         return _row(row)
 
-    def inference_runs(self, *, limit: int = 100) -> list[dict[str, Any]]:
+    def inference_runs(self, *, limit: int = 100, model_artifact_id: str | None = None) -> list[dict[str, Any]]:
+        where = "WHERE inference_runs.model_artifact_id=?" if model_artifact_id is not None else ""
+        parameters = (model_artifact_id, limit) if model_artifact_id is not None else (limit,)
         with self._connection() as db:
-            rows = db.execute("""SELECT inference_runs.*, jobs.status AS job_status, jobs.error AS job_error
-                FROM inference_runs LEFT JOIN jobs USING(job_id) ORDER BY inference_runs.created_at DESC LIMIT ?""", (limit,)).fetchall()
+            rows = db.execute(f"""SELECT inference_runs.*, jobs.status AS job_status, jobs.error AS job_error,
+                       datasets.name AS dataset_name
+                FROM inference_runs LEFT JOIN jobs USING(job_id) LEFT JOIN datasets USING(dataset_id)
+                {where} ORDER BY inference_runs.created_at DESC LIMIT ?""", parameters).fetchall()
         return [_row(row) for row in rows if row is not None]  # type: ignore[list-item]
 
     def start_inference_run(self, inference_run_id: str) -> dict[str, Any]:
@@ -4918,14 +4922,36 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 temporary.close()
         return f"{safe_name}.tar.gz", stream()
 
-    def inference_result_download_archive(self, inference_run_id: str, *, chunk_size: int = 1024 * 1024) -> tuple[str, Any]:
-        """Archive one published inference result through its durable ref."""
+    def _published_inference_result(self, inference_run_id: str) -> tuple[dict[str, Any], Path]:
         run = self.inference_run(inference_run_id)
         if run is None: raise KeyError(inference_run_id)
         raw = run.get("output_ref")
         if not isinstance(raw, dict): raise ValueError("Inference result is not published")
-        ref = ArtifactRef.from_dict(raw)
-        root = self.artifact_store.resolve(ref)
+        return run, self.artifact_store.resolve(ArtifactRef.from_dict(raw))
+
+    def inference_review(self, inference_run_id: str) -> dict[str, Any]:
+        from oracle_builder.orchestration.inference_review import classification_summary
+
+        run, root = self._published_inference_result(inference_run_id)
+        return {**classification_summary(root), "model_artifact_id": run["model_artifact_id"]}
+
+    def inference_review_rois(self, inference_run_id: str, **options: Any) -> dict[str, Any]:
+        from oracle_builder.orchestration.inference_review import classification_page
+
+        _, root = self._published_inference_result(inference_run_id)
+        return classification_page(root, **options)
+
+    def inference_review_image(self, inference_run_id: str, item_id: str, *, max_size: int) -> bytes:
+        from oracle_builder.orchestration.inference_review import contains_prediction
+
+        _, root = self._published_inference_result(inference_run_id)
+        if not contains_prediction(root, item_id):
+            raise KeyError(item_id)
+        return self._sqlite_preview_image(root / "predictions.sqlite", item_id, max_size=max_size)
+
+    def inference_result_download_archive(self, inference_run_id: str, *, chunk_size: int = 1024 * 1024) -> tuple[str, Any]:
+        """Archive one published inference result through its durable ref."""
+        run, root = self._published_inference_result(inference_run_id)
         temporary = tempfile.TemporaryFile(mode="w+b")
         try:
             entries = [root, *sorted(root.rglob("*"), key=lambda item: item.as_posix())]
@@ -5418,11 +5444,13 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         metric_values = {key: value for key, value in evaluation.items() if isinstance(value, (int, float)) and not isinstance(value, bool)}
         # A history value is operational evidence, not a substitute for a
         # held-out evaluation; mark it inferred when it fills an old catalog.
+        history_metric_splits: dict[str, str] = {}
         if evaluation_head == "neural":
             for key, value in final_history.items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    metric_values.setdefault(key.removeprefix("val_"), value)
-        evaluation_source = "sealed_manifest" if manifest_evaluation else "evaluation_summary"
+                metric = key.removeprefix("val_")
+                if metric not in metric_values and isinstance(value, (int, float)) and not isinstance(value, bool):
+                    metric_values[metric] = value
+                    history_metric_splits[metric] = "validation" if key.startswith("val_") else "train"
         classifier_type = choose(
             "classifier_type",
             (classifier.get("type") if isinstance(classifier, dict) else None, "resolved_config", "recorded"),
@@ -5460,6 +5488,8 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
         for name, value in metric_values.items():
             # Evaluation values retain their source; history-only values are explicitly inferred.
             choose(name, (manifest_evaluation.get(name), "sealed_manifest", "recorded"), (summary_evaluation.get(name) if isinstance(summary_evaluation, dict) else None, "evaluation_summary", "recorded"), (value, "training_history", "inferred"))
+            if sources[name]["source"] == "training_history" and name in history_metric_splits:
+                sources[name]["split"] = history_metric_splits[name]
         ssl_summary = ssl_artifact_summary(root, config)
         facts.update({"ssl_enabled": ssl_summary["enabled"], "ssl_method": ssl_summary["method"],
                       "ssl_epochs": ssl_summary["planned_epochs"], "completed_ssl_epochs": ssl_summary["completed_epochs"],
@@ -5765,7 +5795,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             converted.append(clean)
         return converted
 
-    def artifact_evidence(self, artifact_id: str) -> dict[str, Any]:
+    def artifact_evidence(self, artifact_id: str, *, split: str | None = None) -> dict[str, Any]:
         """Return bounded detail from files already sealed into an artifact.
 
         This endpoint never evaluates a model or derives new scientific results.
@@ -5811,12 +5841,39 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                     "url": f"/api/v1/artifacts/{artifact_id}/evidence/files/{relative}",
                 })
 
+        hierarchy = []
+        available_splits = []
+        if result.get("task") == "classification" and confusion is not None:
+            from oracle_builder.orchestration.evaluation_review import (
+                available_evaluation_splits, classification_hierarchy, evaluation_matrix,
+            )
+
+            available_splits = available_evaluation_splits(root, result)
+            if split is not None:
+                if split not in available_splits:
+                    raise ValueError("This split is unavailable for the recorded evaluation.")
+                confusion = evaluation_matrix(root, result, confusion, split)
+                if split != result["protocol"]["split"]:
+                    # These tables describe the original sealed evaluation only.
+                    per_class = []
+                    top_confusions = []
+            dataset = self._review_dataset(result)
+            if dataset is not None:
+                try:
+                    hierarchy = classification_hierarchy(Path(dataset["path"]))
+                except (OSError, sqlite3.Error):
+                    # The sealed metrics remain available if the dataset was removed.
+                    pass
+
         return {
             "artifact": result,
             "posthoc": posthoc,
             "posthoc_config": resolved_config.get("posthoc") if isinstance(resolved_config, dict) else None,
             "classification": {
                 "confusion_matrix": confusion,
+                "class_hierarchy": hierarchy,
+                "available_splits": available_splits,
+                "matrix_split": split or result["protocol"]["split"],
                 "per_class_metrics": per_class,
                 "top_confusions": top_confusions,
             } if result.get("task") == "classification" else None,
@@ -5833,6 +5890,60 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 "activations": any(item["kind"] == "activation" for item in media),
             },
         }
+
+    def _classification_review(self, artifact_id: str) -> tuple[Path, dict[str, Any], dict[str, Any] | None]:
+        artifact = self.artifact(artifact_id)
+        if artifact is None:
+            raise KeyError(artifact_id)
+        result = self._artifact_result(artifact)
+        if result["task"] != "classification":
+            raise ValueError("ROI evaluation review currently supports classification artifacts.")
+        return Path(artifact["path"]), result, self._review_dataset(result)
+
+    def _review_dataset(self, result: dict[str, Any]) -> dict[str, Any] | None:
+        fingerprint = result["dataset_fingerprint_sha256"]
+        if not fingerprint:
+            return None
+        dataset = self.dataset(result["dataset_id"]) if result.get("dataset_id") else None
+
+        def matches(record: dict[str, Any] | None) -> bool:
+            return bool(
+                record and record.get("fingerprint_sha256") == fingerprint
+                and Path(record["path"]).is_file()
+            )
+
+        if matches(dataset):
+            return dataset
+        return next((record for record in self.datasets() if matches(record)), None)
+
+    def classification_review_page(
+        self, artifact_id: str, *, true_class: int | None, predicted_class: int | None,
+        mistakes_only: bool, offset: int, limit: int,
+        true_classes: list[int] | None = None, predicted_classes: list[int] | None = None,
+        split: str | None = None, sort: str | None = None, descending: bool = False,
+    ) -> dict[str, Any]:
+        from oracle_builder.orchestration.evaluation_review import evaluation_roi_page
+
+        root, result, dataset = self._classification_review(artifact_id)
+        return {
+            **evaluation_roi_page(
+                root, true_class=true_class, predicted_class=predicted_class,
+                mistakes_only=mistakes_only, offset=offset, limit=limit,
+                true_classes=true_classes, predicted_classes=predicted_classes, artifact=result, split=split,
+                sort=sort, descending=descending,
+            ),
+            "preview_dataset_id": dataset["dataset_id"] if dataset else None,
+        }
+
+    def export_classification_review(
+        self, artifact_id: str, item_ids: list[str], output: Path, *, split: str | None = None,
+    ) -> None:
+        from oracle_builder.orchestration.evaluation_review import write_review_dataset
+
+        root, result, dataset = self._classification_review(artifact_id)
+        if dataset is None:
+            raise ValueError("Register the exact frozen evaluation dataset to export ROI images.")
+        write_review_dataset(root, Path(dataset["path"]), output, result, item_ids, split=split)
 
     def artifact_evidence_file(self, artifact_id: str, relative_path: str) -> Path:
         artifact = self.artifact(artifact_id)

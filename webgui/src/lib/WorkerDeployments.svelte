@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { api, type RecordValue } from '$lib/api';
+	import { api, ApiRequestError, type RecordValue } from '$lib/api';
 	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
 
 	export let pools: RecordValue[] = [];
@@ -15,6 +15,7 @@
 	let busy = false;
 	let loaded = false;
 	let loadError = '';
+	let profilesUnavailable = false;
 	let launchError = '';
 	let feedback = '';
 
@@ -41,8 +42,12 @@
 
 	async function load() {
 		try {
-			const [profileList, deploymentList] = await Promise.all([api.workerDeploymentProfiles(), api.workerDeployments()]);
-			profiles = profileList.profiles;
+			const [profileList, deploymentList] = await Promise.all([api.workerDeploymentProfiles().catch((error: unknown) => {
+				if (error instanceof ApiRequestError && error.status === 404) return null;
+				throw error;
+			}), api.workerDeployments()]);
+			profilesUnavailable = profileList === null;
+			profiles = profileList?.profiles ?? [];
 			deployments = deploymentList.deployments;
 			loadError = '';
 		} catch (cause) {
@@ -75,13 +80,13 @@
 
 	onMount(() => {
 		void load();
-		return subscribeOperationalRefresh(() => { if (!busy) void load(); });
+		return subscribeOperationalRefresh((reason) => { if (reason === 'manual' && !busy) void load(); });
 	});
 </script>
 
 <section class="panel deployments">
 	<div class="panel-head">
-		<div><h2>Launch a worker</h2><p>Choose a configured node profile and the pool whose jobs it should pick up.</p></div>
+		<h2>Launch a worker</h2>
 	</div>
 	{#if loadError}
 		<p class="deployment-error" role="alert">{loadError}</p>
@@ -114,7 +119,7 @@
 		{#if profile && !eligiblePools.length}<p class="deployment-note">No enabled pool matches this profile.</p>
 		{:else if eligiblePools.length && eligiblePools.every((item) => poolFull(item, workers))}<p class="deployment-note">The matching pools have reached their registration limits.</p>{/if}
 	{:else}
-		<p class="deployment-note">Configure a worker deployment profile on the Orchestrator to launch workers here.</p>
+		<p class="deployment-note">{profilesUnavailable ? 'This Orchestrator does not support launching workers from the Web GUI.' : 'No node profiles configured.'}</p>
 	{/if}
 	{#if launchError}<p class="deployment-error" role="alert">{launchError}</p>{/if}
 	{#if feedback}<p role="status">{feedback}</p>{/if}
@@ -152,4 +157,5 @@
 	small { display:block; max-width:32ch; overflow-wrap:anywhere; }
 	.process-state { text-transform:capitalize; }
 	.process-state small { text-transform:none; }
+	.deployments { padding: .65rem 0; background: transparent; border: 0; border-top: 1px solid var(--line); border-radius: 0; box-shadow: none; }
 </style>

@@ -153,12 +153,15 @@ def _upsert_prediction_set(
     dataset = config.get("dataset", {})
     actual_dataset = read_dataset_info(connection)
     actual_fingerprint = dataset_fingerprint(connection)
-    if dataset.get("dataset_id") and dataset["dataset_id"] != actual_dataset["dataset_id"]:
+    # External inference retains the model's label vocabulary in config_json.
+    # The prediction-set identity below always comes from the copied input.
+    if not config.get("_external_inference") and dataset.get("dataset_id") and dataset["dataset_id"] != actual_dataset["dataset_id"]:
         raise ValueError(
             "Prediction config dataset_id does not match the output dataset"
         )
     if (
-        dataset.get("fingerprint_sha256")
+        not config.get("_external_inference")
+        and dataset.get("fingerprint_sha256")
         and dataset["fingerprint_sha256"] != actual_fingerprint
     ):
         raise ValueError(
@@ -301,7 +304,7 @@ def write_predictions_db(
             y_true_blob = str(int(true_value)).encode("utf-8")
             y_pred_blob = str(pred_class).encode("utf-8")
             y_prob_json = json.dumps([float(v) for v in prediction])
-            metrics_json = json.dumps({"correct": bool(pred_class == int(true_value))})
+            metrics_json = None if config.get("_external_inference") else json.dumps({"correct": bool(pred_class == int(true_value))})
             true_encoding = pred_encoding = "int"
         else:
             if target_mode == CANDIDATE_DELTA:
@@ -560,7 +563,7 @@ def write_classification_predictions_streaming(
                     json.dumps([float(value) for value in probability]),
                     (
                         json.dumps({"correct": bool(pred_class == ref.target)})
-                        if ref.target is not None
+                        if ref.target is not None and not config.get("_external_inference")
                         else None
                     ),
                     json.dumps(metadata),

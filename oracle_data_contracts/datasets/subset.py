@@ -38,6 +38,7 @@ def _classification_selection(
     seed: int,
     include_unlabeled: bool,
     accepted_only: bool,
+    exact_item_ids: set[str] | None = None,
 ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], dict[str, Any]]:
     labels = list(
         connection.execute(
@@ -74,6 +75,8 @@ def _classification_selection(
         raise ValueError("Subset selection retained no labeled classes")
 
     placeholders = ", ".join("?" for _ in retained_label_ids)
+    # Match exact review selections before reading image payloads.
+    exact_filter = json.dumps(sorted(exact_item_ids)) if exact_item_ids is not None else None
     rows: list[sqlite3.Row] = []
     if retained_label_ids:
         rows.extend(
@@ -100,8 +103,9 @@ def _classification_selection(
                   ON ca.item_id = di.item_id AND ca.is_current = 1
                 WHERE ca.label_id IN ({placeholders})
                   AND (? = 0 OR ca.status = 'accepted')
+                  AND (? IS NULL OR di.item_id IN (SELECT value FROM json_each(?)))
                 """,
-                (*sorted(retained_label_ids), accepted_only),
+                (*sorted(retained_label_ids), accepted_only, exact_filter, exact_filter),
             )
         )
     if include_unlabeled:
@@ -163,6 +167,7 @@ def _classification_selection(
         "selected_class_counts": counts_after,
         "selected_item_count": len(selected_rows),
         "selection_order": "sha256(seed:item_id)",
+        **({"exact_item_ids": sorted(exact_item_ids)} if exact_item_ids is not None else {}),
         "annotation_history": "current_annotations_only",
     }
     return selected_rows, selected_labels, report
@@ -328,6 +333,8 @@ def subset_classification_dataset(
     name: str | None = None,
     dry_run: bool = False,
     accepted_only: bool = False,
+    exact_item_ids: set[str] | None = None,
+    expected_source_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Create an editable classification dataset containing a deterministic subset.
 
@@ -340,6 +347,8 @@ def subset_classification_dataset(
         raise ValueError("minimum_class_count must be non-negative")
     if max_items is not None and max_items < 1:
         raise ValueError("max_items must be at least one")
+    if exact_item_ids is not None and (max_items is not None or include_unlabeled):
+        raise ValueError("Exact selection requires labeled items and cannot be sampled again")
     source = Path(source_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
     if source == output:
@@ -358,6 +367,8 @@ def subset_classification_dataset(
         if source_info["dataset_type"] != "classification":
             raise ValueError("oracle-dataset subset currently supports classification datasets only")
         source_fingerprint = dataset_fingerprint(source_connection)
+        if expected_source_fingerprint is not None and source_fingerprint != expected_source_fingerprint:
+            raise ValueError("The dataset no longer matches the recorded evaluation fingerprint.")
         rows, labels, selection = _classification_selection(
             source_connection,
             minimum_class_count=minimum_class_count,
@@ -365,7 +376,10 @@ def subset_classification_dataset(
             seed=seed,
             include_unlabeled=include_unlabeled,
             accepted_only=accepted_only,
+            exact_item_ids=exact_item_ids,
         )
+        if exact_item_ids is not None and {str(row["item_id"]) for row in rows} != exact_item_ids:
+            raise ValueError("Some selected ROIs are not labeled items in the source dataset.")
         if not rows:
             raise ValueError("Subset selection retained no dataset items")
         result = {

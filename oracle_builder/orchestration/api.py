@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import sqlite3
+from tempfile import TemporaryDirectory
 from typing import Any, Literal, Mapping
 import uuid
 import asyncio
@@ -17,6 +18,7 @@ from pathlib import Path
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
@@ -1854,8 +1856,9 @@ def create_app(
         except KeyError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/v1/inference-runs")
-    def inference_runs(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
-        return {"inference_runs": orchestrator.inference_runs(limit=limit)}
+    def inference_runs(limit: int = Query(default=100, ge=1, le=500),
+                       model_artifact_id: str | None = Query(default=None)) -> dict[str, Any]:
+        return {"inference_runs": orchestrator.inference_runs(limit=limit, model_artifact_id=model_artifact_id)}
 
     @app.get("/v1/posthoc-runs")
     def posthoc_runs(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
@@ -1909,6 +1912,43 @@ def create_app(
         except (KeyError, FileNotFoundError) as exc: raise HTTPException(status_code=404, detail="Inference result was not found") from exc
         except ValueError as exc: raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/v1/inference-runs/{inference_run_id}/review")
+    def inference_review(inference_run_id: str) -> dict[str, Any]:
+        try:
+            return orchestrator.inference_review(inference_run_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Inference result was not found") from exc
+        except (ValueError, sqlite3.Error) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/v1/inference-runs/{inference_run_id}/review/rois")
+    def inference_review_rois(
+        inference_run_id: str, actual: str | None = Query(default=None), unlabeled: bool = False,
+        predicted: int | None = Query(default=None), sort: Literal["roi", "actual", "predicted", "confidence", "split"] = "confidence",
+        descending: bool = True, offset: int = Query(default=0, ge=0), limit: int = Query(default=24, ge=1, le=100),
+    ) -> dict[str, Any]:
+        try:
+            return orchestrator.inference_review_rois(
+                inference_run_id, actual=actual, unlabeled=unlabeled, predicted=predicted,
+                sort=sort, descending=descending, offset=offset, limit=limit,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Inference result was not found") from exc
+        except (ValueError, sqlite3.Error) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/v1/inference-runs/{inference_run_id}/review/rois/{item_id}")
+    def inference_review_image(
+        inference_run_id: str, item_id: str, max_size: int = Query(default=320, ge=32, le=1024),
+    ) -> Response:
+        try:
+            return Response(orchestrator.inference_review_image(inference_run_id, item_id, max_size=max_size),
+                            media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="ROI was not found in the inference result") from exc
+        except (ValueError, sqlite3.Error) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/v1/inference-runs/{inference_run_id}")
     def inference_run(inference_run_id: str) -> dict[str, Any]:
         return {"inference_run": required(orchestrator.inference_run(inference_run_id), "Inference run")}
@@ -1931,9 +1971,58 @@ def create_app(
         except ValueError as exc: raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/v1/artifacts/{artifact_id}/evidence")
-    def artifact_evidence(artifact_id: str) -> dict[str, Any]:
-        try: return orchestrator.artifact_evidence(artifact_id)
+    def artifact_evidence(artifact_id: str, split: Literal["test", "validation", "combined"] | None = None) -> dict[str, Any]:
+        try: return orchestrator.artifact_evidence(artifact_id, split=split)
         except KeyError as exc: raise HTTPException(status_code=404, detail="Artifact was not found") from exc
+        except (ValueError, OSError, sqlite3.Error) as exc: raise HTTPException(status_code=422, detail="The requested evaluation matrix is unavailable or inconsistent.") from exc
+
+    @app.get("/v1/artifacts/{artifact_id}/evidence/rois")
+    def classification_review_page(
+        artifact_id: str, true_class: int | None = None, predicted_class: int | None = None,
+        mistakes_only: bool = False, offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=24, ge=1, le=50),
+        true_classes: list[int] | None = Query(default=None, max_length=512),
+        predicted_classes: list[int] | None = Query(default=None, max_length=512),
+        split: Literal["test", "validation", "combined"] | None = None,
+        sort: Literal["roi", "actual", "predicted", "confidence", "split"] | None = None,
+        descending: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return orchestrator.classification_review_page(
+                artifact_id, true_class=true_class, predicted_class=predicted_class,
+                mistakes_only=mistakes_only, offset=offset, limit=limit,
+                true_classes=true_classes, predicted_classes=predicted_classes, split=split,
+                sort=sort, descending=descending,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Recorded ROI evaluation results are unavailable.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/v1/artifacts/{artifact_id}/evidence/rois.sqlite")
+    def export_classification_review(
+        artifact_id: str, item_id: list[str] = Query(min_length=1, max_length=50),
+        split: Literal["test", "validation", "combined"] | None = None,
+    ) -> FileResponse:
+        if any(not value or len(value) > 120 for value in item_id):
+            raise HTTPException(status_code=422, detail="Invalid ROI identifier.")
+        temporary = TemporaryDirectory(prefix="oracle-roi-review-")
+        output = Path(temporary.name) / "roi-review.sqlite"
+        try:
+            orchestrator.export_classification_review(artifact_id, item_id, output, split=split)
+            return FileResponse(
+                output, media_type="application/x-sqlite3", filename="oracle-roi-review.sqlite",
+                background=BackgroundTask(temporary.cleanup),
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            temporary.cleanup()
+            raise HTTPException(status_code=404, detail="Recorded ROI evaluation results are unavailable.") from exc
+        except ValueError as exc:
+            temporary.cleanup()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception:
+            temporary.cleanup()
+            raise
 
     @app.get("/v1/artifacts/{artifact_id}/evidence/files/{relative_path:path}")
     def artifact_evidence_file(artifact_id: str, relative_path: str) -> FileResponse:

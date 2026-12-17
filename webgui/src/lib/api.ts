@@ -1,5 +1,30 @@
 import { apiPath } from '$lib/web-paths';
 export type RecordValue = Record<string, unknown>;
+export type EvaluationSplit = 'test' | 'validation' | 'combined';
+export type EvaluationRoi = {
+	item_id: string;
+	true_class: number;
+	predicted_class: number;
+	confidence: number | null;
+	split: string | null;
+};
+export type RoiSort = 'roi' | 'actual' | 'predicted' | 'confidence' | 'split';
+export type InferenceReview = {
+	model_artifact_id: string;
+	mode: 'confusion' | 'mapping' | 'distribution';
+	actual_labels: (string | null)[];
+	predicted_labels: { id: number; name: string; count: number }[];
+	counts: { actual: string | null; predicted: number; count: number }[];
+	total: number;
+	unlabeled: number;
+};
+export type InferenceRoi = {
+	item_id: string;
+	actual: string | null;
+	predicted: number;
+	confidence: number | null;
+	split: string | null;
+};
 export type ApiRequestOptions = Pick<RequestInit, 'signal'>;
 export type UploadProgress = { transferredBytes: number; totalBytes: number };
 
@@ -67,7 +92,24 @@ export const api = {
 	upgradeArtifact: (id: string, body: RecordValue) => request<RecordValue>(`/v1/artifacts/${encodeURIComponent(id)}/upgrade`, { method: 'POST', body: JSON.stringify(body) }),
 	artifactUpgrade: (jobId: string) => request<RecordValue>(`/v1/artifact-upgrades/${encodeURIComponent(jobId)}`),
 	artifactHistory: (id: string, limit = 500, phase?: 'self_supervised' | 'supervised') => request<RecordValue>(`/v1/artifacts/${encodeURIComponent(id)}/history?limit=${Math.min(Math.max(limit, 1), 2000)}${phase ? `&phase=${phase}` : ''}`),
-	artifactEvidence: (id: string) => request<RecordValue>(`/v1/artifacts/${id}/evidence`),
+	classificationReview: (id: string, options: { actual?: number; predicted?: number; actualGroup?: number[]; predictedGroup?: number[]; split?: EvaluationSplit; sort?: RoiSort; descending?: boolean; mistakesOnly: boolean; offset: number; limit: number }) => {
+		const query = new URLSearchParams({ offset: String(options.offset), limit: String(options.limit), mistakes_only: String(options.mistakesOnly) });
+		if (options.actual !== undefined) query.set('true_class', String(options.actual));
+		if (options.predicted !== undefined) query.set('predicted_class', String(options.predicted));
+		for (const id of options.actualGroup ?? []) query.append('true_classes', String(id));
+		for (const id of options.predictedGroup ?? []) query.append('predicted_classes', String(id));
+		if (options.split) query.set('split', options.split);
+		if (options.sort) query.set('sort', options.sort);
+		if (options.descending) query.set('descending', 'true');
+		return request<{ rows: EvaluationRoi[]; total: number; preview_dataset_id: string | null }>(`/v1/artifacts/${encodeURIComponent(id)}/evidence/rois?${query}`);
+	},
+	classificationReviewDownloadUrl: (id: string, itemIds: string[], split?: EvaluationSplit) => {
+		const query = new URLSearchParams();
+		for (const item of itemIds) query.append('item_id', item);
+		if (split) query.set('split', split);
+		return apiPath(`/v1/artifacts/${encodeURIComponent(id)}/evidence/rois.sqlite?${query}`);
+	},
+	artifactEvidence: (id: string, split?: EvaluationSplit) => request<RecordValue>(`/v1/artifacts/${encodeURIComponent(id)}/evidence${split ? `?split=${split}` : ''}`),
 	recipes: () => request<{ recipes: RecordValue[] }>('/v1/recipes'),
 	experiments: () => request<{ experiments: RecordValue[] }>('/v1/experiments'),
 	experimentResults: (id: string) => request<RecordValue>(`/v1/experiments/${id}/results`),
@@ -179,7 +221,23 @@ export const api = {
 	artifactDownloadUrl: (id: string) => apiPath(`/v1/artifacts/${encodeURIComponent(id)}:download`),
 	// Batch inference is an Orchestrator-owned WorkUnit.  The browser never
 	// addresses a worker or chooses a worker-local model/data path.
-	inferenceRuns: () => request<{ inference_runs: RecordValue[] }>('/v1/inference-runs'),
+	inferenceRuns: (modelArtifactId?: string) => request<{ inference_runs: RecordValue[] }>(
+		`/v1/inference-runs${modelArtifactId ? `?${new URLSearchParams({ model_artifact_id: modelArtifactId, limit: '500' })}` : ''}`
+	),
+	inferenceReview: (id: string, options?: ApiRequestOptions) =>
+		request<InferenceReview>(`/v1/inference-runs/${encodeURIComponent(id)}/review`, options),
+	inferenceReviewRois: (id: string, filters: {
+		actual?: string; unlabeled?: boolean; predicted?: number; sort: RoiSort;
+		descending: boolean; offset: number; limit: number;
+	}, options?: ApiRequestOptions) => {
+		const query = new URLSearchParams();
+		for (const [key, value] of Object.entries(filters)) if (value !== undefined) query.set(key, String(value));
+		return request<{ rows: InferenceRoi[]; total: number }>(
+			`/v1/inference-runs/${encodeURIComponent(id)}/review/rois?${query}`, options
+		);
+	},
+	inferenceReviewImage: (id: string, itemId: string, size = 160) =>
+		apiPath(`/v1/inference-runs/${encodeURIComponent(id)}/review/rois/${encodeURIComponent(itemId)}?max_size=${size}`),
 	inferenceRun: (id: string) => request<RecordValue>(`/v1/inference-runs/${encodeURIComponent(id)}`),
 	createInferenceRun: (body: RecordValue) => request<RecordValue>('/v1/inference-runs', { method: 'POST', body: JSON.stringify(body) }),
 	startInferenceRun: (id: string) => request<RecordValue>(`/v1/inference-runs/${encodeURIComponent(id)}:start`, { method: 'POST' }),

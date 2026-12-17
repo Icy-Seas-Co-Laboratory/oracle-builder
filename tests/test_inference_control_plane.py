@@ -4,6 +4,7 @@ import hashlib
 import json
 import uuid
 
+import pytest
 from fastapi.testclient import TestClient
 
 from oracle_builder.orchestration.api import create_app
@@ -75,3 +76,73 @@ def test_closed_runtime_admission_prevents_new_inference_start(tmp_path):
     assert started.status_code == 422
     assert "Runtime admission is closed" in started.text
     assert orch.inference_run(run["inference_run_id"])["status"] == "ready"
+
+
+@pytest.mark.parametrize("actual_names,mode", [
+    (["Alpha", "Beta"], "confusion"),
+    (["Source category", "Beta"], "mapping"),
+    ([], "distribution"),
+])
+def test_reviews_only_the_published_prediction_set(tmp_path, actual_names, mode):
+    import sqlite3
+
+    from oracle_builder.orchestration.storage import ArtifactRef
+
+    orch, model_id, pool_id = _ready_orchestrator(tmp_path)
+    run = orch.create_inference_run(
+        name="review", model_artifact_id=model_id, worker_pool_id=pool_id, dataset_id="dataset-1",
+    )
+    root = tmp_path / "published"
+    root.mkdir()
+    root.joinpath("artifact.json").write_text(json.dumps({"parameters": {"prediction_set": "review"}}))
+    config = {"run": {"task": "classification"}, "dataset": {"labels": [
+        {"class_index": 0, "name": "Alpha"}, {"class_index": 1, "name": "Beta"},
+    ]}}
+    with sqlite3.connect(root / "predictions.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE prediction_sets(prediction_set TEXT, config_json TEXT);
+            CREATE TABLE predictions(prediction_set TEXT, uuid TEXT, y_pred_blob BLOB, y_pred_encoding TEXT,
+                                     y_prob_json TEXT, y_true_blob BLOB, split TEXT);
+            CREATE TABLE classification_annotations(item_id TEXT, label_id INTEGER, is_current INTEGER, status TEXT);
+            CREATE TABLE classification_labels(label_id INTEGER, name TEXT);
+        """)
+        db.execute("INSERT INTO prediction_sets VALUES(?,?)", ("review", json.dumps(config)))
+        db.executemany("INSERT INTO predictions VALUES(?,?,?,?,?,?,?)", [
+            ("review", "a", b"0", "int", "[0.6,0.4]", b"7", "inference"),
+            ("review", "b", b"1", "int", "[0.1,0.9]", b"9", "inference"),
+            ("review", "c", b"0", "int", "[0.8,0.2]", None, "inference"),
+            ("older", "outside", b"1", "int", "[0.0,1.0]", None, "inference"),
+        ])
+        db.executemany("INSERT INTO classification_labels VALUES(?,?)", enumerate(actual_names, start=7))
+        db.executemany("INSERT INTO classification_annotations VALUES(?,?,1,'accepted')",
+                       [("a", 7), ("b", 8)][:len(actual_names)])
+        db.execute("INSERT INTO classification_annotations VALUES('c',7,1,'candidate')")
+    ref = ArtifactRef("inference_result", str(uuid.uuid4()), revision="1")
+    orch.artifact_store.register_existing(ref, root)
+    with orch._connection() as db:
+        db.execute("UPDATE inference_runs SET status='completed',output_ref_json=? WHERE inference_run_id=?",
+                   (json.dumps(ref.to_dict()), run["inference_run_id"]))
+
+    with TestClient(create_app(orch)) as client:
+        base = f"/v1/inference-runs/{run['inference_run_id']}/review"
+        listed = client.get("/v1/inference-runs", params={"model_artifact_id": model_id}).json()
+        assert listed["inference_runs"][0]["dataset_name"] == "Frozen"
+        assert not client.get("/v1/inference-runs", params={"model_artifact_id": "another"}).json()["inference_runs"]
+        response = client.get(base)
+        assert response.status_code == 200, response.text
+        summary = response.json()
+        assert summary["mode"] == mode
+        assert summary["total"] == 3
+        assert summary["unlabeled"] == (1 if actual_names else 3)
+        assert {row["name"]: row["count"] for row in summary["predicted_labels"]} == {"Alpha": 2, "Beta": 1}
+        if actual_names:
+            assert {"actual": actual_names[0], "predicted": 0, "count": 1} in summary["counts"]
+            assert client.get(f"{base}/rois", params={"actual": actual_names[0], "predicted": 0}).json()["total"] == 1
+        descending = client.get(f"{base}/rois", params={"limit": 2}).json()
+        assert [row["item_id"] for row in descending["rows"]] == ["b", "c"]
+        ascending = client.get(f"{base}/rois", params={"descending": False, "offset": 1, "limit": 1}).json()
+        assert [row["item_id"] for row in ascending["rows"]] == ["c"]
+        unlabeled = client.get(f"{base}/rois", params={"unlabeled": True, "predicted": 0}).json()
+        assert unlabeled["total"] == (1 if actual_names else 2)
+        assert client.get(f"{base}/rois/outside").status_code == 404
+        assert client.get(f"{base}/rois", params={"sort": "invalid"}).status_code == 422

@@ -211,7 +211,12 @@
 	let definitionLoading = false;
 	let definitionError = '';
 	let datasets: RecordValue[] = [];
-	let loading = true;
+	let loading = false;
+	let loaded = false;
+	let loadError = '';
+	let showRunForm = Boolean(preferredDatasetId || preferredDefinitionId);
+	let appliedDatasetId = '';
+	let appliedDefinitionKey = '';
 	let creating = false;
 	let showCreate = false;
 	let poolName = '';
@@ -335,11 +340,15 @@
 
 
 	async function load() {
+		if (loading) return;
 		loading = true;
-		void loadPretrainingInitializations();
+		loadError = '';
+		if (mode === 'queue' && !loaded) void loadPretrainingInitializations();
 		try {
 			const [poolResult, workerResult, leaseResult, definitionResult, datasetResult, queueResult] = await Promise.all([
-				api.workerPools(), api.registeredWorkers(), api.workerLeases(), api.modelDefinitions(), api.datasets(), api.queuedRuns()
+				api.workerPools(), api.registeredWorkers(), api.workerLeases(),
+				mode === 'queue' ? api.modelDefinitions() : Promise.resolve({ definitions: [] }),
+				mode === 'queue' ? api.datasets() : Promise.resolve({ datasets: [] }), api.queuedRuns()
 			]);
 			queuedRuns = records(queueResult.queued_runs);
 			selectedRunIds = selectedRunIds.filter((id) => queuedRuns.some((run) => String(run.queued_run_id) === id && selectable(run)));
@@ -348,16 +357,24 @@
 			leases = records(leaseResult.leases);
 			definitions = records(definitionResult.definitions);
 			datasets = records(datasetResult.datasets).filter((dataset) => String(dataset.lifecycle) === 'frozen');
-			if (!editingRunId && preferredDefinitionId && definitions.some((definition) => String(definition.definition_id) === preferredDefinitionId)) {
+			const preferredDefinitionKey = `${preferredDefinitionId}:${preferredDefinitionRevision}`;
+			if (!editingRunId && preferredDefinitionId && appliedDefinitionKey !== preferredDefinitionKey && definitions.some((definition) => String(definition.definition_id) === preferredDefinitionId)) {
 				selectedDefinitionId = preferredDefinitionId;
 				pinnedDefinitionRevision = preferredDefinitionRevision;
+				appliedDefinitionKey = preferredDefinitionKey;
+				showRunForm = true;
 			}
-			if (!editingRunId && preferredDatasetId && datasets.some((dataset) => String(dataset.dataset_id) === preferredDatasetId)) selectedDatasetId = preferredDatasetId;
+			if (!editingRunId && preferredDatasetId && appliedDatasetId !== preferredDatasetId && datasets.some((dataset) => String(dataset.dataset_id) === preferredDatasetId)) {
+				selectedDatasetId = preferredDatasetId;
+				appliedDatasetId = preferredDatasetId;
+				showRunForm = true;
+			}
 			if (!selectedPoolId && pools[0]) selectedPoolId = preferredPoolId();
 			if (!selectedDefinitionId && definitions[0]) selectedDefinitionId = String(definitions[0].definition_id);
 			if (!selectedDatasetId && datasets[0]) selectedDatasetId = String(datasets[0].dataset_id);
+			loaded = true;
 		} catch (error) {
-			onfailure(error instanceof Error ? error.message : 'Could not load pull-worker fleet state.');
+			loadError = error instanceof Error ? error.message : 'Could not load fleet state.';
 		} finally { loading = false; }
 	}
 
@@ -406,7 +423,6 @@
 			if (editingRunId) cancelEdit(); else queueName = '';
 			queueFeedback = { state: 'success', queueId, message: successMessage };
 			await load();
-			onchanged('Training run is queued. Verification and start are separate steps.');
 		} catch (error) {
 			const message = error instanceof Error ? error.message : 'Could not add the training run to the queue.';
 			queueFeedback = { state: 'error', message };
@@ -447,7 +463,8 @@
 		maximumBatchSize = Number(policy.maximum_batch_size ?? 256);
 		epochs = Number(run.epochs ?? policy.epochs ?? 10); sslEpochs = Number(run.ssl_epochs ?? policy.ssl_epochs ?? object(run.self_supervised).epochs ?? 10);
 		queueFeedback = null;
-		document.getElementById('queue-run-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+		showRunForm = true;
+		void tick().then(() => document.getElementById('queue-run-form')?.scrollIntoView({ block: 'start' }));
 	}
 
 	async function createPool() {
@@ -470,34 +487,39 @@
 
 	onMount(() => {
 		void load();
-		return subscribeOperationalRefresh(() => { if (!loading) void load(); });
+		return subscribeOperationalRefresh((reason) => { if (reason === 'manual') void load(); });
 	});
 </script>
 
-<section class="fleet-intro panel">
-	{#if mode === 'queue'}
-		<div><p class="eyebrow">TRAINING QUEUE</p><h2>Queue. Verify. Start when ready.</h2><p>Select an immutable definition, a frozen dataset, and the worker capacity it needs. Select one or more queued runs to check them on a worker, review the results, then start training.</p></div>
-	{:else}
-		<div><p class="eyebrow">WORKER FLEET</p><h2>Manage the execution capacity behind queued work.</h2><p>Create admission pools, register workers, and inspect durable leases. This page never submits a training run.</p></div>
-	{/if}
-	<div class="row-actions"><button class="secondary small" disabled={loading} on:click={load}>{loading ? 'Refreshing…' : 'Refresh'}</button>{#if mode === 'workers'}<button class="small" on:click={() => showCreate = !showCreate}>{showCreate ? 'Close' : 'Create pool'}</button>{/if}</div>
-</section>
+{#if mode === 'workers'}
+	<div class="fleet-actions">
+		<button class="secondary small" aria-expanded={showCreate} on:click={() => showCreate = !showCreate}>{showCreate ? 'Close pool form' : 'Create pool'}</button>
+	</div>
+{/if}
+{#if loadError}<p class="inline-error" role="alert">{loadError}</p>{/if}
 
 {#if mode === 'workers' && issuedJoinToken}
 	<section class="fleet-token" role="status"><strong>Pool join token — save it now</strong><code>{issuedJoinToken}</code><p>Give this token only to the deployment process that will run <code>oracle-worker pull</code>. It cannot be retrieved later.</p><button class="quiet-button small" on:click={() => issuedJoinToken = ''}>I saved it</button></section>
 {/if}
 
 {#if mode === 'workers' && showCreate}
-	<section class="panel fleet-create"><div class="panel-head"><div><p class="eyebrow">NEW ADMISSION BOUNDARY</p><h2>Create a worker pool</h2><p>Pool actions are an allowlist enforced before a worker can lease a work unit.</p></div></div><div class="fleet-form"><label>Name<input bind:value={poolName} placeholder="e.g. GPU training workers" /></label><label>Allowed actions<input bind:value={allowedActions} placeholder="e.g. train" /><small>Comma-separated supported WorkUnit actions.</small></label><label>Maximum workers (optional)<input type="number" min="1" bind:value={maxWorkers} placeholder="No limit" /></label></div><div class="row-actions"><button disabled={creating} on:click={createPool}>{creating ? 'Creating…' : 'Create pool'}</button></div></section>
+	<section class="panel fleet-create"><div class="panel-head"><div><h2>Create a worker pool</h2><p>Pool actions are an allowlist enforced before a worker can lease a work unit.</p></div></div><div class="fleet-form"><label>Name<input bind:value={poolName} placeholder="e.g. GPU training workers" /></label><label>Allowed actions<input bind:value={allowedActions} placeholder="e.g. train" /><small>Comma-separated supported WorkUnit actions.</small></label><label>Maximum workers (optional)<input type="number" min="1" bind:value={maxWorkers} placeholder="No limit" /></label></div><div class="row-actions"><button disabled={creating} on:click={createPool}>{creating ? 'Creating…' : 'Create pool'}</button></div></section>
 {/if}
 
 {#if mode === 'queue'}
-	<section id="queue-run-form" class="panel fleet-enqueue"><div class="panel-head"><div><p class="eyebrow">{editingRunId ? 'EDIT QUEUED RUN' : 'SUBMIT'}</p><h2>{editingRunId ? 'Update training run' : 'Prepare a training run'}</h2><p>{editingRunId ? 'Saving creates a new sealed run and archives this queue entry. Prior jobs remain in the history; verify the updated run before starting.' : 'Adding a run pins the definition and dataset. Verification and training happen only when you request them below.'}</p></div>{#if editingRunId}<button class="secondary small" disabled={enqueuing} on:click={cancelEdit}>Cancel edit</button>{/if}</div>{#if editingPoolNotice}<p class="queue-result" role="status">{editingPoolNotice}</p>{/if}{#if pools.length && definitions.length && datasets.length}<div class="fleet-form run-form"><label>Run name<input bind:value={queueName} placeholder="e.g. resnet18-isiisnet-1epoch" aria-describedby="run-name-help" /><small id="run-name-help">A human-readable label for this immutable run.</small></label><label>Definition<select bind:value={selectedDefinitionId}>{#each definitions as definition}<option value={String(definition.definition_id)}>{text(definition.name)} · rev {editingRunId && String(definition.definition_id) === editingOriginalDefinitionId && !useLatestRevision ? editingRevision : text(definition.revision)}</option>{/each}</select>{#if editingRunId}<small>Original: {editingDefinitionName}. Changing definitions creates a new sealed run.</small>{#if selectedDefinitionId === editingOriginalDefinitionId && Number(definitions.find((definition) => String(definition.definition_id) === selectedDefinitionId)?.revision) !== editingRevision}<small class="latest-revision"><input type="checkbox" bind:checked={useLatestRevision} /> Use latest revision</small>{/if}{/if}</label><label>Frozen dataset<select bind:value={selectedDatasetId}>{#each datasets as dataset}<option value={String(dataset.dataset_id)}>{text(dataset.name)}</option>{/each}</select></label><label>GPUs required<input type="number" min="0" bind:value={gpuCount} /><small>Use 0 for CPU-only work.</small></label><label>Batch sizing<select bind:value={batchSizeMode}><option value="manual">Set manually</option><option value="auto">Automatically calibrate on worker</option></select><small>{batchSizeMode === 'auto' ? 'Verification tests safe sizes on a compatible worker.' : 'Use a known-safe batch size.'}</small></label>{#if batchSizeMode === 'manual'}<label>Batch size<input type="number" min="1" bind:value={batchSize} /></label>{:else}<label>Maximum batch size<input type="number" min="1" bind:value={maximumBatchSize} /><small>Calibration chooses a conservative safe size at or below this limit.</small></label>{/if}{#if sslEnabled && !sourcePretrainingId}<label>SSL epochs<input type="number" min="1" bind:value={sslEpochs} /></label>{/if}{#if !sslOnly}<label>Supervised epochs<input type="number" min="1" bind:value={epochs} /></label>{/if}</div>
+	<details id="queue-run-form" class="fleet-enqueue" bind:open={showRunForm}>
+		<summary>{editingRunId ? 'Edit training run' : 'New training run'}</summary>
+		{#if editingRunId}
+			<p>Saving creates a new run and archives this entry. Verify the new run before starting.</p>
+			<button class="secondary small" disabled={enqueuing} on:click={cancelEdit}>Cancel edit</button>
+		{/if}
+		{#if editingPoolNotice}<p class="queue-result" role="status">{editingPoolNotice}</p>{/if}
+		{#if pools.length && definitions.length && datasets.length}
+		<div class="fleet-form run-form"><label>Run name<input bind:value={queueName} placeholder="e.g. resnet18-isiisnet-1epoch" /></label><label>Definition<select bind:value={selectedDefinitionId}>{#each definitions as definition}<option value={String(definition.definition_id)}>{text(definition.name)} · rev {editingRunId && String(definition.definition_id) === editingOriginalDefinitionId && !useLatestRevision ? editingRevision : text(definition.revision)}</option>{/each}</select>{#if editingRunId}<small>Original: {editingDefinitionName}. Changing definitions creates a new sealed run.</small>{#if selectedDefinitionId === editingOriginalDefinitionId && Number(definitions.find((definition) => String(definition.definition_id) === selectedDefinitionId)?.revision) !== editingRevision}<small class="latest-revision"><input type="checkbox" bind:checked={useLatestRevision} /> Use latest revision</small>{/if}{/if}</label><label>Frozen dataset<select bind:value={selectedDatasetId}>{#each datasets as dataset}<option value={String(dataset.dataset_id)}>{text(dataset.name)}</option>{/each}</select></label><label>GPUs required<input type="number" min="0" bind:value={gpuCount} /><small>Use 0 for CPU-only work.</small></label><label>Batch sizing<select bind:value={batchSizeMode}><option value="manual">Set manually</option><option value="auto">Automatically calibrate on worker</option></select><small>{batchSizeMode === 'auto' ? 'Verification tests safe sizes on a compatible worker.' : 'Use a known-safe batch size.'}</small></label>{#if batchSizeMode === 'manual'}<label>Batch size<input type="number" min="1" bind:value={batchSize} /></label>{:else}<label>Maximum batch size<input type="number" min="1" bind:value={maximumBatchSize} /><small>Calibration chooses a conservative safe size at or below this limit.</small></label>{/if}{#if sslEnabled && !sourcePretrainingId}<label>SSL epochs<input type="number" min="1" bind:value={sslEpochs} /></label>{/if}{#if !sslOnly}<label>Supervised epochs<input type="number" min="1" bind:value={epochs} /></label>{/if}</div>
 		{#if canSelectPretraining || sourcePretrainingId}
 		<fieldset class="execution-target">
 			<legend>Supervised initialization</legend>
 			<label>Pretraining result<select bind:value={sourcePretrainingId} disabled={pretrainingLoading}><option value="">Use definition settings</option>{#if sourcePretrainingId && !pretrainingInitializations.some((result) => String(result.artifact_id) === sourcePretrainingId)}<option value={sourcePretrainingId} disabled>Unavailable: {sourcePretrainingId}</option>{/if}{#each pretrainingInitializations as result}<option value={String(result.artifact_id)} disabled={Boolean(pretrainingError) || result.status !== 'recorded'}>{text(result.name, text(result.artifact_id))} · {text(result.dataset_name, text(object(result.dataset_ref).artifact_id))} · {text(result.method)} · {text(result.status, 'cataloged')}</option>{/each}</select></label>
-			<p>Choose a cataloged pretraining result to initialize this supervised run. The backend checks access and compatibility when this result is queued and consumed. A selected result skips SSL training and creates a new validated initialization handoff.</p>
 			{#if !canSelectPretraining}<p class="inline-error">This definition cannot use a pretraining result. Choose an SSL-enabled classification or segmentation definition, or clear the selection.</p>{/if}
 			{#if pretrainingLoading}<p role="status">Loading pretraining results…</p>{:else if pretrainingError}<p class="inline-error" role="alert">Could not load pretraining results: {pretrainingError}</p>{:else if !pretrainingInitializations.length}<p>No pretraining results are cataloged yet.</p>{/if}
 			{#if sourcePretrainingId}
@@ -507,25 +529,24 @@
 		</fieldset>
 		{/if}
 		<fieldset class="execution-target">
-			<legend>Where this run will execute</legend>
-			<p>Choose a worker pool now. Verification assigns a compatible worker in that pool; a passing result pins that worker for training. Reverify to choose a different worker.</p>
+			<legend>Worker pool</legend>
 			<div class="pool-choices">
 				{#each visibleQueuePools as pool}
 					{@const poolWorkers = workersForPool(pool.pool_id)}
 					<label class:selected={selectedPoolId === String(pool.pool_id)} class:unavailable={!poolWorkers.length}>
 						<input type="radio" name="queue-worker-pool" value={String(pool.pool_id)} bind:group={selectedPoolId} disabled={pool.enabled === false || !actions(pool.allowed_actions).includes('train')} />
-						<span><strong>{text(pool.name)}</strong><small>{poolWorkers.length ? `${poolWorkers.length} current worker${poolWorkers.length === 1 ? '' : 's'}` : 'No current worker — verification will wait'}</small><small>{poolWorkers.map((worker) => `${text(worker.name)} · ${text(worker.state)} · ${workerSummary(worker)}`).join(' · ') || 'Train-capable workers must join this pool.'}</small></span>
+						<span><strong>{text(pool.name)}</strong><small>{poolWorkers.length ? `${poolWorkers.length} current worker${poolWorkers.length === 1 ? '' : 's'}` : 'No current worker — verification will wait'}</small></span>
 					</label>
 				{/each}
 			</div>
 			{#if hiddenPoolChoiceCount || showOtherPoolChoices}<button type="button" class="secondary small" on:click={() => showOtherPoolChoices = !showOtherPoolChoices}>{showOtherPoolChoices ? 'Hide other pools' : `Show ${hiddenPoolChoiceCount} other pool${hiddenPoolChoiceCount === 1 ? '' : 's'}`}</button>{/if}
 		</fieldset>
-		<div class:warning={!poolAllowsTraining || (gpuCount > 0 && trainingWorkers.length > 0 && !gpuWorkers.length)} class="capacity-guidance" role="status"><strong>Worker capacity check</strong><span>{selectedWorkerMessage}</span><small>Selected pool: {text(selectedPool?.name)} · {selectedPoolWorkers.filter(isCurrentWorker).length} current · {trainingWorkers.length} train-capable · {gpuWorkers.length} matching GPU request</small></div>{#if definitionLoading}<p role="status">Loading selected definition and SSL settings…</p>{/if}{#if definitionError}<p class="inline-error" role="alert">{definitionError}</p>{/if}{#if sslOnly && !sslEnabled}<p class="inline-error">Enable self-supervised learning in this embedding definition before queueing it.</p>{/if}<div class="enqueue-action"><button disabled={enqueuing || definitionLoading || Boolean(definitionError) || !selectedDefinitionDetail || (sslOnly && !sslEnabled) || !queueName.trim() || !poolAllowsTraining || (Boolean(sourcePretrainingId) && (!canSelectPretraining || pretrainingLoading || Boolean(pretrainingError) || !pretrainingInitializations.some((result) => String(result.artifact_id) === sourcePretrainingId && result.status === 'recorded')))} on:click={queueDefinition}>{enqueuing ? 'Saving…' : editingRunId ? 'Save updated run' : 'Add to queue'}</button><small>{editingRunId ? 'The updated run will need verification before training.' : 'Adding to the queue does not start verification or training.'}</small></div>{#if queueFeedback}<div class:success={queueFeedback.state === 'success'} class:error={queueFeedback.state === 'error'} class:working={queueFeedback.state === 'working'} class="queue-feedback" role={queueFeedback.state === 'error' ? 'alert' : 'status'}><strong>{queueFeedback.state === 'working' ? 'Preparing portable work' : queueFeedback.state === 'success' ? 'Training run queued' : 'Could not queue training run'}</strong><span>{queueFeedback.message}</span>{#if queueFeedback.queueId}<small>Queued run: <code>{queueFeedback.queueId}</code></small>{/if}</div>{/if}{:else}<p class="empty">Before queueing: create a worker pool in Workers, save a versioned definition, and freeze a dataset revision.</p>{/if}</section>
+		<div class:warning={!poolAllowsTraining || (gpuCount > 0 && trainingWorkers.length > 0 && !gpuWorkers.length)} class="capacity-guidance" role="status"><span>{selectedWorkerMessage}</span></div>{#if sslEnabled}<p class="epoch-summary">Total planned epochs: {sourcePretrainingId ? epochs : sslOnly ? sslEpochs : sslEpochs + epochs}</p>{/if}{#if definitionLoading}<p role="status">Loading selected definition and SSL settings…</p>{/if}{#if definitionError}<p class="inline-error" role="alert">{definitionError}</p>{/if}{#if sslOnly && !sslEnabled}<p class="inline-error">Enable self-supervised learning in this embedding definition before queueing it.</p>{/if}<div class="enqueue-action"><button disabled={enqueuing || definitionLoading || Boolean(definitionError) || !selectedDefinitionDetail || (sslOnly && !sslEnabled) || !queueName.trim() || !poolAllowsTraining || (Boolean(sourcePretrainingId) && (!canSelectPretraining || pretrainingLoading || Boolean(pretrainingError) || !pretrainingInitializations.some((result) => String(result.artifact_id) === sourcePretrainingId && result.status === 'recorded')))} on:click={queueDefinition}>{enqueuing ? 'Saving…' : editingRunId ? 'Save updated run' : 'Add to queue'}</button></div>{#if queueFeedback}<div class:success={queueFeedback.state === 'success'} class:error={queueFeedback.state === 'error'} class:working={queueFeedback.state === 'working'} class="queue-feedback" role={queueFeedback.state === 'error' ? 'alert' : 'status'}><strong>{queueFeedback.state === 'working' ? 'Preparing portable work' : queueFeedback.state === 'success' ? 'Training run queued' : 'Could not queue training run'}</strong><span>{queueFeedback.message}</span>{#if queueFeedback.queueId}<small>Queued run: <code>{queueFeedback.queueId}</code></small>{/if}</div>{/if}{:else}<p class="empty">Before queueing: create a worker pool in Workers, save a versioned definition, and freeze a dataset revision.</p>{/if}</details>
 {/if}
 
 {#if mode === 'queue'}
 <section class="panel queue-workflow">
-	<div class="panel-head"><div><p class="eyebrow">YOUR TRAINING QUEUE</p><h2>Review and launch</h2><p>Verification checks the data and model, probes batch capacity, and records the result. Training uses the same worker; reverify to choose a new worker.</p></div><span class="status">{queuedRuns.length} runs</span></div>
+	<div class="panel-head"><h2>Training runs</h2><span>{loaded ? queuedRuns.length : '—'} runs</span></div>
 	<div class="queue-toolbar">
 		<span>{selectedRuns.length} selected</span>
 		<label class="verify-start"><input type="checkbox" bind:checked={startAfterVerification} disabled={queueAction} /> Start training after successful verification</label>
@@ -573,24 +594,25 @@
 			{#if canRemoveRun(run)}<button class="secondary small queue-danger" disabled={queueAction} on:click={() => removeRun(run)}><QueueActionIcon name="delete" />Delete</button>{/if}
 			{#if !run.can_edit && !selectable(run) && !canStartRun(run) && !canPauseRun(run) && !canResumeRun(run) && !canRestartPublication(run) && !run.can_restart && !canStopRun(run) && !canRemoveRun(run)}<small>—</small>{/if}
 		</div></td></tr>
-	{/each}</tbody></table></div>{:else}<p class="empty">Your queue is empty. Add a training run above to get started.</p>{/if}
+	{/each}</tbody></table></div>{:else}<p class="empty">{!loaded && loading ? 'Loading training runs…' : loadError ? 'Queue data is unavailable.' : 'No training runs.'}</p>{/if}
 </section>
 {/if}
 
 {#if mode === 'workers'}
+	{#if !loaded}<p role="status">{loading ? 'Loading worker fleet…' : 'Worker fleet data is unavailable.'}</p>{:else}<section class="fleet-stats" aria-label="Pull worker fleet summary"><article><span>Current pools</span><strong>{currentPools.length}</strong></article><article><span>Available workers</span><strong>{activeWorkers.length}</strong></article><article><span>Active leases</span><strong>{activeLeases.length}</strong></article><article><span>Published outputs</span><strong>{publishedOutputs.length}</strong></article></section>
+
+<section class="panel"><div class="panel-head"><div><h2>Worker pools</h2></div>{#if pastPools.length}<button class="secondary small" on:click={() => showPastPools = !showPastPools}>{showPastPools ? 'Hide' : 'Show'} {pastPools.length} past pool{pastPools.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedPools.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Pool</th><th>Allowed actions</th><th>Capacity</th><th>Workers</th><th>Created</th></tr></thead><tbody>{#each displayedPools as pool}<tr><td><strong>{text(pool.name)}</strong><small class="code">{text(pool.pool_id)}</small></td><td>{actions(pool.allowed_actions).join(', ') || '—'}</td><td>{pool.max_workers == null ? 'Unlimited' : text(pool.max_workers)}</td><td>{workerCountFor(pool.pool_id)}</td><td>{text(pool.created_at)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No current worker pools. Create a pool or show past pools to inspect older registrations.</p>{/if}</section>
+
+<section class="panel"><div class="panel-head"><div><h2>Registered workers</h2></div>{#if pastWorkers.length}<button class="secondary small" on:click={() => showPastWorkers = !showPastWorkers}>{showPastWorkers ? 'Hide' : 'Show'} {pastWorkers.length} past worker{pastWorkers.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedWorkers.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Worker</th><th>Pool</th><th>State</th><th>What it can run</th><th>Last seen</th></tr></thead><tbody>{#each displayedWorkers as worker}<tr><td><strong>{text(worker.name)}</strong><small class="code">{text(worker.worker_id)}</small>{#if worker.endpoint}<small>{text(worker.endpoint)}</small>{/if}</td><td>{text(pools.find((pool) => String(pool.pool_id) === String(worker.pool_id))?.name, text(worker.pool_id))}</td><td><span class="status {text(worker.state)}">{text(worker.state)}</span></td><td>{workerSummary(worker)}</td><td>{text(worker.last_seen_at)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No worker is currently available. {pastWorkers.length ? 'Use Show past workers to inspect offline registrations.' : 'Start a worker to claim queued work.'}</p>{/if}</section>
+
+	<section class="panel"><div class="panel-head"><div><h2>Leases and outputs</h2></div></div>{#if leases.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Lease</th><th>Worker</th><th>Job</th><th>Status</th><th>Expires / released</th><th>Published output</th></tr></thead><tbody>{#each leases as lease}<tr><td><code>{text(lease.lease_id)}</code></td><td>{text(workers.find((worker) => String(worker.worker_id) === String(lease.worker_id))?.name, text(lease.worker_id))}</td><td><code>{text(lease.job_id)}</code></td><td><span class="status {text(lease.status)}">{text(lease.status)}</span>{#if lease.outcome}<small>{text(lease.outcome)}</small>{/if}</td><td>{text(lease.released_at ?? lease.expires_at)}</td><td>{#if Object.keys(output(lease)).length}<strong>{text(output(lease).kind)}</strong><small class="code">{text(output(lease).artifact_id)} · rev {text(output(lease).revision)}</small>{:else}<small>Not published</small>{/if}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No durable pull-worker leases have been issued yet.</p>{/if}</section>{/if}
 	<WorkerDeployments {pools} {workers} {onchanged} />
-	{#if loading}<section class="panel"><p class="empty" role="status">Loading worker fleet…</p></section>{:else}<section class="fleet-stats" aria-label="Pull worker fleet summary"><article><span>Current pools</span><strong>{currentPools.length}</strong></article><article><span>Available workers</span><strong>{activeWorkers.length}</strong></article><article><span>Active leases</span><strong>{activeLeases.length}</strong></article><article><span>Published outputs</span><strong>{publishedOutputs.length}</strong></article></section>
-
-<section class="panel"><div class="panel-head"><div><p class="eyebrow">ADMISSION</p><h2>Worker pools</h2><p>Current pools have a recently reporting worker or unfinished queued work. Join secrets remain private.</p></div>{#if pastPools.length}<button class="secondary small" on:click={() => showPastPools = !showPastPools}>{showPastPools ? 'Hide' : 'Show'} {pastPools.length} past pool{pastPools.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedPools.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Pool</th><th>Allowed actions</th><th>Capacity</th><th>Workers</th><th>Created</th></tr></thead><tbody>{#each displayedPools as pool}<tr><td><strong>{text(pool.name)}</strong><small class="code">{text(pool.pool_id)}</small></td><td>{actions(pool.allowed_actions).join(', ') || '—'}</td><td>{pool.max_workers == null ? 'Unlimited' : text(pool.max_workers)}</td><td>{workerCountFor(pool.pool_id)}</td><td>{text(pool.created_at)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No current worker pools. Create a pool or show past pools to inspect older registrations.</p>{/if}</section>
-
-<section class="panel"><div class="panel-head"><div><p class="eyebrow">REGISTERED EXECUTORS · STEP 2 OF 2</p><h2>Workers claim compatible runs</h2><p>A worker must be registered in the selected pool, support training, and advertise enough GPUs for the request. Its detailed credentials remain private.</p></div>{#if pastWorkers.length}<button class="secondary small" on:click={() => showPastWorkers = !showPastWorkers}>{showPastWorkers ? 'Hide' : 'Show'} {pastWorkers.length} past worker{pastWorkers.length === 1 ? '' : 's'}</button>{/if}</div>{#if displayedWorkers.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Worker</th><th>Pool</th><th>State</th><th>What it can run</th><th>Last seen</th></tr></thead><tbody>{#each displayedWorkers as worker}<tr><td><strong>{text(worker.name)}</strong><small class="code">{text(worker.worker_id)}</small>{#if worker.endpoint}<small>{text(worker.endpoint)}</small>{/if}</td><td>{text(pools.find((pool) => String(pool.pool_id) === String(worker.pool_id))?.name, text(worker.pool_id))}</td><td><span class="status {text(worker.state)}">{text(worker.state)}</span></td><td>{workerSummary(worker)}</td><td>{text(worker.last_seen_at)}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No worker is currently available. {pastWorkers.length ? 'Use Show past workers to inspect offline registrations.' : 'Start a worker to claim queued work.'}</p>{/if}</section>
-
-	<section class="panel"><div class="panel-head"><div><p class="eyebrow">DURABLE WORK CLAIMS</p><h2>Leases and published output</h2><p>A lease is a time-bounded claim. Output references appear only after validation, sealing, and successful publication.</p></div></div>{#if leases.length}<div class="table-scroll"><table class="fleet-table"><thead><tr><th>Lease</th><th>Worker</th><th>Job</th><th>Status</th><th>Expires / released</th><th>Published output</th></tr></thead><tbody>{#each leases as lease}<tr><td><code>{text(lease.lease_id)}</code></td><td>{text(workers.find((worker) => String(worker.worker_id) === String(lease.worker_id))?.name, text(lease.worker_id))}</td><td><code>{text(lease.job_id)}</code></td><td><span class="status {text(lease.status)}">{text(lease.status)}</span>{#if lease.outcome}<small>{text(lease.outcome)}</small>{/if}</td><td>{text(lease.released_at ?? lease.expires_at)}</td><td>{#if Object.keys(output(lease)).length}<strong>{text(output(lease).kind)}</strong><small class="code">{text(output(lease).artifact_id)} · rev {text(output(lease).revision)}</small>{:else}<small>Not published</small>{/if}</td></tr>{/each}</tbody></table></div>{:else}<p class="empty">No durable pull-worker leases have been issued yet.</p>{/if}</section>{/if}
 {/if}
 
-{#if mode === 'queue' && sslEnabled}<section class="panel ssl-epoch-budget"><h3>Self-supervised phase</h3><p>{sourcePretrainingId ? 'This run reuses a pretraining result and skips SSL training.' : sslOnly ? 'This embedding run performs self-supervised pretraining only.' : 'Self-supervised pretraining runs before supervised fitting.'} Total planned epochs: {sourcePretrainingId ? epochs : sslOnly ? sslEpochs : sslEpochs + epochs}.</p></section>{/if}
 
 <style>
+	.epoch-summary { color: var(--muted); font-size: .8rem; }
+	.fleet-actions { display: flex; justify-content: end; margin-bottom: .5rem; }
 	.run-rename-form{display:flex;flex-wrap:wrap;gap:.3rem;margin-bottom:.3rem}.run-rename-form input{min-width:10rem;max-width:16rem;min-height:2rem}
 	.queue-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:.75rem; padding:.9rem 0; border-block:1px solid var(--line); margin-bottom:1rem; }
 	.queue-toolbar > span { font-size:.8rem; color:var(--muted); margin-right:auto; }
@@ -611,14 +633,12 @@
 	.queue-row-actions .queue-danger:hover:not(:disabled) { color:#8b3026; border-color:#c96d62; background:#fff1ef; }
 	.split-coverage { display:grid; grid-template-columns:auto minmax(0,1fr); gap:.2rem .55rem; margin:.45rem 0; font-size:.67rem; }.split-coverage dt { color:var(--muted); }.split-coverage dd { margin:0; overflow-wrap:anywhere; }
 
-	.fleet-intro { display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; }
-	.fleet-intro p { max-width:48rem; margin-bottom:0; }
 	.fleet-token { display:grid; gap:.45rem; margin:0 0 1rem; padding:1rem 1.1rem; border:1px solid #e5bd78; border-radius:10px; background:#fff8e9; color:#664414; }
-	.queue-feedback,.capacity-guidance { display:grid; gap:.3rem; margin-top:.85rem; padding:.8rem .9rem; border:1px solid #b8d4ce; border-radius:8px; background:#f1f9f6; color:#174d43; font-size:.78rem; }.queue-feedback.error { border-color:#e0aaa3; background:#fff4f2; color:#8b3026; }.queue-feedback.working { border-color:#c3d0e5; background:#f3f7fd; color:#294e7a; }.queue-feedback span { line-height:1.35; }.queue-feedback small,.capacity-guidance small { color:inherit; opacity:.85; }.queue-feedback code { overflow-wrap:anywhere; }
-	.capacity-guidance { grid-template-columns:auto minmax(0,1fr); align-items:baseline; border-color:#c3d0e5; background:#f3f7fd; color:#294e7a; }.capacity-guidance small { grid-column:1/-1; }.capacity-guidance.warning { border-color:#e7c68d; background:#fff8eb; color:#76531e; }
+	.queue-feedback,.capacity-guidance { display:grid; gap:.3rem; margin-top:.85rem; padding:.8rem .9rem; border:1px solid #b8d4ce; border-radius:8px; background:#f1f9f6; color:#174d43; font-size:.78rem; }.queue-feedback.error { border-color:#e0aaa3; background:#fff4f2; color:#8b3026; }.queue-feedback.working { border-color:#c3d0e5; background:#f3f7fd; color:#294e7a; }.queue-feedback span { line-height:1.35; }.queue-feedback small { color:inherit; opacity:.85; }.queue-feedback code { overflow-wrap:anywhere; }
+	.capacity-guidance { grid-template-columns:minmax(0,1fr); align-items:baseline; border-color:#c3d0e5; background:#f3f7fd; color:#294e7a; }.capacity-guidance.warning { border-color:#e7c68d; background:#fff8eb; color:#76531e; }
 	.fleet-token code { overflow-wrap:anywhere; padding:.55rem .65rem; border:1px solid #ecd29b; border-radius:6px; background:#fff; color:#573a10; font-size:.75rem; }
 	.fleet-token p { margin:0; color:#76531e; font-size:.78rem; }.fleet-token .quiet-button { justify-self:start; }
-	.fleet-create { display:grid; gap:.8rem; }.fleet-form { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.8rem; }.fleet-form label { display:grid; gap:.35rem; color:#38535a; font-size:.78rem; font-weight:700; }.fleet-form input,.fleet-form select { width:100%; padding:.55rem .6rem; border:1px solid #cddad7; border-radius:6px; background:#fff; }.fleet-form small { color:var(--muted); font-weight:500; }.run-form { grid-template-columns:repeat(4,minmax(0,1fr)); align-items:end; }.enqueue-action { display:grid; gap:.35rem; align-self:end; padding-top:.1rem; }.enqueue-action small { line-height:1.3; }
+	.fleet-create { display:grid; gap:.8rem; }.fleet-form { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.8rem; }.fleet-form label { display:grid; gap:.35rem; color:#38535a; font-size:.78rem; font-weight:700; }.fleet-form input,.fleet-form select { width:100%; padding:.55rem .6rem; border:1px solid #cddad7; border-radius:6px; background:#fff; }.fleet-form small { color:var(--muted); font-weight:500; }.run-form { grid-template-columns:repeat(4,minmax(0,1fr)); align-items:end; }.enqueue-action { display:grid; gap:.35rem; align-self:end; padding-top:.1rem; }
 	.execution-target { border:1px solid var(--line); border-radius:10px; margin:1.1rem 0 0; min-width:0; padding:.85rem .9rem .9rem; }
 	.execution-target legend { color:var(--navy); font-size:.87rem; font-weight:750; padding:0 .35rem; }
 	.execution-target > p { color:var(--muted); font-size:.74rem; line-height:1.45; margin:0 0 .75rem; }
@@ -632,6 +652,17 @@
 	.pool-choices small { color:var(--muted); font-size:.68rem; line-height:1.35; overflow-wrap:anywhere; }
 	.fleet-enqueue > .enqueue-action { justify-items:start; margin-top:.8rem; }
 	.fleet-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.75rem; margin-bottom:1rem; }.fleet-stats article { padding:.9rem 1rem; border:1px solid var(--line); border-radius:10px; background:var(--surface); box-shadow:var(--shadow); }.fleet-stats span,.fleet-table small { display:block; color:var(--muted); font-size:.68rem; }.fleet-stats strong { display:block; margin-top:.2rem; color:var(--navy); font-size:1.45rem; }.fleet-table { width:100%; min-width:780px; border-collapse:collapse; }.fleet-table th,.fleet-table td { padding:.65rem .7rem; border-bottom:1px solid var(--line); color:#405a61; font-size:.76rem; text-align:left; vertical-align:top; }.fleet-table th { color:#6a8085; font-size:.65rem; letter-spacing:.06em; text-transform:uppercase; }.fleet-table td code { display:block; max-width:17rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.67rem; }.fleet-table .code { font-family:'SFMono-Regular',Consolas,monospace; }
-	@media (max-width:850px) { .fleet-intro { flex-direction:column; }.fleet-form,.fleet-stats { grid-template-columns:1fr 1fr; } }
+	@media (max-width:850px) { .fleet-form,.fleet-stats { grid-template-columns:1fr 1fr; } }
 	@media (max-width:520px) { .fleet-form,.fleet-stats { grid-template-columns:1fr; } }
+
+	.fleet-enqueue { margin-bottom: .7rem; border-bottom: 1px solid var(--line); }
+	.fleet-enqueue > summary { padding: .45rem 0; cursor: pointer; color: var(--teal-dark); font-weight: 650; }
+	.fleet-enqueue[open] > summary { margin-bottom: .55rem; }
+	.fleet-enqueue .execution-target { padding: .5rem .65rem; }
+	.queue-workflow { padding-inline: 0; }
+	.queue-workflow, .panel:has(.fleet-table) { background: transparent; border: 0; border-radius: 0; box-shadow: none; }
+	.panel:has(.fleet-table) { padding: .55rem 0; border-top: 1px solid var(--line); }
+	.fleet-stats { display: flex; flex-wrap: wrap; gap: .45rem 1rem; }
+	.fleet-stats article { display: flex; align-items: baseline; gap: .35rem; padding: .15rem 0; border: 0; background: transparent; box-shadow: none; }
+	.fleet-stats strong { font-size: .95rem; font-variant-numeric: tabular-nums; }
 </style>

@@ -726,7 +726,6 @@ tbody tr.selected { background: #eff6ff; }
 .workspace .choice-tabs button.active { color: #1d4ed8 !important; background: #eff6ff !important; border-color: #93c5fd !important; }
 .workspace .training-summary { padding: .65rem !important; background: #f8fbff !important; border-color: #d9e7fb !important; border-radius: 6px !important; }
 
-.workspace .comparison-surface,
 .workspace .catalog-toolbar,
 .workspace .catalog-detail,
 .workspace .advanced-config { border-radius: 8px !important; box-shadow: var(--shadow) !important; }
@@ -741,8 +740,6 @@ tbody tr.selected { background: #eff6ff; }
 .workspace .back { color: #1d4ed8 !important; }
 .workspace .model-modal { border-radius: 8px !important; box-shadow: 0 16px 48px rgba(15, 23, 42, .18) !important; }
 .workspace .model-modal pre { color: #dbeafe !important; background: #172554 !important; }
-.workspace .detail-grid article,
-.workspace .module-map,
 .workspace .model-columns article,
 .workspace .overview div,
 .workspace .comparison-grid article,

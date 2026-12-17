@@ -29,10 +29,19 @@ export type DownloadDependencies = {
 
 const archivePath = /^\/api\/v1\/(?:datasets|artifacts|inference-runs)\/[^/?#:]+(?::|%3a)download$/i;
 
+const reviewExportPath = /^\/api\/v1\/artifacts\/[^/?#:]+\/evidence\/rois\.sqlite$/i;
+
 export function isArchiveDownload(url: string, base = typeof window === 'undefined' ? 'http://localhost' : window.location.origin) {
 	try {
 		const target = new URL(url, base);
-		return target.origin === new URL(base).origin && !target.search && !target.hash && archivePath.test(target.pathname);
+		if (target.origin !== new URL(base).origin || target.hash) return false;
+		if (archivePath.test(target.pathname)) return !target.search;
+		const items = target.searchParams.getAll('item_id');
+		return reviewExportPath.test(target.pathname) && items.length > 0 && items.length <= 50
+			&& [...target.searchParams.keys()].every((key) => key === 'item_id' || key === 'split')
+			&& target.searchParams.getAll('split').length <= 1
+			&& (!target.searchParams.has('split') || ['test', 'validation', 'combined'].includes(target.searchParams.get('split') ?? ''))
+			&& items.every((item) => item.length > 0 && item.length <= 120);
 	} catch { return false; }
 }
 
@@ -54,7 +63,9 @@ function suggestedName(response: Response, fallback: string) {
 }
 
 function defaultName(url: string) {
-	const section = new URL(url, typeof window === 'undefined' ? 'http://localhost' : window.location.origin).pathname.split('/')[3] ?? 'archive';
+	const pathname = new URL(url, typeof window === 'undefined' ? 'http://localhost' : window.location.origin).pathname;
+	if (reviewExportPath.test(pathname)) return 'oracle-roi-review.sqlite';
+	const section = pathname.split('/')[3] ?? 'archive';
 	if (section === 'datasets') return 'oracle-dataset.sqlite';
 	return `${section}-archive.tar.gz`;
 }

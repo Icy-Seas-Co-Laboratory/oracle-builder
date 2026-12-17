@@ -3,7 +3,7 @@
 	import { api, type RecordValue } from '$lib/api';
 	import { confirmAction } from '$lib/confirm';
 	import { formatNumber } from '$lib/number-format';
-	import { subscribeOperationalRefresh } from '$lib/operational-refresh';
+	import { OperationalRefreshCoordinator } from '$lib/operational-refresh';
 	import PairedMetricPlot from '$lib/PairedMetricPlot.svelte';
 	import { activeDashboardRunTabs, dashboardRunRows, epochProgress } from '$lib/live-dashboard';
 	import { phaseId, visibleMetricKeys, collectPhaseEpochs } from '$lib/training-telemetry';
@@ -76,6 +76,9 @@
         })), phase);
     }
 
+	const epochMetricKey = (key: string) => key.replace(/^val_/, '');
+	const epochMetricScope = (key: string) =>
+		key === 'learning_rate' ? 'Optimizer' : key.startsWith('val_') ? 'Validation split' : 'Training split';
 	const metricInfo: Record<string, string> = {
 		loss: 'The objective being minimized. Lower values generally indicate a better fit; compare validation loss to check generalization.',
 		accuracy: 'Fraction of correct predictions. Accuracy alone can hide poor performance on rare classes.',
@@ -327,16 +330,17 @@
 		return uploads[String(job.job_id)]?.status === 'finalized' ? 'Staged · sealing' : 'Transferring';
 	}
 	onMount(() => {
-		void load();
-		const unsubscribe = subscribeOperationalRefresh(() => { void load(); });
-		return () => { disposed = true; unsubscribe(); };
+		const updates = new OperationalRefreshCoordinator(
+			() => load(), () => jobs.some((job) => activeStatus.has(String(job.status)))
+		);
+		updates.start();
+		return () => { disposed = true; updates.stop(); };
 	});
 </script>
 
 <div class="live-dashboard">
 	<header class="dashboard-header">
-		<div><p class="eyebrow">EXECUTION OVERVIEW</p><h2>Your training, in focus.</h2><p>Follow progress, inspect the details, and keep an eye on capacity.</p></div>
-		<div class="refresh-controls"><span class="live-state" class:paused class:issue={Boolean(refreshError)}><i></i>{refreshError ? 'Refresh interrupted' : paused ? 'Updates paused' : 'Live updates'}</span><small>{updatedAt ? `Updated ${updatedAt}` : 'Connecting…'}</small><div><button class="secondary small" on:click={() => { paused = !paused; if (!paused) void load(); }}>{paused ? 'Resume' : 'Pause'}</button><button class="secondary small" disabled={loading} on:click={() => load(true)}>{loading ? 'Refreshing…' : 'Refresh'}</button></div></div>
+		<div class="refresh-controls"><span class="live-state" class:paused class:issue={Boolean(refreshError)}><i></i>{refreshError ? 'Refresh interrupted' : paused ? 'Updates paused' : 'Live updates'}</span><small>{updatedAt ? `Updated ${updatedAt}` : 'Connecting…'}</small><div><button class="secondary small" on:click={() => { paused = !paused; if (!paused) void load(); }}>{paused ? 'Resume' : 'Pause'}</button><button class="secondary small" disabled={loading} aria-busy={loading} on:click={() => load(true)}>Refresh</button></div></div>
 	</header>
 	{#if refreshError}<div class="refresh-warning" role="alert"><strong>Showing the last available snapshot.</strong> {refreshError}</div>{/if}
 	{#if detailError}<div class="refresh-warning" role="status">{detailError}</div>{/if}
@@ -352,6 +356,7 @@
 	</section>
 	{/if}
 
+	<section class="panel runs-panel"><div class="section-heading"><div><h2>Runs and verification</h2></div><div class="segmented"><button class:chosen={runFilter === 'active'} aria-pressed={runFilter === 'active'} on:click={() => runFilter = 'active'}>Active & paused ({activeJobs.length + pausedJobs.length})</button><button class:chosen={runFilter === 'all'} aria-pressed={runFilter === 'all'} on:click={() => runFilter = 'all'}>Recent</button></div></div>{#if displayedJobs.length}<div class="table-scroll"><table><thead><tr><th>Run</th><th>Stage / status</th><th>Worker</th><th>Latest update</th><th></th></tr></thead><tbody>{#each displayedJobs as job}<tr class:selected={job.job_id === focusedJob?.job_id}><td><strong>{jobName(job)}</strong><small>{String(job.job_id).slice(0, 8)}</small></td><td><span class="status {text(job.status)}">{segment(job).phase === 'finalize' && job.status === 'running' ? 'Generating artifacts' : label(text(job.status))}</span><small>{isVerification(job) ? 'Verification only' : segment(job).phase === 'finalize' ? 'Post-training' : label(text(job.action, 'Training'))}</small></td><td>{workerName(job.worker_id)}</td><td>{text(latest(job, events)?.message, text(job.error, 'Awaiting an event'))}<small>{date(latest(job, events)?.timestamp ?? job.updated_at)}</small></td><td><button class="secondary small" on:click={() => { void selectJob(String(job.job_id)); }}>Inspect</button></td></tr>{/each}</tbody></table></div>{:else}<div class="quiet-empty compact"><h3>{initialized ? 'No active work right now' : 'Loading execution state…'}</h3><p>{initialized ? 'Start a verified run from the queue, or switch to Recent to inspect previous work.' : 'Connecting to the Orchestrator.'}</p></div>{/if}</section>
 	<div class="main-grid" class:overview-grid={dashboardTab === 'overview'}>
 		{#if dashboardTab !== 'overview'}
 		<section class="panel focus-panel">
@@ -382,7 +387,7 @@
 				{:else if Object.keys(snapshot).length}
 					{#if !isFinalizing}<div class="progress-heading"><strong>{currentPhase === 'self_supervised' ? `SSL · ${text(snapshot.method, 'representation learning')}` : 'Supervised training'} · Epoch {format(epoch)} <span>/ {format(totalEpochs)}</span></strong><span>{progressPercent === null ? 'In progress' : `${progressPercent.toFixed(0)}% complete`}</span></div>{#if progressPercent !== null}<progress max="100" value={progressPercent} aria-label="Training progress"></progress>{/if}{/if}
 					<div class="metric-section-label"><strong>{currentPhase === 'self_supervised' ? 'Self-supervised representation metrics' : 'Neural classifier metrics'}</strong><small>{currentPhase === 'self_supervised' ? 'SSL has no held-out validation pass. These values describe the representation objective and health after each epoch.' : isFinalizing ? 'Last completed neural training epoch; post-hoc scores appear in the model inspector after fitting.' : 'Metrics are recorded after each completed epoch. Validation follows every supervised epoch.'}</small></div>
-					<div class="metric-cards">{#each metrics(liveMetrics).slice(0, 4) as [key, value]}<button on:click={() => openDetail('metric', label(key), key)} title={metricInfo[key] ?? 'Click for metric details and completed epochs.'}><span>{label(key)} <i>↗</i></span><strong>{format(value)}</strong><small>{currentPhase === 'self_supervised' ? 'SSL · completed epoch' : 'Supervised · completed epoch'}</small></button>{/each}</div>
+					<div class="metric-cards">{#each metrics(liveMetrics).slice(0, 4) as [key, value]}<button on:click={() => openDetail('metric', label(epochMetricKey(key)), epochMetricKey(key))} title={metricInfo[epochMetricKey(key)] ?? 'Click for metric details and completed epochs.'}><span>{label(epochMetricKey(key))} <i>↗</i></span><strong>{format(value)}</strong><small>{epochMetricScope(key)} · completed epoch</small></button>{/each}</div>
 					<section class="learning-section" aria-label="Phase-specific learning curves"><div class="learning-section-head"><div><h3>{currentPhase === 'self_supervised' ? 'SSL learning curves' : 'Supervised learning curves'}</h3><p>{currentPhase === 'self_supervised' ? 'Completed SSL epochs. Validation is not collected during SSL.' : 'Training and validation are recorded after each completed epoch.'}</p></div><span>Per epoch</span></div>{#if learningMetricKeys.length}<div class="learning-stack">{#each learningMetricKeys as key}<div class="learning-card"><strong>{label(key)}</strong><PairedMetricPlot validationExpected={currentPhase !== 'self_supervised'} points={epochHistory} metric={key} title={label(key)} mode="epoch" validationValue={number(epochHistory.at(-1)?.[`val_${key}`])} validationLabel={`Validation after epoch ${format(epochHistory.at(-1)?.epoch)}`} /></div>{/each}</div>{:else}<div class="quiet-empty compact">Metrics will appear after the first completed epoch.</div>{/if}</section>
 					<details><summary>Explore individual metric charts</summary><div class="chart-heading"><h3>{currentPhase === 'self_supervised' ? 'SSL detailed charts' : 'Supervised detailed charts'}</h3></div>
 					{#if chartKeys.length}<div class="chart-grid">{#each chartKeys as key}<button class="chart-card" on:click={() => openDetail('metric', label(key), key)} aria-label={`Expand ${label(key)} chart`}><header><strong>{label(key)}</strong><span>Explore ↗</span></header><PairedMetricPlot showValues={false} validationExpected={currentPhase !== 'self_supervised'} points={epochHistory} metric={key} title={label(key)} mode="epoch" validationValue={number(epochHistory.at(-1)?.[`val_${key}`])} validationLabel={`Validation after epoch ${format(epochHistory.at(-1)?.epoch)}`} /></button>{/each}</div><p class="chart-note">{currentPhase === 'self_supervised' ? 'SSL objective and health metrics use their own scales. No validation pass is performed during this phase.' : 'Training and validation share each metric’s scale and are recorded after every completed epoch.'}</p>{:else}<div class="quiet-empty">Completed epoch metrics will appear after the first epoch.</div>{/if}</details>
@@ -400,15 +405,14 @@
 			</section>
 		{/if}
 		<aside class="dashboard-aside">
-			<section class="panel capacity-panel"><div class="section-heading"><div><p class="eyebrow">CAPACITY</p><h2>Worker fleet</h2></div><button class="text-button" on:click={() => openDetail('workers', 'Worker fleet')}>Details ↗</button></div><div class="capacity-count"><strong>{currentWorkers.filter((worker) => worker.state === 'idle').length}</strong><span>idle workers<br /><small>{busyWorkers.length} busy · {unavailableWorkers.length} unavailable</small></span></div><div class="capacity-bar" aria-label={`${busyWorkers.length} of ${currentWorkers.length} workers busy`}>{#each currentWorkers as worker}<span class:busy={worker.state === 'leased'} class:unavailable={worker.state === 'unhealthy'} title={`${text(worker.name)}: ${text(worker.state)}`}></span>{/each}</div><div class="fleet-list">{#each currentWorkers.slice(0, 5) as worker}<button on:click={() => openDetail('worker', text(worker.name), undefined, worker)}><span class="worker-dot {text(worker.state)}"></span><span><strong>{text(worker.name)}</strong><small>{label(text(worker.state))}</small></span><b>↗</b></button>{/each}{#if !currentWorkers.length}<p class="empty-copy">No active workers. Open Workers to inspect past registrations.</p><a href="#workers">Inspect workers →</a>{/if}</div></section>
-			<section class="panel queue-panel"><p class="eyebrow">NEXT UP</p><h2>Queue at a glance</h2><button on:click={() => openDetail('queue', 'Queue at a glance')}><span>Awaiting verification</span><strong>{pendingRuns.length}</strong></button><button on:click={() => openDetail('queue', 'Queue at a glance')}><span>Verifying now / waiting</span><strong>{verificationJobs.length}</strong></button><button on:click={() => openDetail('queue', 'Queue at a glance')}><span>Verified, ready to start</span><strong>{readyRuns.length}</strong></button><p>Verified runs wait for your start command unless you selected “verify and start.”</p><a href="#queue">Manage queue →</a></section>
+			<section class="panel capacity-panel"><div class="section-heading"><div><h2>Worker fleet</h2></div><button class="text-button" on:click={() => openDetail('workers', 'Worker fleet')}>Details ↗</button></div><div class="capacity-count"><strong>{currentWorkers.filter((worker) => worker.state === 'idle').length}</strong><span>idle workers<br /><small>{busyWorkers.length} busy · {unavailableWorkers.length} unavailable</small></span></div><div class="capacity-bar" aria-label={`${busyWorkers.length} of ${currentWorkers.length} workers busy`}>{#each currentWorkers as worker}<span class:busy={worker.state === 'leased'} class:unavailable={worker.state === 'unhealthy'} title={`${text(worker.name)}: ${text(worker.state)}`}></span>{/each}</div><div class="fleet-list">{#each currentWorkers.slice(0, 5) as worker}<button on:click={() => openDetail('worker', text(worker.name), undefined, worker)}><span class="worker-dot {text(worker.state)}"></span><span><strong>{text(worker.name)}</strong><small>{label(text(worker.state))}</small></span><b>↗</b></button>{/each}{#if !currentWorkers.length}<p class="empty-copy">No active workers. Open Workers to inspect past registrations.</p><a href="#workers">Inspect workers →</a>{/if}</div></section>
+			<section class="panel queue-panel"><h2>Queue status</h2><button on:click={() => openDetail('queue', 'Queue status')}><span>Awaiting verification</span><strong>{pendingRuns.length}</strong></button><button on:click={() => openDetail('queue', 'Queue status')}><span>Verifying now / waiting</span><strong>{verificationJobs.length}</strong></button><button on:click={() => openDetail('queue', 'Queue status')}><span>Verified, ready to start</span><strong>{readyRuns.length}</strong></button><p>Verified runs wait for your start command unless you selected “verify and start.”</p><a href="#queue">Manage queue →</a></section>
 		</aside>
 		{/if}
 	</div>
 
-	<section class="panel runs-panel"><div class="section-heading"><div><p class="eyebrow">ACTIVITY</p><h2>Runs and verification</h2></div><div class="segmented"><button class:chosen={runFilter === 'active'} aria-pressed={runFilter === 'active'} on:click={() => runFilter = 'active'}>Active & paused ({activeJobs.length + pausedJobs.length})</button><button class:chosen={runFilter === 'all'} aria-pressed={runFilter === 'all'} on:click={() => runFilter = 'all'}>Recent</button></div></div>{#if displayedJobs.length}<div class="table-scroll"><table><thead><tr><th>Run</th><th>Stage / status</th><th>Worker</th><th>Latest update</th><th></th></tr></thead><tbody>{#each displayedJobs as job}<tr class:selected={job.job_id === focusedJob?.job_id}><td><strong>{jobName(job)}</strong><small>{String(job.job_id).slice(0, 8)}</small></td><td><span class="status {text(job.status)}">{segment(job).phase === 'finalize' && job.status === 'running' ? 'Generating artifacts' : label(text(job.status))}</span><small>{isVerification(job) ? 'Verification only' : segment(job).phase === 'finalize' ? 'Post-training' : label(text(job.action, 'Training'))}</small></td><td>{workerName(job.worker_id)}</td><td>{text(latest(job, events)?.message, text(job.error, 'Awaiting an event'))}<small>{date(latest(job, events)?.timestamp ?? job.updated_at)}</small></td><td><button class="secondary small" on:click={() => { void selectJob(String(job.job_id)); }}>Inspect</button></td></tr>{/each}</tbody></table></div>{:else}<div class="quiet-empty compact"><h3>{initialized ? 'No active work right now' : 'Loading execution state…'}</h3><p>{initialized ? 'Start a verified run from the queue, or switch to Recent to inspect previous work.' : 'Connecting to the Orchestrator.'}</p></div>{/if}</section>
 
-	{#if publicationJobs.length}<section class="panel"><div class="section-heading"><div><p class="eyebrow">OUTPUTS</p><h2>Artifact transfers</h2><p>Track the handoff from worker output to a published artifact.</p></div></div><div class="transfer-grid">{#each publicationJobs as job}{@const upload = uploads[String(job.job_id)] ?? {}}<button class="transfer-card" on:click={() => openDetail('publication', jobName(job), undefined, { ...upload, job_id: job.job_id, publication_state: publicationState(job) })}><header><strong>{jobName(job)}</strong><span>{publicationState(job)}</span></header>{#if number(upload.archive_size)}<progress max={Number(upload.archive_size)} value={Number(upload.uploaded_bytes ?? 0)} aria-label="Output upload progress"></progress>{/if}<small>{bytes(upload.uploaded_bytes)} / {bytes(upload.archive_size)} <b>Inspect ↗</b></small></button>{/each}</div></section>{/if}
+	{#if publicationJobs.length}<section class="panel"><div class="section-heading"><div><h2>Artifact transfers</h2></div></div><div class="transfer-grid">{#each publicationJobs as job}{@const upload = uploads[String(job.job_id)] ?? {}}<button class="transfer-card" on:click={() => openDetail('publication', jobName(job), undefined, { ...upload, job_id: job.job_id, publication_state: publicationState(job) })}><header><strong>{jobName(job)}</strong><span>{publicationState(job)}</span></header>{#if number(upload.archive_size)}<progress max={Number(upload.archive_size)} value={Number(upload.uploaded_bytes ?? 0)} aria-label="Output upload progress"></progress>{/if}<small>{bytes(upload.uploaded_bytes)} / {bytes(upload.archive_size)} <b>Inspect ↗</b></small></button>{/each}</div></section>{/if}
 </div>
 
 <dialog bind:this={dialog} on:cancel={(event) => { event.preventDefault(); closeDetail(); }} aria-labelledby="dashboard-detail-title">
@@ -433,8 +437,6 @@
 	.dashboard-tabs button { flex:0 0 auto; display:grid; gap:.15rem; text-align:left; padding:.55rem .8rem; color:var(--muted); background:transparent; border-radius:7px; font-size:.76rem; font-weight:650; }
 	.dashboard-tabs button:hover { color:var(--ink); background:#fff; }.dashboard-tabs button.chosen { color:var(--ink); background:#fff; box-shadow:0 1px 3px #102a3518; }.dashboard-tabs small { color:inherit; font-size:.61rem; font-weight:500; }
 	.dashboard-header { display:flex; align-items:flex-start; justify-content:space-between; gap:2rem; margin:.2rem 0 1.5rem; }
-	.dashboard-header h2 { font-size:1.8rem; font-weight:650; letter-spacing:-.045em; }
-	.dashboard-header p { margin-bottom:0; font-size:.85rem; }
 	.refresh-controls { display:grid; justify-items:end; gap:.45rem; flex-shrink:0; }
 	.refresh-controls > div { display:flex; gap:.4rem; }
 	.refresh-controls > small { font-size:.68rem; color:var(--muted); }
@@ -484,4 +486,13 @@
 	@media (min-width:1600px) { .main-grid { grid-template-columns:minmax(0,1fr) 330px; }.chart-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
 	@media (max-width:1150px) { .main-grid { grid-template-columns:minmax(0,1fr); }.dashboard-aside { display:grid; grid-template-columns:1fr 1fr; gap:1rem; }.dashboard-stats { gap:.6rem; }.stat-card { padding:.9rem; }.stat-card > strong { font-size:1.9rem; } }
 	@media (max-width:650px) { .dashboard-header { flex-direction:column; gap:1rem; }.refresh-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem; }.dashboard-stats,.metric-cards,.timing-summary { grid-template-columns:repeat(2,minmax(0,1fr)); }.dashboard-aside,.main-grid.overview-grid .dashboard-aside,.chart-grid,.transfer-grid { grid-template-columns:1fr; }.panel { padding:1rem; }.dialog-body,.dialog-header { padding:1rem; }dl { grid-template-columns:1fr; gap:.3rem; }dd { margin-bottom:.4rem; } }
+
+	.dashboard-header { justify-content: end; margin: 0 0 .5rem; }
+	.refresh-controls { display: flex; flex-wrap: wrap; align-items: center; }
+	.dashboard-tabs { padding: 0; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; margin-bottom: .65rem; }
+	.dashboard-stats { gap: .5rem; margin-bottom: .5rem; }
+	.stat-card { padding: .45rem .65rem; background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; box-shadow: none; }
+	.stat-card > strong { font-size: 1.2rem; margin: .2rem 0; }
+	.runs-panel, .capacity-panel, .queue-panel { padding: .55rem 0; background: transparent; border: 0; border-top: 1px solid var(--line); border-radius: 0; box-shadow: none; }
+	.main-grid.overview-grid .dashboard-aside { align-items: start; }
 </style>

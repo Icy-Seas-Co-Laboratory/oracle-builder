@@ -24,7 +24,7 @@
 </dialog>
 
 <style>
-	.download-shelf { width: min(27rem, calc(100vw - 1.5rem)); display: grid; grid-template-columns: minmax(14rem, 22rem) auto; gap: .7rem; align-items: center; padding: .8rem 1rem; border: 1px solid var(--line, #ccd6de); border-radius: .7rem; background: var(--panel, #fff); color: inherit; box-shadow: 0 10px 28px #18232b33; }
+	.download-shelf[open] { width: min(27rem, calc(100vw - 1.5rem)); display: grid; grid-template-columns: minmax(14rem, 22rem) auto; gap: .7rem; align-items: center; padding: .8rem 1rem; border: 1px solid var(--line, #ccd6de); border-radius: .7rem; background: var(--panel, #fff); color: inherit; box-shadow: 0 10px 28px #18232b33; }
 	.download-shelf::backdrop { background: #18232b33; }
 	.download-shelf div { display: grid; gap: .2rem; min-width: 0; }
 	.download-shelf strong, .download-shelf span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

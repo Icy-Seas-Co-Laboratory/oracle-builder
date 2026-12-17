@@ -11,6 +11,8 @@ const apiMock = vi.hoisted(() => ({
 	datasets: vi.fn(),
 	queuedRuns: vi.fn(),
 	pretrainingInitializations: vi.fn(),
+	workerDeploymentProfiles: vi.fn(),
+	workerDeployments: vi.fn(),
 	moveQueuedRun: vi.fn()
 }));
 vi.mock('$lib/api', () => ({ api: apiMock }));
@@ -73,4 +75,33 @@ it('moves an unclaimed run to a selected training pool and refreshes its row', a
 	await vi.waitFor(() => expect(document.querySelector('.queue-result')?.textContent).toContain('Moved ResNet to Destination GPU'));
 	expect(getButton()?.closest('tr')?.textContent).toContain('Destination GPU');
 	expect(document.querySelector('.queue-move-form')).toBeNull();
+});
+
+it('keeps the fleet table mounted and ignores background refresh events', async () => {
+	const { publishOperationalRefresh } = await import('$lib/operational-refresh');
+	apiMock.workerPools.mockResolvedValue({ pools: [] });
+	apiMock.registeredWorkers.mockResolvedValue({ workers: [
+		{ worker_id: 'worker', name: 'Example worker', state: 'idle', last_seen_at: new Date().toISOString() }
+	] });
+	apiMock.workerLeases.mockResolvedValue({ leases: [] });
+	apiMock.modelDefinitions.mockResolvedValue({ definitions: [] });
+	apiMock.datasets.mockResolvedValue({ datasets: [] });
+	apiMock.queuedRuns.mockResolvedValue({ queued_runs: [] });
+	apiMock.workerDeploymentProfiles.mockResolvedValue({ profiles: [] });
+	apiMock.workerDeployments.mockResolvedValue({ deployments: [] });
+	mounted.push(mount(WorkerFleetView, { target: document.body, props: { mode: 'workers' } }));
+	await vi.waitFor(() => expect(document.querySelector('.fleet-table')).toBeTruthy());
+	const table = document.querySelector('.fleet-table');
+	publishOperationalRefresh('poll');
+	await tick();
+	expect(apiMock.registeredWorkers).toHaveBeenCalledTimes(1);
+	let finish!: (value: { workers: unknown[] }) => void;
+	apiMock.registeredWorkers.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+	publishOperationalRefresh('manual');
+	await tick();
+	expect(apiMock.registeredWorkers).toHaveBeenCalledTimes(2);
+	expect(document.querySelector('.fleet-table')).toBe(table);
+	expect(document.body.textContent).not.toContain('Loading worker fleet');
+	finish({ workers: [] });
+	await tick();
 });

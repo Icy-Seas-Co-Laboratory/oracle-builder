@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import hashlib
 from itertools import zip_longest
@@ -258,6 +259,21 @@ def fit_posthoc_from_caches(
         calibration_rows=accumulator.calibration_rows(),
         evaluation_context={"split": "test", "head": "posthoc"},
     )
+    # Persist predictions from the chosen head on the tuning split separately
+    # from the held-out evaluation summary and its test predictions.
+    validation_records = open_embedding_cache(validation_path).iter_records()
+    validation_output = output / "evaluation" / "validation_sample_metrics.csv"
+    with validation_output.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(("sample_id", "split", "y_true", "y_pred", "confidence"))
+        for record, target, probabilities_row in zip(
+            validation_records, val_y, validation_probabilities, strict=True,
+        ):
+            predicted = int(np.argmax(probabilities_row))
+            writer.writerow((
+                record.get("sample_id") or record.get("item_id") or record.get("uuid"),
+                "validation", int(target), predicted, float(probabilities_row[predicted]),
+            ))
     report = {
         "status": "complete",
         "estimator": settings["estimator"],

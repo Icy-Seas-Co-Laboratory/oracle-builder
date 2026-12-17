@@ -766,7 +766,7 @@ def test_catalog_reindex_backfills_metadata_with_provenance_without_writing_arti
     (root / "config").mkdir(exist_ok=True)
     (root / "config" / "resolved.json").write_text(json.dumps({"training": {"epochs": 12}, "data": {"num_classes": 4}}))
     (root / "metrics").mkdir(exist_ok=True)
-    (root / "metrics" / "history.csv").write_text("epoch,val_loss,val_accuracy\n0,1.0,0.5\n11,0.2,0.9\n")
+    (root / "metrics" / "history.csv").write_text("epoch,val_loss,val_accuracy,macro_f1\n0,1.0,0.5,0.6\n11,0.2,0.9,0.8\n")
     (root / "model").mkdir(exist_ok=True)
     (root / "model" / "model_summary.txt").write_text("Total params: 1,234\nTrainable params: 1,200\n")
 
@@ -778,7 +778,8 @@ def test_catalog_reindex_backfills_metadata_with_provenance_without_writing_arti
     assert facts["parameter_count"] == 1234
     assert facts["accuracy"] == 0.9
     assert facts["field_sources"]["epochs"] == {"source": "resolved_config", "status": "recorded"}
-    assert facts["field_sources"]["accuracy"] == {"source": "training_history", "status": "inferred"}
+    assert facts["field_sources"]["accuracy"] == {"source": "training_history", "status": "inferred", "split": "validation"}
+    assert facts["field_sources"]["macro_f1"] == {"source": "training_history", "status": "inferred", "split": "train"}
     with TestClient(create_app(orchestrator)) as client:
         response = client.post("/v1/artifacts/catalog:reindex", json={"artifact_ids": [artifact["artifact_id"], "not-a-real-artifact"]})
         assert response.status_code == 200

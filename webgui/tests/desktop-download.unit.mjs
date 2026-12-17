@@ -227,4 +227,8 @@ test('only same-origin archive routes are eligible for desktop interception', ()
 	assert.equal(download.isArchiveDownload('/api/v1/artifacts/a:download?token=bad', 'http://oracle.localhost:9999'), false);
 	assert.equal(download.isArchiveDownload('http://attacker.invalid/api/v1/artifacts/a:download', 'http://oracle.localhost:9999'), false);
 	assert.equal(download.isArchiveDownload('/api/v1/artifacts/a/evidence.png', 'http://oracle.localhost:9999'), false);
+	assert.equal(download.isArchiveDownload('/api/v1/artifacts/a/evidence/rois.sqlite?item_id=one&item_id=two', 'http://oracle.localhost:9999'), true);
+	assert.equal(download.isArchiveDownload('/api/v1/artifacts/a/evidence/rois.sqlite?item_id=one&split=validation', 'http://oracle.localhost:9999'), true);
+	assert.equal(download.isArchiveDownload('/api/v1/artifacts/a/evidence/rois.sqlite?item_id=one&split=train', 'http://oracle.localhost:9999'), false);
+	assert.equal(download.isArchiveDownload('/api/v1/artifacts/a/evidence/rois.sqlite?item_id=one&token=unexpected', 'http://oracle.localhost:9999'), false);
 });
