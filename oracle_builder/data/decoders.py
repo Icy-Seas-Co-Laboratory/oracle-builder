@@ -105,7 +105,7 @@ def prepare_classification_input(
             plane = plane > 0
         elif np.any((plane < 0) | (plane > 1)):
             raise ValueError("gradient must be normalized to [0, 1]")
-        geometry_channels[role] = Image.fromarray(plane.astype("float32"))
+        geometry_channels[role] = Image.fromarray(plane.astype("uint8" if is_binary else "float32"))
     image = _array_to_pil(raw, channel_mode)
 
     def resize(size):
@@ -171,8 +171,9 @@ def prepare_classification_input(
             max(1, int(round(source_w * scale))),
             max(1, int(round(source_h * scale))),
         )
-        image = image.resize(resized, interpolation)
-        resize(resized)
+        if image.size != resized:
+            image = image.resize(resized, interpolation)
+            resize(resized)
         if mode in {"fill_crop", "center_crop"}:
             anchor = "center" if mode == "center_crop" else settings.get("crop_anchor", "center")
             left, top = _anchored_offset(

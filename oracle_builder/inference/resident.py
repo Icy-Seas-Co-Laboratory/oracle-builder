@@ -104,6 +104,7 @@ class _PredictionLane:
         max_wait_ms: int,
         queue_capacity: int,
         postprocess_workers: int | None = None,
+        request_capacity: int | None = None,
     ):
         self.bundle = bundle
         self.task = str(bundle.model_reference.task)
@@ -113,9 +114,10 @@ class _PredictionLane:
             maxsize=max(1, int(queue_capacity))
         )
         self._postprocess_workers = postprocess_workers
+        self._request_capacity = request_capacity if request_capacity is not None else postprocess_workers
         self._admission = (
-            threading.BoundedSemaphore(postprocess_workers)
-            if postprocess_workers is not None
+            threading.BoundedSemaphore(self._request_capacity)
+            if self._request_capacity is not None
             else None
         )
         self._postprocess = (
@@ -126,7 +128,7 @@ class _PredictionLane:
         self._prepare = self._gpu = None
         if self._postprocess is not None and callable(getattr(bundle, "prepare_classification_batch", None)):
             self._prepare = ThreadPoolExecutor(
-                min(2, postprocess_workers), thread_name_prefix="oracle-resident-prepare",
+                1, thread_name_prefix="oracle-resident-prepare",
             )
             self._gpu = ThreadPoolExecutor(1, thread_name_prefix="oracle-resident-gpu")
         self._submission_lock = threading.Lock()
@@ -224,7 +226,9 @@ class _PredictionLane:
             stats = dict(self._stats)
         batches = max(int(stats["batches"]), 1)
         return {
-            "request_capacity": self._postprocess_workers or 1,
+            "request_capacity": self._request_capacity or 1,
+            "preparation_workers": int(self._prepare is not None),
+            "gpu_workers": int(self._gpu is not None),
             "postprocess_workers": self._postprocess_workers if self._postprocess else 0,
             "mode": "classification_microbatch" if self.classification_batched else "segmentation_item",
             "max_batch_size": self.max_batch_size if self.classification_batched else 1,
@@ -465,6 +469,7 @@ class ResidentInferenceRuntime:
         classification_max_wait_ms: int = 8,
         queue_capacity: int = 1024,
         postprocess_workers: int | None = None,
+        request_capacity: int | None = None,
         loader: Callable[[Path], InferenceBundle] | None = None,
         validator: Callable[[str | Path], dict[str, Any]] | None = None,
         batch_profile: ResidentBatchProfile | None = None,
@@ -479,6 +484,9 @@ class ResidentInferenceRuntime:
         self.postprocess_workers = postprocess_workers
         if postprocess_workers is not None and postprocess_workers < 1:
             raise ValueError("postprocess_workers must be positive")
+        self.request_capacity = request_capacity
+        if request_capacity is not None and request_capacity < 1:
+            raise ValueError("request_capacity must be positive")
         self._loader = loader or _load_bundle
         self._validator = validator or validate_run_artifact
         self._batch_profile = batch_profile
@@ -606,6 +614,7 @@ class ResidentInferenceRuntime:
                 max_wait_ms=self.classification_max_wait_ms,
                 queue_capacity=self.queue_capacity,
                 postprocess_workers=self.postprocess_workers,
+                request_capacity=self.request_capacity,
             )
         except Exception as exc:
             with self._changed:

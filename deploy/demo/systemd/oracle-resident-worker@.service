@@ -1,0 +1,15 @@
+[Unit]
+Description=Oracle Builder resident GPU worker %i
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/oracle-builder/worker-runtime
+EnvironmentFile=%h/.config/oracle-builder/resident/%i.env
+EnvironmentFile=-%h/.local/share/oracle-builder/state/bootstrap.env
+ExecStart=%h/.local/share/oracle-builder/worker-cuda oracle-worker --orchestrator-url ${ORACLE_RESIDENT_ORCHESTRATOR_URL} --pool-id ${ORACLE_RESIDENT_POOL_ID} --name ${ORACLE_RESIDENT_WORKER_NAME} --credentials-file ${ORACLE_RESIDENT_CREDENTIALS_FILE} --scratch-root ${ORACLE_RESIDENT_SCRATCH_ROOT} --executor infer $ORACLE_RESIDENT_EXTRA_EXECUTORS --capability gpu_ids=${CUDA_VISIBLE_DEVICES} --capability cpu_capacity=${ORACLE_RESIDENT_CPU_CAPACITY}
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+
+[Install]
+WantedBy=default.target

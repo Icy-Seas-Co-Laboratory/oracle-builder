@@ -701,6 +701,8 @@ class InferenceBundle:
                 "warmup": [],
             }
             return self.runtime_diagnostics
+        if self.evidence_index is not None:
+            self.evidence_index.warm_search()
         warmup: list[dict[str, Any]] = []
         for requested_size in dict.fromkeys(max(1, int(value)) for value in batch_sizes):
             candidate = requested_size

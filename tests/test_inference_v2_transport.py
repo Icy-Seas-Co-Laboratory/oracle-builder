@@ -216,7 +216,10 @@ def test_v2_image_output_preserves_evidence_identity_units_and_logits():
             "embedding_normalized": True,
             "evidence": {
                 "schema_version": "1.0.0",
-                "knn": {"k_used": 1, "neighbors": [{"uuid": "neighbor-1", "label": 0, "similarity": 0.8}]},
+                "knn": {
+                    "algorithm": "faiss_hnsw_cosine_v1", "approximate": True, "k_used": 1,
+                    "neighbors": [{"uuid": "neighbor-1", "label": 0, "similarity": 0.8}],
+                },
                 "prototype": {"similarities": {"0": 0.9, "1": 0.1}},
             },
         },
@@ -237,6 +240,12 @@ def test_v2_image_output_preserves_evidence_identity_units_and_logits():
     assert output["embedding"]["normalized"] is True
     assert output["knn"]["metric"] == "cosine_similarity"
     assert output["knn"]["source_artifact_id"] == reference.artifact_id
+    assert output["knn"]["algorithm"] == "faiss_hnsw_cosine_v1"
+    assert output["knn"]["approximate"] is True
+    packed = decode_v2_inference_result_set(
+        encode_v2_inference_result_set(projected, evidence_format="packed_f32_v1")
+    )["results"][0]["output"]
+    assert packed["knn"] == output["knn"]
     assert output["prototype_similarity"]["similarities"]["0"] == 0.9
     assert output["prototype_similarity"]["source_artifact_id"] == reference.artifact_id
     assert output["diagnostics"]["class_logits"] == [2.0, -0.2]

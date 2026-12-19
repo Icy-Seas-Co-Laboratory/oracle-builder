@@ -10,13 +10,13 @@ from oracle_data_contracts.artifacts import ArtifactRef
 from oracle_data_contracts.work_units import WorkUnit
 
 
-def _unit(*, action: str = "train", legacy: bool = False) -> dict:
+def _unit(*, action: str = "train", legacy: bool = False, resources: dict | None = None) -> dict:
     unit_id = str(uuid.uuid4())
     input_ref = ArtifactRef("legacy_file", "a" * 64) if legacy else ArtifactRef("dataset", "a" * 64)
     return WorkUnit(
         work_unit_id=unit_id, attempt_id=str(uuid.uuid4()), specification_id=str(uuid.uuid4()),
         action=action, inputs={"input": input_ref}, configuration=None,
-        staging=ArtifactRef("staging", unit_id, revision=str(uuid.uuid4())), resources={"cpu_count": 1},
+        staging=ArtifactRef("staging", unit_id, revision=str(uuid.uuid4())), resources=resources or {"cpu_count": 1},
     ).to_dict()
 
 
@@ -129,6 +129,45 @@ def test_two_workers_cannot_concurrently_claim_one_work_unit(tmp_path):
         claims = list(executor.map(claim, (first, second)))
     assert sum(claim is not None for claim in claims) == 1
     assert len([lease for lease in orch.worker_leases() if lease["status"] == "active"]) == 1
+
+
+def test_verified_physical_gpu_leases_exclude_conventional_workers(tmp_path):
+    orch = Orchestrator(tmp_path / "control.sqlite", workspace_root=tmp_path)
+    pool = orch.create_worker_pool(name="GPU", allowed_actions=["train"])
+    gpu = "GPU-01234567-89ab-cdef-0123-456789abcdef"
+    capabilities = {"actions": ["train"], "cpu_capacity": 1, "gpu_ids": [gpu]}
+    first = orch.register_worker(pool_id=pool["pool_id"], name="one", registration_token=pool["registration_token"], capabilities=capabilities)
+    second = orch.register_worker(pool_id=pool["pool_id"], name="two", registration_token=pool["registration_token"], capabilities=capabilities)
+    resources = {"cpu_count": 1, "gpu_count": 1, "gpu_ids": [gpu]}
+    orch.enqueue_work_unit_for_pool(pool_id=pool["pool_id"], work_unit=_unit(resources=resources))
+    orch.enqueue_work_unit_for_pool(pool_id=pool["pool_id"], work_unit=_unit(resources=resources))
+
+    assert orch.acquire_next_worker_lease(worker_id=first["worker_id"], worker_token=first["worker_token"])
+    assert orch.acquire_next_worker_lease(worker_id=second["worker_id"], worker_token=second["worker_token"]) is None
+
+
+def test_verified_gpu_resident_workers_share_only_the_declared_slot_count(tmp_path):
+    orch = Orchestrator(tmp_path / "control.sqlite", workspace_root=tmp_path)
+    pool = orch.create_worker_pool(name="Resident GPU", allowed_actions=["infer"])
+    gpu = "GPU-01234567-89ab-cdef-0123-456789abcdef"
+    capabilities = {
+        "actions": ["infer"], "cpu_capacity": 1, "gpu_ids": [gpu],
+        "resident_inference_v1": True, "resident_gpu_slots": 2,
+    }
+    workers = [
+        orch.register_worker(pool_id=pool["pool_id"], name=f"resident-{index}", registration_token=pool["registration_token"], capabilities=capabilities)
+        for index in range(3)
+    ]
+    resources = {"cpu_count": 1, "gpu_count": 1, "gpu_ids": [gpu]}
+    jobs = [orch.enqueue_work_unit_for_pool(pool_id=pool["pool_id"], work_unit=_unit(action="infer", resources=resources)) for _ in workers]
+    with orch._connection() as db:
+        for job in jobs:
+            db.execute("UPDATE jobs SET parameters_json=? WHERE job_id=?", ('{"resident_inference":true}', job["job_id"]))
+
+    assert orch.acquire_next_worker_lease(worker_id=workers[0]["worker_id"], worker_token=workers[0]["worker_token"])
+    assert orch.acquire_next_worker_lease(worker_id=workers[1]["worker_id"], worker_token=workers[1]["worker_token"])
+    assert orch.acquire_next_worker_lease(worker_id=workers[2]["worker_id"], worker_token=workers[2]["worker_token"]) is None
+    assert len([lease for lease in orch.worker_leases() if lease["status"] == "active"]) == 2
 
 
 def test_pull_jobs_are_not_reconciled_as_legacy_http_push_jobs(tmp_path):

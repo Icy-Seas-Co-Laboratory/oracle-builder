@@ -141,6 +141,59 @@ def test_resident_prepares_next_batch_while_gpu_is_busy():
         lane.close()
 
 
+def test_one_evidence_thread_keeps_all_eight_request_credits():
+    artifact_id, run_id, fingerprint = _identity()
+    all_forwarded = threading.Event()
+    finishing = threading.Event()
+    release = threading.Event()
+    forwards = 0
+    evidence_threads = set()
+
+    class PreparedBundle(_FakeBundle):
+        can_split_classification_batch = True
+
+        def prepare_classification_batch(self, items):
+            def forward():
+                nonlocal forwards
+                forwards += 1
+                if forwards == 8:
+                    all_forwarded.set()
+
+                def finish():
+                    evidence_threads.add(threading.get_ident())
+                    finishing.set()
+                    assert release.wait(timeout=5)
+                    return self.predict_batch(items)
+
+                return finish
+
+            return forward
+
+    bundle = PreparedBundle(artifact_id=artifact_id, run_id=run_id, fingerprint=fingerprint)
+    lane = _PredictionLane(
+        bundle, max_batch_size=1, max_wait_ms=0, queue_capacity=8, postprocess_workers=1,
+        request_capacity=8,
+    )
+    items = [InferenceItem.from_array(np.ones((2, 2), dtype="uint8")) for _ in range(9)]
+    try:
+        with ThreadPoolExecutor(8) as callers:
+            futures = [callers.submit(lane.submit, [item]) for item in items[:8]]
+            try:
+                assert all_forwarded.wait(timeout=5)
+                assert finishing.wait(timeout=5)
+                assert lane.diagnostics()["request_capacity"] == 8
+                assert lane.diagnostics()["postprocess_workers"] == 1
+                with pytest.raises(ResidentRuntimeCapacityError):
+                    lane.submit([items[8]])
+            finally:
+                release.set()
+            for future, item in zip(futures, items[:8], strict=True):
+                assert future.result(timeout=5).results[0].item_id == item.item_id
+            assert len(evidence_threads) == 1
+    finally:
+        lane.close()
+
+
 def test_resident_lane_overlaps_gpu_and_eight_cpu_batches():
     artifact_id, run_id, fingerprint = _identity()
     release = threading.Event()
@@ -481,8 +534,9 @@ def test_worker_reloads_on_same_session_with_fresh_runtime_directory(tmp_path, m
         def send(self, value):
             events.append(json.loads(value)["type"])
 
-    def start(root, _path, ref, _token, _gpu, batch_cache, batch_capacity):
+    def start(root, _path, ref, _token, _gpu, batch_cache, batch_capacity, **kwargs):
         assert batch_capacity == 1
+        assert kwargs["resident_environment"]["ORACLE_RESIDENT_BATCH_CAPACITY"] == "1"
         assert batch_cache == tmp_path / "resident-batch-profiles"
         assert batch_capacity == 1
         assert root.is_dir() and all(not path.exists() for path in roots)

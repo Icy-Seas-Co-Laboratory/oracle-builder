@@ -284,3 +284,19 @@ def test_resident_requests_use_two_gpu_leases_and_yield_to_batch(tmp_path):
         gpu = gpu_workers[0]
         claimed = orch.acquire_next_worker_lease(worker_id=gpu["worker_id"], worker_token=gpu["worker_token"])
         assert claimed["job_id"] == run["inference_run_id"]
+
+
+def test_pool_capacity_can_expand_without_rotating_registration_credentials(tmp_path):
+    orch, _, _ = _ready_orchestrator(tmp_path)
+    pool = orch.create_worker_pool(name="GPU", allowed_actions=["infer"], max_workers=1)
+    target = pool["pool_id"]
+    secret = pool["registration_token"]
+    orch.register_worker(pool_id=target, name="gpu-slot-0", registration_token=secret)
+    with TestClient(create_app(orch)) as client:
+        route = f"/v1/worker-pools/{target}/capacity"
+        response = client.post(route, json={"max_workers": 2})
+        assert response.status_code == 200, response.text
+        assert response.json() == {"pool_id": target, "max_workers": 2, "registered_workers": 1}
+        orch.register_worker(pool_id=target, name="gpu-slot-1", registration_token=secret)
+        assert client.post(route, json={"max_workers": 1}).status_code == 422
+        assert client.post(route, json={"max_workers": True}).status_code == 422

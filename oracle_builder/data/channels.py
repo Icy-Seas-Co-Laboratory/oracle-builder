@@ -95,7 +95,7 @@ def derive_channels_numpy(
         values["foreground_mask"] = mask
         if "foreground_distance" in requested:
             values["foreground_distance"] = _foreground_distance_numpy(mask, opts)
-    return np.stack([values[name] for name in names], axis=-1).astype("float32")
+    return np.stack([values[name] for name in names], axis=-1).astype("float32", copy=False)
 
 
 def _blur_numpy(image: np.ndarray, sigma: float) -> np.ndarray:
@@ -131,8 +131,11 @@ def _foreground_distance_numpy(mask: np.ndarray, opts: dict[str, Any]) -> np.nda
 
 
 def _positive_feature(value: np.ndarray) -> np.ndarray:
-    scale = float(np.percentile(np.abs(value), 99.0)) if value.size else 0.0
-    return np.zeros_like(value, dtype="float32") if scale <= 1e-12 else np.clip(np.abs(value) / scale, 0, 1).astype("float32")
+    absolute = np.abs(value)
+    scale = float(np.percentile(absolute, 99.0)) if absolute.size else 0.0
+    if scale <= 1e-12:
+        return np.zeros_like(value, dtype="float32")
+    return np.clip(absolute / scale, 0, 1).astype("float32", copy=False)
 
 
 def _signed_feature(value: np.ndarray) -> np.ndarray:

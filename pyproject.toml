@@ -11,6 +11,7 @@ dependencies = [
   "tensorflow",
   "keras",
   "numpy",
+  "faiss-cpu>=1.12,<1.13",
   "pandas",
   "uvicorn>=0.30,<1",
   "httpx>=0.27",
@@ -32,6 +33,7 @@ dependencies = [
 oracle-worker = "oracle_builder.worker.cli:main"
 oracle-orchestrator = "oracle_builder.orchestration.cli:main"
 oracle-inference-runtime = "oracle_builder.inference.server_v2:main"
+oracle-inference-assay = "oracle_builder.inference.assay:main"
 oracle = "oracle_builder.orchestration.client_cli:main"
 oracle-mcp = "oracle_builder.mcp.server:main"
 oracle-desktop-runtime = "oracle_builder.desktop.runtime:main"

@@ -2291,6 +2291,23 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 pool.pop("registration_token_sha256", None)
         return [pool for pool in result if pool is not None]
 
+    def set_worker_pool_capacity(self, pool_id: str, *, max_workers: int) -> dict[str, Any]:
+        if type(max_workers) is not int or max_workers < 1:
+            raise ValueError("max_workers must be a positive integer")
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            pool = db.execute("SELECT pool_id FROM worker_pools WHERE pool_id=?", (pool_id,)).fetchone()
+            if pool is None:
+                raise KeyError(pool_id)
+            registered = db.execute(
+                "SELECT count(*) FROM registered_workers WHERE pool_id=?", (pool_id,)
+            ).fetchone()[0]
+            if max_workers < registered:
+                raise ValueError("max_workers cannot be below the number of registered workers")
+            db.execute("UPDATE worker_pools SET max_workers=?,updated_at=? WHERE pool_id=?",
+                       (max_workers, _now(), pool_id))
+        return {"pool_id": pool_id, "max_workers": max_workers, "registered_workers": registered}
+
     def set_worker_pool_admission(self, pool_id: str, *, accepting_work: bool) -> dict[str, Any]:
         return self._set_fleet_admission("worker_pools", "pool_id", pool_id, accepting_work)
 
@@ -2595,6 +2612,19 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
     ) -> dict[str, Any]:
         now, expires_at = _now(), self._lease_expiry(ttl_seconds)
         self._expire_worker_leases_in_connection(db, now)
+        if job_id is not None:
+            job_resources = db.execute(
+                "SELECT parameters_json,resources_json FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if job_resources is None:
+                raise KeyError("Lease job was not found")
+            parameters = json.loads(job_resources["parameters_json"] or "{}")
+            resources = json.loads(job_resources["resources_json"] or "{}")
+            if not self._physical_gpu_lease_admissible_in_connection(
+                db, worker=worker, resources=resources,
+                resident=parameters.get("resident_inference") is True,
+            ):
+                raise ValueError("Physical GPU is reserved by an incompatible active lease")
         lease_id, lease_token = str(uuid.uuid4()), secrets.token_urlsafe(32)
         try:
             db.execute(
@@ -2728,7 +2758,7 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
                 self._invalidate_changed_verifications_in_connection(db, worker)
             allowed = set(json.loads(db.execute("SELECT allowed_actions_json FROM worker_pools WHERE pool_id=?", (worker["pool_id"],)).fetchone()[0]))
             now = _now()
-            rows = db.execute("""SELECT job_id,action,work_unit_json,storage_retry_at FROM jobs
+            rows = db.execute("""SELECT job_id,action,parameters_json,resources_json,work_unit_json,storage_retry_at FROM jobs
                 WHERE status='queued' AND worker_pool_id=? AND work_unit_json IS NOT NULL
                   AND (storage_retry_at IS NULL OR (storage_retry_at<=? AND ?=1))
                 ORDER BY submitted_at""", (worker["pool_id"], now, storage_ready)).fetchall()
@@ -2736,6 +2766,11 @@ class Orchestrator(WorkerControlMixin, SequentialExecutionMixin, InferenceShardi
             candidate = None
             for row in rows if storage_ready is not False else ():
                 if row["action"] not in allowed or not self._worker_can_execute_unit(worker, json.loads(row["work_unit_json"])):
+                    continue
+                if not self._physical_gpu_lease_admissible_in_connection(
+                    db, worker=worker, resources=json.loads(row["resources_json"] or "{}"),
+                    resident=json.loads(row["parameters_json"] or "{}").get("resident_inference") is True,
+                ):
                     continue
                 if row["storage_retry_at"] is not None:
                     if server_storage_ready is None:

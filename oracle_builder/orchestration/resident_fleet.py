@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from itertools import count
@@ -25,6 +26,13 @@ _SCHEDULER_TICK_SECONDS = 0.25
 _LOAD_FAILURE_COOLDOWN_SECONDS = 15
 _RESPONSE_DEADLINE_SECONDS = 115
 _WORKER_REPLY_DEADLINE_SECONDS = 125
+_MAX_RESIDENT_GPU_SLOTS = 16
+# CUDA device ordinals are useful to an individual process but cannot identify
+# a physical device across independently registered workers.  Only a canonical
+# NVIDIA UUID is therefore allowed to opt in to sharing a resident GPU.
+_NVIDIA_GPU_UUID = re.compile(
+    r"^GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+)
 
 
 class _ReleasedBeforeDispatch(RuntimeError):
@@ -55,12 +63,15 @@ class ResidentSlot:
     loading_key: tuple[str, str] | None = None
     busy: bool = False
     batch_capacity: int = 1
+    requested_batch_capacity: int = 1
     outstanding: int = 0
     active_action: str | None = None
     supports_reload: bool = False
     idle_since: float = 0.0
     warm_seconds: float = 0.0
     requests: asyncio.Queue[ResidentRequest | None] = field(default_factory=lambda: asyncio.Queue(maxsize=RESIDENT_MAX_BATCHES))
+    # Append-only to preserve the slot's historic positional constructor.
+    gpu_slots: int = 1
 
 
 class ResidentFleet:
@@ -72,6 +83,41 @@ class ResidentFleet:
         self._warm_times: OrderedDict[tuple[str, tuple[str, str]], float] = OrderedDict()
         self._retire_until = 0.0
         self._failed_until: OrderedDict[tuple[str, tuple[str, str]], float] = OrderedDict()
+
+    def admits_worker(self, *, worker_id: str, gpu_id: str, gpu_slots: int) -> bool:
+        """Whether a connection can occupy its declared physical GPU slot.
+
+        A numeric CUDA ordinal (or a malformed UUID) cannot safely be compared
+        between worker registrations, so it is deliberately limited to the
+        legacy one-resident-worker behavior.  Shared GPU residency requires all
+        participating workers to advertise the same canonical UUID and limit.
+        """
+        if worker_id in self.slots:
+            return False
+        peers = [slot for slot in self.slots.values() if slot.gpu_id == gpu_id]
+        if not peers:
+            return True
+        if not _NVIDIA_GPU_UUID.fullmatch(gpu_id):
+            return False
+        return (
+            gpu_slots > 1
+            and all(slot.gpu_slots == gpu_slots for slot in peers)
+            and len(peers) < gpu_slots
+        )
+
+    def max_concurrent_batches(self, key: tuple[str, str] | None = None) -> int:
+        """Best known concurrent request capacity across admitted residents.
+
+        A loaded resident reports its calibrated capacity.  Until a resident
+        has warmed a model, use its bounded profile request as a conservative
+        planning value.  The public warm response labels this separately from
+        the single-runtime ``max_concurrent_batches`` field.
+        """
+        return sum(
+            slot.batch_capacity if key is not None and slot.model_key == key
+            else slot.requested_batch_capacity
+            for slot in self.slots.values()
+        )
 
     def record_model(self, slot: ResidentSlot) -> None:
         if slot.model_key is not None:
@@ -113,15 +159,25 @@ class ResidentFleet:
             return False
         compatible = [slot for slot in self.slots.values() if self._compatible(slot, key, now)]
         idle = [slot for slot in compatible if not slot.busy and slot.requests.empty()]
-        warm = next((slot for slot in idle if slot.model_key == key), None)
+        warm_slots = [slot for slot in idle if slot.model_key == key]
+        warm = min(
+            warm_slots,
+            key=lambda item: (item.outstanding, item.requests.qsize(), item.worker_id),
+            default=None,
+        )
         cold = [slot for slot in idle if slot.model_key is None]
         loading = any(slot.loading_key == key for slot in self.slots.values())
-        lookahead = next((
+        lookahead_slots = [
             slot for slot in compatible
             if slot.busy and request.action == slot.active_action == "predict"
             and slot.model_key == key and slot.loading_key is None
             and 0 < slot.outstanding < slot.batch_capacity
-        ), None)
+        ]
+        lookahead = min(
+            lookahead_slots,
+            key=lambda item: (item.outstanding, item.requests.qsize(), item.worker_id),
+            default=None,
+        )
         if (warm is not None or lookahead is not None) and self.switch_due(now, key):
             return False
         if warm is not None:
@@ -254,11 +310,32 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
         except (PermissionError, KeyError, ValueError):
             await websocket.close(code=1008)
             return
-        if (gpu_id is None or worker["state"] != "idle" or worker_id in fleet.slots
-                or any(other.gpu_id == gpu_id for other in fleet.slots.values() if gpu_id.startswith("GPU-"))):
+        capabilities = worker.get("capabilities") or {}
+        advertised_slots = capabilities.get("resident_gpu_slots", 1)
+        if (type(advertised_slots) is not int or not 1 <= advertised_slots <= _MAX_RESIDENT_GPU_SLOTS):
             await websocket.close(code=1008)
             return
-        slot = ResidentSlot(worker_id, gpu_id)
+        if (advertised_slots > 1 and (gpu_id is None or not _NVIDIA_GPU_UUID.fullmatch(gpu_id))):
+            await websocket.close(code=1008)
+            return
+        if (gpu_id is None or worker["state"] != "idle"
+                or not fleet.admits_worker(worker_id=worker_id, gpu_id=gpu_id, gpu_slots=advertised_slots)):
+            await websocket.close(code=1008)
+            return
+        cpu_capacity = capabilities.get("cpu_capacity")
+        cpu_batches = (
+            min(cpu_capacity, RESIDENT_MAX_BATCHES)
+            if type(cpu_capacity) is int and cpu_capacity > 0 else 1
+        )
+        requested_batches = capabilities.get("resident_batch_capacity", cpu_batches)
+        if type(requested_batches) is not int or requested_batches < 1:
+            await websocket.close(code=1008)
+            return
+        allocated_batches = min(requested_batches, cpu_batches, RESIDENT_MAX_BATCHES)
+        slot = ResidentSlot(
+            worker_id, gpu_id, gpu_slots=advertised_slots,
+            requested_batch_capacity=allocated_batches,
+        )
         # Insertion precedes the first await to fence duplicate connections.
         fleet.slots[worker_id] = slot
         lease = None
@@ -266,11 +343,6 @@ def register_resident_workers(app: FastAPI, orchestrator) -> ResidentFleet:
         pending = None
         staged: deque[ResidentRequest] = deque()
         reserved: ResidentRequest | None = None
-        cpu_capacity = (worker.get("capabilities") or {}).get("cpu_capacity")
-        allocated_batches = (
-            min(cpu_capacity, RESIDENT_MAX_BATCHES)
-            if type(cpu_capacity) is int and cpu_capacity > 0 else 1
-        )
         failed = False
         connected = False
         idle_deadline = None

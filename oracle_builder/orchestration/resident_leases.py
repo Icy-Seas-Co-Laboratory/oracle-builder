@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 
 from oracle_data_contracts.artifacts import ArtifactRef
 from oracle_data_contracts.work_units import WorkUnit
+
+
+_NVIDIA_GPU_UUID = re.compile(
+    r"^GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+)
 
 
 def _now() -> str:
@@ -24,7 +30,67 @@ def resident_gpu(worker: dict) -> str | None:
     return None
 
 
+def _physical_gpu_ids(capabilities: dict, resources: dict | None) -> set[str]:
+    """Return only GPU identities safe to compare across registrations."""
+    advertised = capabilities.get("gpu_ids")
+    if not isinstance(advertised, list):
+        return set()
+    available = {str(item) for item in advertised if isinstance(item, str) and _NVIDIA_GPU_UUID.fullmatch(item)}
+    requested = (resources or {}).get("gpu_ids")
+    if isinstance(requested, list):
+        return available & {str(item) for item in requested}
+    # Without an explicit allocation, a worker advertising several devices
+    # does not identify which one a conventional job will use.
+    return available if len(available) == 1 else set()
+
+
+def _resident_slots(capabilities: dict) -> int:
+    value = capabilities.get("resident_gpu_slots", 1)
+    return value if type(value) is int and value > 0 else 1
+
+
 class ResidentLeaseMixin:
+    def _physical_gpu_lease_admissible_in_connection(
+        self, db, *, worker, resources: dict | None, resident: bool,
+    ) -> bool:
+        """Fence incompatible leases sharing a verifiable physical GPU.
+
+        Unverifiable ordinals intentionally retain historic per-worker lease
+        behavior. Resident slots may share only an explicitly opted-in UUID
+        allocation with the same declared limit; conventional work stays
+        exclusive against every resident and conventional peer on that UUID.
+        """
+        capabilities = json.loads(worker["capabilities_json"])
+        candidate_ids = _physical_gpu_ids(capabilities, resources)
+        if not candidate_ids:
+            return True
+        candidate_slots = _resident_slots(capabilities)
+        rows = db.execute(
+            """SELECT w.capabilities_json,j.parameters_json,j.resources_json
+               FROM worker_leases l
+               JOIN registered_workers w ON w.worker_id=l.worker_id
+               LEFT JOIN jobs j ON j.job_id=l.job_id
+               WHERE l.status='active'"""
+        ).fetchall()
+        peers = {gpu_id: 0 for gpu_id in candidate_ids}
+        for row in rows:
+            if row["capabilities_json"] is None or row["resources_json"] is None:
+                continue
+            active_capabilities = json.loads(row["capabilities_json"])
+            active_resources = json.loads(row["resources_json"])
+            shared = candidate_ids & _physical_gpu_ids(active_capabilities, active_resources)
+            if not shared:
+                continue
+            parameters = json.loads(row["parameters_json"] or "{}")
+            active_resident = parameters.get("resident_inference") is True
+            if not resident or not active_resident:
+                return False
+            if candidate_slots <= 1 or _resident_slots(active_capabilities) != candidate_slots:
+                return False
+            for gpu_id in shared:
+                peers[gpu_id] += 1
+        return all(count < candidate_slots for count in peers.values())
+
     def resident_should_yield(self, worker_id: str) -> bool:
         """Check whether a compatible batch job should get the next turn."""
         with self._connection() as db:

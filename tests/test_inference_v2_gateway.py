@@ -465,6 +465,68 @@ def test_resident_load_failure_prefers_another_worker_for_the_same_artifact():
     asyncio.run(check())
 
 
+def test_resident_shared_gpu_admission_requires_a_real_uuid_and_matching_limit():
+    fleet = resident_fleet.ResidentFleet()
+    gpu = "GPU-01234567-89ab-cdef-0123-456789abcdef"
+
+    assert fleet.admits_worker(worker_id="first", gpu_id=gpu, gpu_slots=2)
+    fleet.slots["first"] = resident_fleet.ResidentSlot("first", gpu, gpu_slots=2)
+    assert fleet.admits_worker(worker_id="second", gpu_id=gpu, gpu_slots=2)
+    assert not fleet.admits_worker(worker_id="mismatch", gpu_id=gpu, gpu_slots=3)
+    fleet.slots["second"] = resident_fleet.ResidentSlot("second", gpu, gpu_slots=2)
+    assert not fleet.admits_worker(worker_id="third", gpu_id=gpu, gpu_slots=2)
+
+    # A CUDA ordinal or an arbitrary GPU-prefixed string has no cross-worker
+    # physical-device identity and must retain one-resident-worker semantics.
+    assert fleet.admits_worker(worker_id="ordinal-one", gpu_id="0", gpu_slots=1)
+    fleet.slots["ordinal-one"] = resident_fleet.ResidentSlot("ordinal-one", "0")
+    assert not fleet.admits_worker(worker_id="ordinal-two", gpu_id="0", gpu_slots=1)
+    assert fleet.admits_worker(worker_id="fake-one", gpu_id="GPU-not-a-uuid", gpu_slots=1)
+    fleet.slots["fake-one"] = resident_fleet.ResidentSlot("fake-one", "GPU-not-a-uuid")
+    assert not fleet.admits_worker(worker_id="fake-two", gpu_id="GPU-not-a-uuid", gpu_slots=2)
+
+
+def test_resident_assigns_to_least_loaded_compatible_warm_slot():
+    import asyncio
+
+    async def check():
+        fleet = resident_fleet.ResidentFleet()
+        now = asyncio.get_running_loop().time()
+        key = (ARTIFACT["artifact_id"], FINGERPRINT)
+        busy = resident_fleet.ResidentSlot(
+            "busy", "GPU-1", model_key=key, busy=True, outstanding=2,
+            batch_capacity=3, active_action="predict",
+        )
+        less_busy = resident_fleet.ResidentSlot(
+            "less-busy", "GPU-2", model_key=key, busy=True, outstanding=1,
+            batch_capacity=3, active_action="predict",
+        )
+        fleet.slots = {"busy": busy, "less-busy": less_busy}
+        request = resident_fleet.ResidentRequest(ARTIFACT, "predict", None, asyncio.Future(), enqueued_at=now)
+        fleet._queued = [request]
+        assert fleet._assign(request, age=0, now=now)
+        assert less_busy.requests.get_nowait() is request
+        assert less_busy.outstanding == 2
+        assert busy.outstanding == 2
+
+    asyncio.run(check())
+
+
+def test_resident_fleet_capacity_uses_calibrated_warm_and_profile_cold_slots():
+    fleet = resident_fleet.ResidentFleet()
+    key = (ARTIFACT["artifact_id"], FINGERPRINT)
+    fleet.slots = {
+        "warm": resident_fleet.ResidentSlot(
+            "warm", "GPU-1", model_key=key, batch_capacity=6, requested_batch_capacity=8,
+        ),
+        "cold": resident_fleet.ResidentSlot(
+            "cold", "GPU-2", batch_capacity=1, requested_batch_capacity=4,
+        ),
+    }
+    assert fleet.max_concurrent_batches(key) == 10
+    assert fleet.max_concurrent_batches() == 12
+
+
 def test_resident_requeues_only_work_that_was_not_dispatched():
     import asyncio
 

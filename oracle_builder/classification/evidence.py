@@ -4,6 +4,7 @@ import json
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -14,17 +15,15 @@ from oracle_builder.progress import BatchProgress
 
 
 EVIDENCE_SCHEMA_VERSION = 1
-# Evidence is an exhaustive, deterministic search rather than an approximate
-# nearest-neighbour index. Batched float32 products can differ from scalar GEMV
-# by a few ULP, so equal evidence scores are resolved only by reference index.
-# That stable policy is operationally meaningful; machine-precision score
-# differences are not.
-# Scores within this resolution are operationally indistinguishable.  We rank
-# them as a stable reference-index tie so CPU/GPU/BLAS reduction order cannot
-# alter an annotation-facing neighbour or its support label.
+# Fixed tie resolution keeps rescoring stable within the retrieved candidates.
 EVIDENCE_SIMILARITY_TIE_RESOLUTION = 2e-6
 EVIDENCE_SUPPORT_TIE_RESOLUTION = 2e-6
-EVIDENCE_ALGORITHM = "exhaustive_batched_operational_ties_v4"
+EVIDENCE_ALGORITHM = "faiss_hnsw_cosine_v1"
+EXACT_EVIDENCE_ALGORITHM = "exhaustive_batched_operational_ties_v4"
+_HNSW_LINKS = 24
+_HNSW_BUILD_DEPTH = 100
+_HNSW_SEARCH_DEPTH = 256
+_HNSW_MIN_CANDIDATES = 32
 
 
 def _normalize(values: np.ndarray) -> np.ndarray:
@@ -63,6 +62,8 @@ class IdentityEvidenceIndex:
     prototype_labels: np.ndarray
     prototypes: np.ndarray
     _uuid_rows: dict[str, list[int]] = field(init=False, repr=False, compare=False)
+    _search_lock: Any = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _search_index: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._uuid_rows = {}
@@ -132,6 +133,26 @@ class IdentityEvidenceIndex:
                 prototypes=values["prototypes"],
             )
 
+    def warm_search(self) -> None:
+        """Build the process-local graph from the artifact's portable arrays."""
+        with self._search_lock:
+            if self._search_index is not None:
+                return
+            import faiss
+
+            graph = faiss.IndexHNSWFlat(self.embeddings.shape[1], _HNSW_LINKS, faiss.METRIC_INNER_PRODUCT)
+            graph.hnsw.efConstruction = _HNSW_BUILD_DEPTH
+            graph.hnsw.efSearch = _HNSW_SEARCH_DEPTH
+            # Make insertion repeatable and avoid oversubscribing a serving host
+            # when several workers warm their copies of an artifact together.
+            threads = faiss.omp_get_max_threads()
+            faiss.omp_set_num_threads(1)
+            try:
+                graph.add(np.ascontiguousarray(self.embeddings, dtype="float32"))
+            finally:
+                faiss.omp_set_num_threads(threads)
+            self._search_index = graph
+
     def packet(
         self,
         embedding: np.ndarray,
@@ -140,42 +161,10 @@ class IdentityEvidenceIndex:
         query_uuid: str | None = None,
         k: int = 5,
     ) -> dict[str, Any]:
-        query = _normalize(np.asarray(embedding, dtype="float32")[None, :])[0]
-        if query.shape[0] != self.embeddings.shape[1]:
-            raise ValueError("Evidence embedding dimension does not match the index")
-        probability_values = np.asarray(probabilities)
-        if probability_values.ndim != 1 or len(probability_values) < 1:
-            raise ValueError("Evidence probabilities must be a non-empty vector")
-        prototype_similarities = np.asarray(self.prototypes) @ query
-        similarities = np.asarray(self.embeddings) @ query
-        if query_uuid is not None:
-            rows = self._uuid_rows.get(str(query_uuid))
-            if rows:
-                similarities[rows] = -np.inf
-        requested_k = int(k)
-        retained_k = min(max(requested_k, 1), len(self.embeddings))
-        neighbor_indices, neighbor_similarities = _exact_top_k_rows(
-            np.arange(len(self.embeddings), dtype="int64")[None, :],
-            similarities[None, :],
-            retained_k,
-            rank_similarities=_deterministic_similarities(
-                query, np.asarray(self.embeddings)
-            )[None, :],
-        )
-        valid = neighbor_indices[0] >= 0
-        neighbor_rank_similarities = _deterministic_similarities(
-            query, np.asarray(self.embeddings)[neighbor_indices[0, valid]],
-        )
-        return self._packet_from_neighbors(
-            query,
-            probability_values,
-            prototype_similarities,
-            _deterministic_similarities(query, np.asarray(self.prototypes)),
-            neighbor_indices[0, valid],
-            neighbor_similarities[0, valid],
-            neighbor_rank_similarities,
-            requested_k=requested_k,
-        )
+        return self.packet_batch(
+            np.asarray(embedding)[None, :], np.asarray(probabilities)[None, :],
+            query_uuids=[query_uuid], k=k,
+        )[0]
 
     def packet_batch(
         self,
@@ -184,8 +173,93 @@ class IdentityEvidenceIndex:
         *,
         query_uuids: list[str | None] | np.ndarray | None = None,
         k: int = 5,
+        diagnostics: dict[str, Any] | None = None,
+        query_block_size: int | None = None,
+        reference_block_size: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retrieve approximate cosine neighbors and rescore the shortlist.
+
+        Explicit legacy block sizes select the exhaustive diagnostic path.
+        """
+        if query_block_size is not None or reference_block_size is not None:
+            return self.packet_batch_exact(
+                embeddings, probabilities, query_uuids=query_uuids, k=k, diagnostics=diagnostics,
+                query_block_size=64 if query_block_size is None else query_block_size,
+                reference_block_size=32_768 if reference_block_size is None else reference_block_size,
+            )
+        queries, probability_rows, query_ids = self._validated_queries(
+            embeddings, probabilities, query_uuids
+        )
+        if diagnostics is not None:
+            diagnostics.update(
+                identity_evidence_algorithm=EVIDENCE_ALGORITHM,
+                identity_evidence_tie_resolution=EVIDENCE_SIMILARITY_TIE_RESOLUTION,
+                identity_evidence_support_tie_resolution=EVIDENCE_SUPPORT_TIE_RESOLUTION,
+            )
+        if not len(queries):
+            return []
+        self.warm_search()
+
+        import faiss
+
+        requested_k = int(k)
+        reference_count = len(self.embeddings)
+        output_k = min(max(requested_k, 1), reference_count)
+        excluded = [self._uuid_rows.get(query_id, ()) for query_id in query_ids]
+        shortlist = max(_HNSW_MIN_CANDIDATES, 4 * output_k)
+        candidate_count = min(reference_count, shortlist + min(shortlist, max(map(len, excluded))))
+        threads = faiss.omp_get_max_threads()
+        faiss.omp_set_num_threads(1)
+        try:
+            _, candidates = self._search_index.search(queries, candidate_count)
+        finally:
+            faiss.omp_set_num_threads(threads)
+
+        packets = []
+        prototypes = np.asarray(self.prototypes)
+        for query, original, probabilities_row, query_id, candidate_rows, excluded_rows in zip(
+            queries, embeddings, probability_rows, query_ids, candidates, excluded, strict=True,
+        ):
+            eligible = candidate_rows[candidate_rows >= 0]
+            if excluded_rows:
+                eligible = eligible[~np.isin(eligible, excluded_rows)]
+            needed = min(output_k, reference_count - len(excluded_rows))
+            if not np.any(query):
+                # All similarities tie for a zero vector.
+                eligible = np.arange(needed + len(excluded_rows), dtype="int64")
+                if excluded_rows:
+                    eligible = eligible[~np.isin(eligible, excluded_rows)]
+                eligible = eligible[:needed]
+            elif len(eligible) < needed:
+                # Rare underfilled HNSW searches use the bounded reference
+                # path so duplicated source IDs still can't truncate evidence.
+                packets.extend(self.packet_batch_exact(
+                    np.asarray(original)[None, :], probabilities_row[None, :],
+                    query_uuids=[query_id], k=requested_k,
+                ))
+                continue
+            similarities = _deterministic_similarities(query, self.embeddings[eligible])
+            indices, scores = _exact_top_k_rows(eligible[None, :], similarities[None, :], needed)
+            selected = indices[0] >= 0
+            neighbor_rows = indices[0, selected]
+            packets.append(self._packet_from_neighbors(
+                query, probabilities_row, prototypes @ query,
+                _deterministic_similarities(query, prototypes),
+                neighbor_rows, scores[0, selected],
+                _deterministic_similarities(query, self.embeddings[neighbor_rows]),
+                requested_k=requested_k, algorithm=EVIDENCE_ALGORITHM,
+            ))
+        return packets
+
+    def packet_batch_exact(
+        self,
+        embeddings: np.ndarray,
+        probabilities: np.ndarray,
+        *,
+        query_uuids: list[str | None] | np.ndarray | None = None,
+        k: int = 5,
         query_block_size: int = 64,
-        reference_block_size: int = 16_384,
+        reference_block_size: int = 32_768,
         diagnostics: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Build exact evidence packets with bounded similarity working memory.
@@ -198,31 +272,11 @@ class IdentityEvidenceIndex:
         sample and a full
         ``query_count * reference_count`` similarity matrix.
         """
-        queries = np.asarray(embeddings, dtype="float32")
-        probability_rows = np.asarray(probabilities)
-        if queries.ndim != 2:
-            raise ValueError("Evidence embeddings must be a rank-2 batch")
-        if probability_rows.ndim != 2:
-            raise ValueError("Evidence probabilities must be a rank-2 batch")
-        if len(queries) != len(probability_rows):
-            raise ValueError("Evidence embeddings and probabilities must have equal batch sizes")
-        if queries.shape[1] != self.embeddings.shape[1]:
-            raise ValueError("Evidence embedding dimension does not match the index")
-        if probability_rows.shape[1] < 1:
-            raise ValueError("Evidence probabilities must include at least one class")
+        normalized_queries, probability_rows, resolved_query_uuids = self._validated_queries(
+            embeddings, probabilities, query_uuids
+        )
         if query_block_size < 1 or reference_block_size < 1:
             raise ValueError("Evidence block sizes must be positive")
-
-        if query_uuids is None:
-            resolved_query_uuids: list[str | None] = [None] * len(queries)
-        else:
-            if isinstance(query_uuids, (str, bytes)) or len(query_uuids) != len(queries):
-                raise ValueError("Evidence query UUIDs must match the query batch size")
-            resolved_query_uuids = [
-                None if value is None else str(value) for value in query_uuids
-            ]
-
-        normalized_queries = _normalize(queries)
         requested_k = int(k)
         output_k = min(max(requested_k, 1), len(self.embeddings))
         retained_k = output_k
@@ -260,19 +314,20 @@ class IdentityEvidenceIndex:
                     reference_start, reference_stop, dtype="int64"
                 )
                 for row, query in enumerate(query_block):
+                    scores = similarities[row]
+                    invalid = np.isnan(scores)
+                    if invalid.any():
+                        scores = np.where(invalid, -np.inf, scores)
+                    # Find the cutoff directly on the scores. Only the shortlist
+                    # needs indices and deterministic rescoring.
+                    take = min(retained_k, scores.size)
+                    if not take:
+                        continue
+                    kth = scores.size - take
+                    cutoff = float(np.partition(scores, kth)[kth])
                     valid_positions = np.flatnonzero(
-                        ~np.isnan(similarities[row])
-                        & (similarities[row] > -np.inf)
+                        (scores > -np.inf) & (scores >= cutoff - coarse_guard)
                     )
-                    take = min(retained_k, len(valid_positions))
-                    if take:
-                        valid_scores = similarities[row, valid_positions]
-                        if take < len(valid_positions):
-                            partition = np.argpartition(-valid_scores, take - 1)[:take]
-                            cutoff = float(np.min(valid_scores[partition]))
-                            valid_positions = valid_positions[
-                                valid_scores >= cutoff - coarse_guard
-                            ]
                     retained = best_indices[row] >= 0
                     candidate_indices = np.concatenate((
                         best_indices[row, retained], reference_indices[valid_positions],
@@ -316,10 +371,38 @@ class IdentityEvidenceIndex:
         if diagnostics is not None:
             # Retain the established telemetry field for API compatibility.
             diagnostics["scalar_compatibility_fallback_count"] = 0
-            diagnostics["identity_evidence_algorithm"] = EVIDENCE_ALGORITHM
+            diagnostics["identity_evidence_algorithm"] = EXACT_EVIDENCE_ALGORITHM
             diagnostics["identity_evidence_tie_resolution"] = EVIDENCE_SIMILARITY_TIE_RESOLUTION
             diagnostics["identity_evidence_support_tie_resolution"] = EVIDENCE_SUPPORT_TIE_RESOLUTION
         return packets
+
+    def _validated_queries(
+        self, embeddings: np.ndarray, probabilities: np.ndarray,
+        query_uuids: list[str | None] | np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, list[str | None]]:
+        queries = np.asarray(embeddings, dtype="float32")
+        probability_rows = np.asarray(probabilities)
+        if queries.ndim != 2:
+            raise ValueError("Evidence embeddings must be a rank-2 batch")
+        if probability_rows.ndim != 2:
+            raise ValueError("Evidence probabilities must be a rank-2 batch")
+        if len(queries) != len(probability_rows):
+            raise ValueError("Evidence embeddings and probabilities must have equal batch sizes")
+        if queries.shape[1] != self.embeddings.shape[1]:
+            raise ValueError("Evidence embedding dimension does not match the index")
+        if probability_rows.shape[1] < 1:
+            raise ValueError("Evidence probabilities must include at least one class")
+
+        if query_uuids is None:
+            resolved_query_uuids: list[str | None] = [None] * len(queries)
+        else:
+            if isinstance(query_uuids, (str, bytes)) or len(query_uuids) != len(queries):
+                raise ValueError("Evidence query UUIDs must match the query batch size")
+            resolved_query_uuids = [
+                None if value is None else str(value) for value in query_uuids
+            ]
+
+        return np.ascontiguousarray(_normalize(queries)), probability_rows, resolved_query_uuids
 
     def _packet_from_neighbors(
         self,
@@ -332,6 +415,7 @@ class IdentityEvidenceIndex:
         neighbor_rank_similarities: np.ndarray,
         *,
         requested_k: int,
+        algorithm: str = EXACT_EVIDENCE_ALGORITHM,
     ) -> dict[str, Any]:
         prototype_ranks = _operational_rank(
             prototype_rank_similarities, EVIDENCE_SIMILARITY_TIE_RESOLUTION
@@ -410,6 +494,8 @@ class IdentityEvidenceIndex:
                 "similarity_margin": prototype_margin,
             },
             "knn": {
+                "algorithm": algorithm,
+                "approximate": algorithm == EVIDENCE_ALGORITHM,
                 "k_requested": requested_k,
                 "k_used": int(k_used),
                 "nearest_neighbor_similarity": (
@@ -595,6 +681,7 @@ def _write_metadata(path: Path, index: IdentityEvidenceIndex) -> None:
     metadata = {
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "metric": "cosine_similarity",
+        "knn_algorithm": EVIDENCE_ALGORITHM,
         "normalized": True,
         "storage": "memory_mapped_npy" if path.name == "metadata.json" else "npz",
         "reference_count": int(len(index.labels)),

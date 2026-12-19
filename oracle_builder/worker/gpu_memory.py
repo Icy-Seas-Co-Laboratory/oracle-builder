@@ -32,6 +32,19 @@ def worker_gpu_memory() -> dict[str, str | int] | None:
             return None
         model, driver, total, free = rows[0]
         total_bytes, free_bytes = int(total) * 2**20, int(free) * 2**20
+        # A resident process can intentionally expose only a logical slice of
+        # a shared GPU.  Batch calibration must use that slice rather than
+        # host-wide free VRAM, otherwise concurrent residents over-admit.
+        configured_limit = os.environ.get("ORACLE_RESIDENT_VRAM_LIMIT_MIB")
+        if configured_limit is not None:
+            try:
+                limit_bytes = int(configured_limit) * 2**20
+            except ValueError:
+                return None
+            if limit_bytes < 1:
+                return None
+            total_bytes = min(total_bytes, limit_bytes)
+            free_bytes = min(free_bytes, limit_bytes)
         if not 0 < free_bytes <= total_bytes:
             return None
         return {

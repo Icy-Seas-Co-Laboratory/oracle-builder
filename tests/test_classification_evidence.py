@@ -30,6 +30,8 @@ def test_cosine_knn_packet_reports_requested_evidence_and_excludes_self():
     assert packet["softmax"]["predicted_class"] == 0
     assert packet["prototype"]["predicted_class"] == 0
     assert packet["knn"]["k_used"] == 3
+    assert packet["knn"]["algorithm"] == "faiss_hnsw_cosine_v1"
+    assert packet["knn"]["approximate"] is True
     assert packet["knn"]["nearest_neighbor_uuid"] == "same-class"
     assert np.isclose(packet["knn"]["nearest_neighbor_similarity"], 0.8)
     assert np.isclose(packet["knn"]["label_agreement"], 1 / 3)
@@ -91,7 +93,7 @@ def test_packet_batch_matches_independent_scalar_search_across_blocks():
     )
     query_uuids = ["reference-2", None, "reference-12", None, "missing"]
 
-    packets = index.packet_batch(
+    packets = index.packet_batch_exact(
         query_embeddings,
         probabilities,
         query_uuids=query_uuids,
@@ -149,7 +151,7 @@ def test_packet_batch_excludes_duplicate_self_uuids_and_handles_zero_queries():
     queries = np.zeros((2, 2), dtype="float32")
     probabilities = np.asarray([[0.7, 0.1, 0.1, 0.1]] * 2, dtype="float32")
 
-    small_blocks = index.packet_batch(
+    small_blocks = index.packet_batch_exact(
         queries,
         probabilities,
         query_uuids=["duplicate", None],
@@ -157,7 +159,7 @@ def test_packet_batch_excludes_duplicate_self_uuids_and_handles_zero_queries():
         query_block_size=1,
         reference_block_size=1,
     )
-    large_blocks = index.packet_batch(
+    large_blocks = index.packet_batch_exact(
         queries,
         probabilities,
         query_uuids=["duplicate", None],
@@ -201,7 +203,7 @@ def test_packet_batch_keeps_deterministic_batched_order_for_near_neighbors_after
     monkeypatch.setattr(index, "packet", unexpected_scalar)
     diagnostics = {}
 
-    packets = index.packet_batch(
+    packets = index.packet_batch_exact(
         np.asarray([[1.0, 0.0]], dtype="float32"),
         probabilities,
         query_uuids=["self"],
@@ -236,7 +238,7 @@ def test_packet_batch_keeps_nonambiguous_and_tiny_indices_on_fast_path(monkeypat
 
     monkeypatch.setattr(index, "packet", unexpected_scalar)
     diagnostics = {}
-    packet = index.packet_batch(
+    packet = index.packet_batch_exact(
         np.asarray([[1.0, 0.0]], dtype="float32"),
         np.asarray([[0.8, 0.1, 0.1]], dtype="float32"),
         k=1,
@@ -253,7 +255,7 @@ def test_packet_batch_keeps_nonambiguous_and_tiny_indices_on_fast_path(monkeypat
         "identity_evidence_support_tie_resolution": 2e-6,
     }
     empty_diagnostics = {}
-    assert index.packet_batch(
+    assert index.packet_batch_exact(
         np.empty((0, 2), dtype="float32"),
         np.empty((0, 3), dtype="float32"),
         diagnostics=empty_diagnostics,
@@ -293,10 +295,10 @@ def test_packet_batch_canonicalizes_near_ties_across_block_shapes():
     queries = np.asarray([[1.0, 0.0], [1.0, 0.0]], dtype="float32")
     probabilities = np.asarray([[0.1, 0.8, 0.1]] * 2, dtype="float32")
 
-    small = index.packet_batch(
+    small = index.packet_batch_exact(
         queries, probabilities, k=1, query_block_size=1, reference_block_size=1
     )
-    large = index.packet_batch(
+    large = index.packet_batch_exact(
         queries, probabilities, k=1, query_block_size=8, reference_block_size=8
     )
 
@@ -321,9 +323,9 @@ def test_packet_batch_canonicalizes_adversarial_near_duplicates_with_filler_quer
     )
     query = base[None, :]
     probabilities = np.asarray([[0.4, 0.3, 0.2, 0.1]], dtype="float32")
-    small = index.packet_batch(query, probabilities, k=5, query_block_size=1, reference_block_size=7)
+    small = index.packet_batch_exact(query, probabilities, k=5, query_block_size=1, reference_block_size=7)
     fillers = rng.normal(size=(15, 257)).astype("float32")
-    large = index.packet_batch(
+    large = index.packet_batch_exact(
         np.vstack((query, fillers)),
         np.repeat(probabilities, 16, axis=0),
         k=5,
@@ -334,3 +336,35 @@ def test_packet_batch_canonicalizes_adversarial_near_duplicates_with_filler_quer
     assert [row["uuid"] for row in large[0]["knn"]["neighbors"]] == expected_neighbors
     assert large[0]["knn"]["strongest_label"] == small[0]["knn"]["strongest_label"]
     assert large[0]["prototype"]["predicted_class"] == small[0]["prototype"]["predicted_class"]
+
+
+def test_hnsw_batches_reuse_graph_and_preserve_softmax_and_prototype():
+    rng = np.random.default_rng(29)
+    vectors = rng.normal(size=(320, 16)).astype("float32")
+    index = IdentityEvidenceIndex.build(vectors, np.arange(len(vectors)) % 3, [str(i) for i in range(len(vectors))])
+    probabilities = np.asarray([[0.1, 0.8, 0.1], [0.4, 0.4, 0.2]], dtype="float32")
+    diagnostics = {}
+
+    packets = index.packet_batch(vectors[:2], probabilities, query_uuids=["0", "1"], diagnostics=diagnostics)
+    graph = index._search_index
+    exact = index.packet_batch_exact(vectors[:2], probabilities, query_uuids=["0", "1"])
+    assert index._search_index is graph
+    assert diagnostics["identity_evidence_algorithm"] == "faiss_hnsw_cosine_v1"
+    for item_id, approximate, reference in zip(["0", "1"], packets, exact, strict=True):
+        assert approximate["softmax"] == reference["softmax"]
+        np.testing.assert_allclose(
+            list(approximate["prototype"]["similarities"].values()),
+            list(reference["prototype"]["similarities"].values()), atol=1e-7,
+        )
+        assert approximate["knn"]["k_used"] == 5
+        assert all(row["uuid"] != item_id for row in approximate["knn"]["neighbors"])
+
+
+def test_hnsw_backfills_when_many_reference_rows_share_the_query_identity():
+    repeated = np.repeat(np.asarray([[1, 0]], dtype="float32"), 90, axis=0)
+    vectors = np.concatenate((repeated, np.asarray([[0, 1], [0, -1]], dtype="float32")))
+    index = IdentityEvidenceIndex.build(vectors, np.zeros(len(vectors)), ["same"] * len(repeated) + ["up", "down"])
+
+    packet = index.packet(vectors[0], np.asarray([1.0]), query_uuid="same")
+    assert packet["knn"]["approximate"] is False
+    assert [row["uuid"] for row in packet["knn"]["neighbors"]] == ["up", "down"]

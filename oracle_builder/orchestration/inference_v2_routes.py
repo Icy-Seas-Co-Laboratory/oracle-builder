@@ -179,6 +179,19 @@ def register_inference_v2_routes(
     async def warm_model(artifact_id: str, x_artifact_fingerprint: str | None = Header(default=None)) -> Response:
         artifact = eligible(artifact_id, x_artifact_fingerprint)
         reply = await forward(artifact, "warm")
+        # Keep the runtime's per-process capacity intact, while adding the
+        # control-plane view needed by batch clients to fill every resident
+        # slot sharing this selected model.
+        if reply.status_code == 200:
+            try:
+                payload = reply.json()
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = None
+            if isinstance(payload, dict):
+                payload["fleet_max_concurrent_batches"] = fleet.max_concurrent_batches(
+                    (str(artifact["artifact_id"]), str(artifact["fingerprint_sha256"]))
+                )
+                return JSONResponse(payload, status_code=reply.status_code)
         return Response(reply.content, status_code=reply.status_code, media_type=reply.headers.get("content-type", "application/json"))
 
     @app.post("/v2/inference/models/{artifact_id}:predict")

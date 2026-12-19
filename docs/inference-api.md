@@ -72,6 +72,16 @@ class prototypes. `secondary_heads` is reserved for typed, versioned
 auxiliary-head results. The image-output version is independent of the NPZ
 transport version.
 
+Classification kNN uses a Faiss HNSW graph over normalized reference embeddings.
+It retrieves an approximate cosine shortlist, excludes all entries with the
+query's source ID, and reranks the candidates using the stored vectors. The
+`knn.algorithm` and `knn.approximate` fields identify how the packet was
+produced. Softmax decisions and cosine prototype scores are computed
+independently. Graphs are built once in each resident model process from the
+artifact's existing arrays, so previously sealed artifacts remain readable.
+Exact search is available through `IdentityEvidenceIndex.packet_batch_exact`
+for offline comparisons.
+
 Classification clients can set `V2ResponseOptions(evidence_format="packed_f32_v1")`
 to receive binary float32 probability, embedding, logit, and prototype vectors
 with shared class metadata. Standard results remain supported. The SDK decoder
@@ -131,3 +141,59 @@ Batch inference remains an Orchestrator-owned `infer` WorkUnit:
 
 Use the Web GUI or `oracle inference` for common workflows. Workers remain
 pull-only internal clients and never expose an inference HTTP service.
+
+
+## Resident GPU assay
+
+Run the assay on an idle NVIDIA GPU on Linux with a sealed classification
+artifact and a representative V2 classification request archive. The input is
+the same NPZ body sent to the prediction endpoint and can be generated with
+`oracle_data_contracts.inference_v2.encode_v2_inference_request`. Include the
+usual inference output selection and at least as many distinct ROIs as the
+largest batch size.
+
+```bash
+oracle-inference-assay --gpu 0 --artifact ./sealed-run --request ./roi-request.npz \
+  --cores 4,8 --workers 1,2,4 --batch-sizes 32,64,128 --in-flight 4,8 \
+  --items 4096 --repeats 2 > gpu-assay.jsonl
+```
+
+For each layout, the assay divides the selected physical CPU cores and GPU
+memory budget across independent model processes. Each process runs one
+preparation thread, one serialized GPU execution lane, and one evidence
+thread. `--in-flight` is the total request budget for the physical GPU and
+`--gpu-memory-mib` is the combined TensorFlow memory budget. Use a GPU UUID
+to select a device unambiguously on a multi-GPU host.
+
+JSON lines report completed ROIs/s, p90 latency, median stage timings, sampled
+device memory and utilization, and the fastest fully completed layout by CPU
+budget. The benchmark repeats the cohort through request decoding, model
+execution, evidence, and response encoding. It bypasses Pelagia storage, the
+orchestrator, and database commits. It does not start or register production
+workers. The recommendation includes a `worker_plan` with the exact CPU IDs
+and worker capabilities for each process. If several layouts finish within
+3% of the best measured throughput, the recommendation uses fewer processes
+and then fewer physical cores.
+
+### Applying a resident layout
+
+Use an assay from the same GPU family and model. Each process needs its own
+worker name, credential file, and scratch directory. Start one pull worker
+per plan entry with the same physical GPU UUID and `resident_gpu_slots`
+value. Pass the plan's remaining capabilities through `oracle-worker
+--capability KEY=VALUE` or a fixed Docker deployment profile. The per-process
+VRAM cap is enforced before TensorFlow initializes. Set the Docker CPU set
+or native CPU affinity to the plan's disjoint core allocation.
+
+For native systemd deployments, the example `oracle-resident-worker@.service`
+reads one environment file per slot. Use the matching `ORACLE_RESIDENT_*`
+runtime variables, set `CUDA_VISIBLE_DEVICES` to the GPU UUID, and give every
+slot unique identity and scratch paths. Keep training enabled on a primary
+slot when that pool also performs training. Normal GPU leases are exclusive,
+and compatible resident leases can share a physical GPU up to the configured
+slot limit.
+
+The default is one slot per GPU. Increase the pool registration cap through
+`POST /v1/worker-pools/{pool_id}/capacity` before registering additional
+workers. Retain headroom for CUDA contexts and use the end-to-end Pelagia
+commit rate to verify the measured layout in service.

@@ -112,6 +112,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         capabilities["inference_shards_v1"] = True
         gpu_ids = capabilities.get("gpu_ids", [])
         if isinstance(gpu_ids, list) and len(gpu_ids) == 1 and gpu_ids[0] != "-1":
+            from oracle_builder.worker.resident_profile import resident_worker_profile
+
+            try:
+                profile = resident_worker_profile(capabilities)
+            except ValueError as exc:
+                parser.error(str(exc))
+            # A process is one physical-GPU slot; fleet launchers create
+            # additional processes.  The runtime receives the same profile
+            # below without mutating this long-lived worker's environment.
+            capabilities.update(profile.capabilities())
             capabilities["resident_inference_v1"] = True
     capabilities["execution_instance_id"] = str(uuid.uuid4())
     if "train" in registry.actions:
@@ -126,6 +136,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.orchestrator_url, artifact_timeout_seconds=args.artifact_timeout_seconds,
     )
     runtime = PullWorkerRuntime(client, scratch_root=args.scratch_root, executor=registry, supervised=True)
+    if "infer" in registry.actions and "profile" in locals():
+        runtime.resident_profile = profile
     loop = PullWorkerLoop(client, runtime=runtime, pool_id=args.pool_id, name=args.name,
                           credentials_path=args.credentials_file, registration_token=args.registration_token,
                           capabilities=capabilities, endpoint=args.endpoint,

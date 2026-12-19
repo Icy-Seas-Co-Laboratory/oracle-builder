@@ -287,6 +287,11 @@ class WorkerPoolRequest(BaseModel):
     max_workers: int | None = Field(default=None, ge=1)
 
 
+class WorkerPoolCapacityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_workers: int = Field(ge=1, strict=True)
+
+
 class RuntimeAdmissionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     open: bool
@@ -650,6 +655,15 @@ def create_app(
     @app.get("/v1/worker-pools/{pool_id}")
     def worker_pool(pool_id: str) -> dict[str, Any]:
         return required(orchestrator.worker_pool(pool_id), "Worker pool")
+
+    @app.post("/v1/worker-pools/{pool_id}/capacity")
+    def set_worker_pool_capacity(pool_id: str, body: WorkerPoolCapacityRequest) -> dict[str, Any]:
+        try:
+            return orchestrator.set_worker_pool_capacity(pool_id, max_workers=body.max_workers)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Worker pool was not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/v1/worker-pools/{pool_id}/admission")
     def set_worker_pool_admission(pool_id: str, body: FleetAdmissionRequest) -> dict[str, Any]:
